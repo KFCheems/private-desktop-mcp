@@ -1,6 +1,6 @@
 {
   "name": "private-desktop-mcp",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Private Desktop MCP: self-hosted Cloudflare Access multi-device remote Desktop Commander bridge with in-chat device routing and DLP guardrails.",
   "mcpServers": {
     "private-desktop": {

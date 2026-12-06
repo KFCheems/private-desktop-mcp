@@ -64,6 +64,16 @@ Run Google's web-only Gemini models directly against your local Windows / macOS 
    - Automatically pushes your live `cwd`, `username`, `shell`, `os`, and `git` branch to Gemini Web on Turn 0 (saving 2–3 discovery round-trips on every chat!) and serves `tools/list` from the Cloudflare Edge in `<2ms`.
    - Connects **Cloudflare Relay** (for Gemini Web) AND auto-enables **Tailscale P2P** when Tailscale is running. *(Pass `--with-dc` if you also want legacy Desktop Commander tools, or `--bridge-tailnet` so Gemini Web can control all other Tailscale computers in your tailnet through this machine!)*
 
+## What's new in v0.9.0 (Principal-Engineer Overhaul: -51% Code, Hibernation-Safe Edge Cache & 14 Bug Fixes)
+
+- **Unified Runtime-Agnostic MCP Hub Core (`core/mcp-hub.mjs`)**: Consolidated the entire multi-device MCP state machine, WebSocket RPC/ping/manifest router (`createWsRpcChannel`), and Admin Dashboard HTML renderer (`renderAdminDashboard`) into a single pure Web-API core shared by both the Cloudflare Worker Durable Object and the Node.js Tailnet Mesh Hub — cutting total source LOC by **>50%** (~10,248 → ~5,000 lines) while keeping 100% of features and tests.
+- **Single-Parse / Single-Serialize Local Bridge & CryptoKey Cache**: Eliminated 3 redundant `JSON.parse`/`JSON.stringify` round-trips per Turbo call via zero-parse `callInfoFromRpc`, `redactRpcResultObject`, and `responseBriefFromRpc`; cached imported RS256 `CryptoKey` objects per `kid` in `worker/auth.mjs`; pre-fetches device inventory once per `relay_batch` fan-out.
+- **Hibernation-Safe Edge Cache & Turn-0 Context (`worker/index.mjs`)**: Persists tool manifests in DO storage (`manifest:<id>`, safely cleaned on real disconnect/revoke with reconnect-race protection) and Turn-0 workspace `context` in WebSocket attachments (`serializeAttachment`), so `<2ms` edge `tools/list` and Turn-0 context survive Durable Object Hibernation.
+- **14 Hardened Edge Cases & Security Fixes**:
+  - Streaming byte-capped request reader (`readLimitedBytes`) rejects oversized chunked bodies at 1 MiB without buffering into RAM.
+  - Non-blocking async `execFile` Tailscale CLI/WhoIs with single-flight in-flight deduplication and single-flight `TailnetMeshHub.ensureUpstreamSession` (eliminates parallel handshake storms under `relay_batch`).
+  - Defense-in-depth `TurboEngine` path jail + default `cwd`/`path` pinned to `--allow-dir` root; hardened shell credential guard blocking `PrivateDesktopMCP` glob bypasses; UTF-8 multi-byte safe `truncateUtf8Bytes` + dynamic total budget in `turbo_read_files`; Windows CRLF auto-compatibility in `turbo_edit`; atomic temp+rename writes (`writeFileAtomic`) for `device.json`, `hub-state.json`, and client configs; zero-polling `stopPromise` shutdown; safe 400 responses on malformed URLs; per-hub `UndiciDirectAgent` lifecycle cleanup.
+
 ## What's new in v0.8.0 (Gemini Web Zero-Friction & Peak-Speed Edition)
 
 - **3-Letter `pcc` Binary & Zero-Subcommand Default**: Running bare `pcc` (or `npx @juexibobi/private-desktop-mcp`) starts the unified `up` daemon directly in **Native Turbo Mode** (0 external Desktop Commander child processes by default -> `<30ms` cold start, ~35MB RAM, ~80% smaller tool schema tokens for Gemini Web; pass `--with-dc` or `--servers` to opt into external gateways).

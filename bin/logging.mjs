@@ -1,3 +1,14 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+
+export function writeFileAtomic(filePath, content, { mode, dirMode = 0o700 } = {}) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, ...(dirMode ? { mode: dirMode } : {}) });
+  const tmp = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+  fs.writeFileSync(tmp, content, mode !== undefined ? { mode } : "utf8");
+  fs.renameSync(tmp, filePath);
+}
+
 const secretKey=/^(?:authorization|cookie|set-cookie|password|passwd|passphrase|token|access[_-]?token|refresh[_-]?token|api[_-]?key|secret|private[_-]?key|credential|credentials|session[_-]?id|proof|pair[_-]?code|client[_-]?secret)$/i;
 const contentKey=/^(?:command|body|content|text|stdin|script|source|data|payload|file_contents|file_content|new_string|old_string)$/i;
 const secretInline=[

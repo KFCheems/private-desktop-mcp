@@ -1,412 +1,227 @@
 export const HUB_PROTOCOL_VERSION = 3;
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
+export const DEFAULT_HUB_VERSION = "0.9.0";
 
 export const READONLY_UPSTREAM_TOOLS = new Set([
-  "read_file",
-  "read_multiple_files",
-  "list_directory",
-  "get_file_info",
-  "start_search",
-  "get_more_search_results",
-  "list_searches",
-  "stop_search",
-  "list_processes",
-  "list_sessions",
-  "read_process_output",
-  "get_config",
-  "get_usage_stats",
-  "get_recent_tool_calls",
-  "get_prompts",
-  "turbo_read_files",
-  "turbo_search",
-  "turbo_sysinfo",
-  "turbo_tree",
-  "turbo_tailnet_peers",
-  "turbo_batch"
+  "read_file", "read_multiple_files", "list_directory", "get_file_info",
+  "start_search", "get_more_search_results", "list_searches", "stop_search",
+  "list_processes", "list_sessions", "read_process_output",
+  "get_config", "get_usage_stats", "get_recent_tool_calls", "get_prompts",
+  "turbo_read_files", "turbo_search", "turbo_sysinfo", "turbo_tree", "turbo_tailnet_peers", "turbo_batch"
 ]);
 
 export function isCallPermittedUnderReadOnlyLock(mcpName, args = {}, depth = 0) {
   if (!mcpName) return false;
   if (mcpName === "turbo_batch") {
-    if (depth > 0) return false;
-    const calls = Array.isArray(args?.calls) ? args.calls : null;
-    if (!calls || calls.length === 0 || calls.length > 32) return false;
-    return calls.every((sub) => {
-      const subTool = typeof sub?.tool === "string" ? sub.tool : typeof sub?.name === "string" ? sub.name : "";
-      if (!subTool || subTool === "turbo_batch") return false;
-      return isCallPermittedUnderReadOnlyLock(subTool, sub?.arguments || {}, depth + 1);
+    if (depth > 0 || !Array.isArray(args?.calls) || args.calls.length === 0 || args.calls.length > 32) return false;
+    return args.calls.every((sub) => {
+      const t = typeof sub?.tool === "string" ? sub.tool : typeof sub?.name === "string" ? sub.name : "";
+      return t && t !== "turbo_batch" && isCallPermittedUnderReadOnlyLock(t, sub?.arguments || {}, depth + 1);
     });
   }
   if (mcpName === "turbo_tailnet_call") {
-    if (depth > 0) return false;
-    const targetTool = typeof args?.tool === "string" ? args.tool : "";
-    return isCallPermittedUnderReadOnlyLock(targetTool, args?.arguments || {}, depth + 1);
+    return depth === 0 && isCallPermittedUnderReadOnlyLock(typeof args?.tool === "string" ? args.tool : "", args?.arguments || {}, 1);
+  }
+  if (mcpName === "turbo_job") {
+    const act = String(args?.action || "list").toLowerCase();
+    return act === "list" || act === "status";
   }
   return READONLY_UPSTREAM_TOOLS.has(mcpName);
 }
 
+const RO_ANN = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+const MUT_IDEM_ANN = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+const metaTool = (name, description, properties = {}, required = [], annotations = RO_ANN) => ({
+  name, description,
+  inputSchema: { type: "object", properties, ...(required.length ? { required } : {}), additionalProperties: false },
+  annotations
+});
+
 export const RELAY_META_TOOLS = [
-  {
-    name: "relay_list_devices",
-    description:
-      "List all paired or discovered remote desktop devices, their online status, transport, platform, version, read-only lock, and which device is currently selected.",
-    inputSchema: { type: "object", properties: {}, additionalProperties: false },
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
-  },
-  {
-    name: "relay_select_device",
-    description:
-      "Select the active target desktop device for subsequent tool calls by exact device_id or unambiguous device_name.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        device_id: { type: "string", description: "Exact paired or discovered device ID" },
-        device_name: { type: "string", description: "Case-insensitive device name or Tailscale hostname" }
-      },
-      additionalProperties: false
-    },
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
-  },
-  {
-    name: "relay_ping_device",
-    description:
-      "Ping an online device over the active transport (Cloudflare WebSocket or Tailscale P2P) and return end-to-end RTT latency and local gateway health.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        device_id: { type: "string", description: "Optional target device ID" },
-        device_name: { type: "string", description: "Optional target device name" }
-      },
-      additionalProperties: false
-    },
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
-  },
-  {
-    name: "relay_set_device_policy",
-    description:
-      "Configure hub governance on a device: toggle its read-only lock (blocking write/shell tools at the hub) or rename the device.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        device_id: { type: "string", description: "Target device ID" },
-        device_name: { type: "string", description: "Target device name" },
-        read_only: { type: "boolean", description: "Set true to lock device to read-only tools at the hub, false to unlock" },
-        new_name: { type: "string", description: "Optional new display name for the device (max 40 chars)" }
-      },
-      additionalProperties: false
-    },
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
-  },
-  {
-    name: "relay_recent_activity",
-    description:
-      "View recent sanitized hub audit metadata (timestamps, actor, device, tool name, status, duration). Never exposes file contents or command output.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        limit: { type: "integer", minimum: 1, maximum: 50, description: "Number of recent entries (default 20)" }
-      },
-      additionalProperties: false
-    },
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
-  },
-  {
-    name: "relay_batch",
-    description:
-      "Execute up to 20 tool calls concurrently across one or multiple connected desktop devices in ONE single MCP round-trip (eliminates sequential WAN latency for multi-file and cross-machine tasks).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        calls: {
-          type: "array",
-          minItems: 1,
-          maxItems: 20,
-          items: {
-            type: "object",
-            properties: {
-              tool: { type: "string", description: "Tool name to execute" },
-              arguments: { type: "object", description: "Arguments object for the tool" },
-              device: { type: "string", description: "Optional target device ID or name (overrides selected device)" }
-            },
-            required: ["tool"]
-          }
-        }
-      },
-      required: ["calls"],
-      additionalProperties: false
-    },
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }
-  }
+  metaTool("relay_list_devices", "List paired or discovered remote desktop devices, online status, transport, platform, version, read-only lock, and active selection."),
+  metaTool("relay_select_device", "Select the active target desktop device for subsequent tool calls by exact device_id or unambiguous device_name.", {
+    device_id: { type: "string", description: "Exact paired or discovered device ID" },
+    device_name: { type: "string", description: "Case-insensitive device name or Tailscale hostname" }
+  }, [], MUT_IDEM_ANN),
+  metaTool("relay_ping_device", "Ping an online device over the active transport (Cloudflare WebSocket or Tailscale P2P) and return RTT latency and gateway health.", {
+    device_id: { type: "string", description: "Optional target device ID" },
+    device_name: { type: "string", description: "Optional target device name" }
+  }),
+  metaTool("relay_set_device_policy", "Configure hub governance on a device: toggle read-only lock (blocking write/shell tools at the hub) or rename the device.", {
+    device_id: { type: "string", description: "Target device ID" },
+    device_name: { type: "string", description: "Target device name" },
+    read_only: { type: "boolean", description: "Set true to lock device to read-only tools, false to unlock" },
+    new_name: { type: "string", description: "Optional new display name (max 40 chars)" }
+  }, [], MUT_IDEM_ANN),
+  metaTool("relay_recent_activity", "View recent sanitized hub audit metadata (timestamps, actor, device, tool name, status, duration). Never exposes file contents or command output.", {
+    limit: { type: "integer", minimum: 1, maximum: 50, description: "Number of recent entries (default 20)" }
+  }),
+  metaTool("relay_batch", "Execute up to 20 tool calls concurrently across one or multiple connected desktop devices in ONE single MCP round-trip.", {
+    calls: {
+      type: "array", minItems: 1, maxItems: 20,
+      items: {
+        type: "object",
+        properties: {
+          tool: { type: "string", description: "Tool name to execute" },
+          arguments: { type: "object", description: "Arguments object for the tool" },
+          device: { type: "string", description: "Optional target device ID or name (overrides selected device)" }
+        },
+        required: ["tool"]
+      }
+    }
+  }, ["calls"], { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true })
 ];
 
 export const RELAY_RESOURCES = [
-  {
-    uri: "relay://devices",
-    name: "Paired & Discovered Desktop Devices",
-    description: "Live inventory of desktop devices, online state, transport, OS/arch, read-only locks, and current selection.",
-    mimeType: "application/json"
-  },
-  {
-    uri: "relay://status",
-    name: "Relay / Hub & Security Posture",
-    description: "Relay or Tailnet Hub version, supported protocol features, authentication mode, and online device count.",
-    mimeType: "application/json"
-  },
-  {
-    uri: "relay://audit",
-    name: "Recent Sanitized Tool Audit Log",
-    description: "Recent metadata-only tool call audit entries.",
-    mimeType: "application/json"
-  }
+  { uri: "relay://devices", name: "Paired & Discovered Desktop Devices", description: "Live inventory of desktop devices, online state, transport, OS/arch, read-only locks, and selection.", mimeType: "application/json" },
+  { uri: "relay://status", name: "Relay / Hub & Security Posture", description: "Relay or Tailnet Hub version, supported protocol features, auth mode, and online device count.", mimeType: "application/json" },
+  { uri: "relay://audit", name: "Recent Sanitized Tool Audit Log", description: "Recent metadata-only tool call audit entries.", mimeType: "application/json" }
 ];
 
 export const RELAY_PROMPTS = [
-  {
-    name: "multi-device-triage",
-    description: "Inspect paired or Tailscale-discovered desktop devices, check online connectivity/latency, and route tasks across machines safely.",
-    arguments: [
-      { name: "task", description: "Optional goal or investigation to perform across devices", required: false }
-    ]
-  },
-  {
-    name: "safe-remote-maintenance",
-    description: "Perform remote desktop file or shell maintenance with read-only preflight, explicit device targeting, and audit review.",
-    arguments: [
-      { name: "target_device", description: "Target device name or ID", required: false },
-      { name: "operation", description: "Maintenance operation to execute", required: true }
-    ]
-  }
+  { name: "multi-device-triage", description: "Inspect paired or Tailscale-discovered desktop devices, check connectivity/latency, and route tasks safely.", arguments: [{ name: "task", description: "Optional goal or investigation across devices", required: false }] },
+  { name: "safe-remote-maintenance", description: "Perform remote desktop file or shell maintenance with read-only preflight, explicit device targeting, and audit review.", arguments: [{ name: "target_device", description: "Target device name or ID", required: false }, { name: "operation", description: "Maintenance operation to execute", required: true }] }
 ];
 
 export const RELAY_META_NAMES = new Set(RELAY_META_TOOLS.map((t) => t.name));
 export const RELAY_PROMPT_NAMES = new Set(RELAY_PROMPTS.map((p) => p.name));
+export const DEVICE_PARAM_SCHEMA = { type: "string", description: "Optional target device ID or name for this single call (overrides currently selected device)." };
 
-export const DEVICE_PARAM_SCHEMA = {
-  type: "string",
-  description: "Optional target device ID or name for this single call (overrides currently selected device)."
-};
-
-export const jsonResponse = (v, s = 200, extraHeaders = {}) =>
-  new Response(JSON.stringify(v), {
-    status: s,
-    headers: { "content-type": "application/json", "cache-control": "no-store", ...extraHeaders }
-  });
+export const escHtml = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+export const jsonResponse = (v, s = 200, extraHeaders = {}) => new Response(JSON.stringify(v), { status: s, headers: { "content-type": "application/json", "cache-control": "no-store", ...extraHeaders } });
 
 export function constantTimeEqual(a, b) {
-  const sa = String(a || "");
-  const sb = String(b || "");
+  const sa = String(a || ""), sb = String(b || "");
   if (sa.length !== sb.length) return false;
   let diff = 0;
-  for (let i = 0; i < sa.length; i++) {
-    diff |= sa.charCodeAt(i) ^ sb.charCodeAt(i);
-  }
+  for (let i = 0; i < sa.length; i++) diff |= sa.charCodeAt(i) ^ sb.charCodeAt(i);
   return diff === 0;
 }
 
-export function sanitizeLabel(value, fallback = "Device", max = 48) {
-  const cleaned = String(value || "")
-    .replace(/[^a-zA-Z0-9_. -]/g, "")
-    .trim()
-    .slice(0, max);
-  return cleaned || fallback;
+export const sanitizeLabel = (v, fallback = "Device", max = 48) => String(v || "").replace(/[^a-zA-Z0-9_. -]/g, "").trim().slice(0, max) || fallback;
+export const sanitizeShort = (v, max = 32) => String(v || "").replace(/[^a-zA-Z0-9._+-]/g, "").slice(0, max);
+export const sanitizeDeviceId = (v, max = 64) => String(v || "").replace(/[^a-zA-Z0-9._:+-]/g, "").slice(0, max);
+
+export function normalizeAuditEntry({ actor = "", deviceId = "", deviceName = "", mcpMethod = "", mcpName = "", status = 200, durationMs = 0, ok = true, error = "" }, defaultActor = "unknown") {
+  return {
+    ts: new Date().toISOString(),
+    actor: String(actor || defaultActor).slice(0, 120),
+    deviceId: String(deviceId || "").slice(0, 64),
+    deviceName: String(deviceName || "").slice(0, 64),
+    mcpMethod: String(mcpMethod || "").slice(0, 80),
+    mcpName: String(mcpName || "").slice(0, 80),
+    status: Number(status) || 0,
+    durationMs: Math.max(0, Math.round(Number(durationMs) || 0)),
+    ok: Boolean(ok),
+    error: String(error || "").slice(0, 180)
+  };
 }
 
-export function sanitizeShort(value, max = 32) {
-  return String(value || "")
-    .replace(/[^a-zA-Z0-9._+-]/g, "")
-    .slice(0, max);
+export async function runPool(items, concurrency, fn) {
+  const out = new Array(items.length);
+  let idx = 0;
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (idx < items.length) { const i = idx++; out[i] = await fn(items[i], i); }
+  }));
+  return out;
 }
 
-export function sanitizeDeviceId(value, max = 64) {
-  return String(value || "")
-    .replace(/[^a-zA-Z0-9._:+-]/g, "")
-    .slice(0, max);
-}
-
-export function jsonRpcResult(id, payload, isError = false) {
-  return jsonResponse({
-    jsonrpc: "2.0",
-    id: id ?? null,
-    result: {
-      content: [{ type: "text", text: typeof payload === "string" ? payload : JSON.stringify(payload, null, 2) }],
-      ...(typeof payload === "object" && payload !== null ? { structuredContent: payload } : {}),
-      isError
-    }
-  });
-}
+export const jsonRpcPayload = (id, payload, isError = false) => ({
+  jsonrpc: "2.0",
+  id: id ?? null,
+  result: {
+    content: [{ type: "text", text: typeof payload === "string" ? payload : JSON.stringify(payload, null, 2) }],
+    ...(typeof payload === "object" && payload !== null ? { structuredContent: payload } : {}),
+    isError
+  }
+});
+export const jsonRpcResult = (id, payload, isError = false) => jsonResponse(jsonRpcPayload(id, payload, isError));
 
 export function sanitizeContext(raw) {
   if (!raw || typeof raw !== "object") return null;
-  const cleanStr = (v, max) =>
-    String(v || "")
-      .replace(/[\r\n\t\x00-\x1f]/g, " ")
-      .trim()
-      .slice(0, max);
   const out = {};
-  const username = cleanStr(raw.username, 64);
-  const shell = cleanStr(raw.shell, 32);
-  const cwd = cleanStr(raw.cwd, 260);
-  const homeDir = cleanStr(raw.homeDir, 200);
-  const gitBranch = cleanStr(raw.gitBranch, 64);
-  if (username) out.username = username;
-  if (shell) out.shell = shell;
-  if (cwd) out.cwd = cwd;
-  if (homeDir) out.homeDir = homeDir;
-  if (gitBranch) out.gitBranch = gitBranch;
+  for (const [k, max] of [["username", 64], ["shell", 32], ["cwd", 260], ["homeDir", 200], ["gitBranch", 64]]) {
+    const val = String(raw[k] || "").replace(/[\r\n\t\x00-\x1f]/g, " ").trim().slice(0, max);
+    if (val) out[k] = val;
+  }
   if (typeof raw.ripgrep === "boolean") out.ripgrep = raw.ripgrep;
   return Object.keys(out).length > 0 ? out : null;
 }
 
-export function buildRelayInstructions(
-  devices = [],
-  { version = "0.8.0", hubLabel = "Private Desktop MCP Relay", extraHint = "" } = {}
-) {
+export function buildRelayInstructions(devices = [], { version = DEFAULT_HUB_VERSION, hubLabel = "Private Desktop MCP Relay", extraHint = "" } = {}) {
   const online = devices.filter((d) => d.online);
   const selected = devices.find((d) => d.selected);
-  const deviceSummary = devices.length
-    ? devices
-        .map((d) => {
-          const transportTag = d.transport ? `, ${d.transport}` : "";
-          const roTag = d.readOnly || d.clientMode === "READONLY" ? ", READONLY" : "";
-          const selTag = d.selected ? ", SELECTED" : "";
-          const ctx = d.context;
-          const ctxParts = [];
-          if (ctx?.username) ctxParts.push(`user=${ctx.username}`);
-          if (ctx?.shell) ctxParts.push(`shell=${ctx.shell}`);
-          if (ctx?.cwd) ctxParts.push(`cwd=${ctx.cwd}`);
-          if (ctx?.gitBranch) ctxParts.push(`git=${ctx.gitBranch}`);
-          const ctxTag = ctxParts.length ? ` [${ctxParts.join(", ")}]` : "";
-          return `${d.name} (${String(d.id).slice(0, 8)}…: ${d.online ? "ONLINE" : "offline"}, ${d.platform || "unknown"}${transportTag}${roTag}${selTag})${ctxTag}`;
-        })
-        .join("; ")
+  const summary = devices.length
+    ? devices.map((d) => {
+        const tags = [d.online ? "ONLINE" : "offline", d.platform || "unknown", d.transport || "", d.readOnly || d.clientMode === "READONLY" ? "READONLY" : "", d.selected ? "SELECTED" : ""].filter(Boolean);
+        const c = d.context;
+        const cp = c ? [c.username && `user=${c.username}`, c.shell && `shell=${c.shell}`, c.cwd && `cwd=${c.cwd}`, c.gitBranch && `git=${c.gitBranch}`].filter(Boolean) : [];
+        return `${d.name} (${String(d.id).slice(0, 8)}…: ${tags.join(", ")})${cp.length ? ` [${cp.join(", ")}]` : ""}`;
+      }).join("; ")
     : "none connected yet";
-
   return (
-    `[${hubLabel} v${version}] ` +
-    `Devices (${online.length}/${devices.length} online): ${deviceSummary}. ` +
+    `[${hubLabel} v${version}] Devices (${online.length}/${devices.length} online): ${summary}. ` +
     (selected ? `Active target: ${selected.name} (${selected.id}). ` : "") +
-    "Execution playbook (optimize latency & round-trips): " +
-    "1) Batch independent operations in 1 round-trip with `turbo_batch` (single machine) or `relay_batch` (multi-machine); " +
-    "2) Use `turbo_tree`, `turbo_search` (ripgrep), and `turbo_read_files` to inspect projects in 1-2 calls; " +
-    "3) Edit atomically with `turbo_edit` / `turbo_write_file` / `turbo_fs`; " +
-    "4) Run commands via `turbo_exec` (long builds/servers auto-promote to a background `job_id` — manage via `turbo_job` so cloud requests never time out); " +
-    "5) Multi-device controls: `relay_list_devices`, `relay_select_device`, `relay_ping_device`, `relay_set_device_policy`, or `_device` per call. " +
-    "Resources `relay://devices`, `relay://status`, and `relay://audit` are always available." +
-    (extraHint ? ` ${extraHint}` : "")
+    "Playbook (minimize round-trips): 1) Batch with `turbo_batch` / `relay_batch`; 2) Inspect via `turbo_tree`, `turbo_search`, `turbo_read_files`; " +
+    "3) Edit via `turbo_edit` / `turbo_write_file` / `turbo_fs`; 4) Run via `turbo_exec` (auto-promotes long cmds -> `turbo_job`); " +
+    "5) Multi-device: `relay_list_devices`, `relay_select_device`, `relay_ping_device`, `relay_set_device_policy`, `_device`. " +
+    "Resources `relay://devices`, `relay://status`, `relay://audit` are always available." + (extraHint ? ` ${extraHint}` : "")
   );
 }
 
 export function transformRpcJsonOrSse(bodyText, contentType, transformObj) {
   if (String(contentType || "").toLowerCase().includes("text/event-stream")) {
     let changed = false;
-    const lines = String(bodyText || "").split(/\r?\n/);
-    const updated = lines.map((line) => {
+    const updated = String(bodyText || "").split(/\r?\n/).map((line) => {
       if (!line.startsWith("data:")) return line;
       const raw = line.slice(5).trim();
       if (!raw || raw === "[DONE]") return line;
-      try {
-        const parsed = JSON.parse(raw);
-        const merged = transformObj(parsed);
-        if (merged) {
-          changed = true;
-          return "data: " + JSON.stringify(merged);
-        }
-      } catch {
-        return line;
-      }
+      try { const m = transformObj(JSON.parse(raw)); if (m) { changed = true; return "data: " + JSON.stringify(m); } } catch {}
       return line;
     });
     return changed ? updated.join("\n") : bodyText;
   }
-
-  try {
-    const parsed = JSON.parse(String(bodyText || ""));
-    const merged = transformObj(parsed);
-    return merged ? JSON.stringify(merged) : bodyText;
-  } catch {
-    return bodyText;
-  }
+  try { const m = transformObj(JSON.parse(String(bodyText || ""))); return m ? JSON.stringify(m) : bodyText; }
+  catch { return bodyText; }
 }
 
 export function injectMetaToolsIntoBody(bodyText, contentType = "") {
   return transformRpcJsonOrSse(bodyText, contentType, (obj) => {
-    if (!obj || typeof obj !== "object" || !Array.isArray(obj.result?.tools)) return null;
-    const augmentedUpstream = obj.result.tools.map((tool) => {
+    if (!Array.isArray(obj?.result?.tools)) return null;
+    const augmented = obj.result.tools.map((tool) => {
       if (!tool || typeof tool !== "object" || RELAY_META_NAMES.has(tool.name)) return tool;
       const schema = tool.inputSchema && typeof tool.inputSchema === "object" ? tool.inputSchema : { type: "object", properties: {} };
       const props = schema.properties && typeof schema.properties === "object" ? schema.properties : {};
-      if (Object.hasOwn(props, "_device")) return tool;
-      return {
-        ...tool,
-        inputSchema: {
-          ...schema,
-          type: schema.type || "object",
-          properties: {
-            ...props,
-            _device: DEVICE_PARAM_SCHEMA
-          }
-        }
-      };
+      return Object.hasOwn(props, "_device") ? tool : { ...tool, inputSchema: { ...schema, type: schema.type || "object", properties: { ...props, _device: DEVICE_PARAM_SCHEMA } } };
     });
-    const existing = new Set(augmentedUpstream.map((t) => t?.name));
-    const additions = RELAY_META_TOOLS.filter((t) => !existing.has(t.name));
-    return {
-      ...obj,
-      result: {
-        ...obj.result,
-        tools: [...augmentedUpstream, ...additions]
-      }
-    };
+    const existing = new Set(augmented.map((t) => t?.name));
+    return { ...obj, result: { ...obj.result, tools: [...augmented, ...RELAY_META_TOOLS.filter((t) => !existing.has(t.name))] } };
   });
 }
 
 export function enrichInitializeBody(bodyText, contentType = "", devices = [], meta = {}) {
   const relayNote = buildRelayInstructions(devices, meta);
   return transformRpcJsonOrSse(bodyText, contentType, (obj) => {
-    if (!obj || typeof obj !== "object" || !obj.result || typeof obj.result !== "object") return null;
-    const prevInstructions = typeof obj.result.instructions === "string" ? obj.result.instructions.trim() : "";
-    const capabilities = obj.result.capabilities && typeof obj.result.capabilities === "object" ? obj.result.capabilities : {};
-    return {
-      ...obj,
-      result: {
-        ...obj.result,
-        capabilities: {
-          ...capabilities,
-          tools: capabilities.tools || {},
-          resources: capabilities.resources || {},
-          prompts: capabilities.prompts || {}
-        },
-        instructions: prevInstructions ? `${relayNote}\n\n${prevInstructions}` : relayNote
-      }
-    };
+    if (!obj?.result || typeof obj.result !== "object") return null;
+    const prev = typeof obj.result.instructions === "string" ? obj.result.instructions.trim() : "";
+    const cap = obj.result.capabilities && typeof obj.result.capabilities === "object" ? obj.result.capabilities : {};
+    return { ...obj, result: { ...obj.result, capabilities: { ...cap, tools: cap.tools || {}, resources: cap.resources || {}, prompts: cap.prompts || {} }, instructions: prev ? `${relayNote}\n\n${prev}` : relayNote } };
   });
 }
 
-export function injectRelayResourcesIntoBody(bodyText, contentType = "") {
-  return transformRpcJsonOrSse(bodyText, contentType, (obj) => {
-    if (!obj || typeof obj !== "object" || !Array.isArray(obj.result?.resources)) return null;
-    return {
-      ...obj,
-      result: {
-        ...obj.result,
-        resources: [...RELAY_RESOURCES, ...obj.result.resources.filter((r) => !!r && !RELAY_RESOURCES.some((rr) => rr.uri === r.uri))]
-      }
-    };
-  });
-}
+export const injectRelayResourcesIntoBody = (bodyText, ct = "") =>
+  transformRpcJsonOrSse(bodyText, ct, (obj) =>
+    Array.isArray(obj?.result?.resources)
+      ? { ...obj, result: { ...obj.result, resources: [...RELAY_RESOURCES, ...obj.result.resources.filter((r) => r && !RELAY_RESOURCES.some((rr) => rr.uri === r.uri))] } }
+      : null
+  );
 
-export function injectRelayPromptsIntoBody(bodyText, contentType = "") {
-  return transformRpcJsonOrSse(bodyText, contentType, (obj) => {
-    if (!obj || typeof obj !== "object" || !Array.isArray(obj.result?.prompts)) return null;
-    return {
-      ...obj,
-      result: {
-        ...obj.result,
-        prompts: [...RELAY_PROMPTS, ...obj.result.prompts.filter((p) => !!p && !RELAY_PROMPT_NAMES.has(p.name))]
-      }
-    };
-  });
-}
+export const injectRelayPromptsIntoBody = (bodyText, ct = "") =>
+  transformRpcJsonOrSse(bodyText, ct, (obj) =>
+    Array.isArray(obj?.result?.prompts)
+      ? { ...obj, result: { ...obj.result, prompts: [...RELAY_PROMPTS, ...obj.result.prompts.filter((p) => p && !RELAY_PROMPT_NAMES.has(p.name))] } }
+      : null
+  );
 
 export function resolveDeviceFromList(devices = [], query = "") {
   const q = String(query || "").trim();
@@ -416,51 +231,25 @@ export function resolveDeviceFromList(devices = [], query = "") {
   const lower = q.toLowerCase();
   const byName = devices.filter((d) => String(d.name || "").toLowerCase() === lower);
   if (byName.length === 1) return { device: byName[0] };
-  if (byName.length > 1) {
-    return {
-      error: `Ambiguous device name "${q}" matches ${byName.length} devices; specify device_id instead`,
-      status: 409
-    };
-  }
+  if (byName.length > 1) return { error: `Ambiguous device name "${q}" matches ${byName.length} devices; specify device_id instead`, status: 409 };
   const byHost = devices.filter((d) => {
-    const dns = String(d.dnsName || "").toLowerCase();
-    const host = String(d.hostName || "").toLowerCase();
-    const shortDns = dns ? dns.split(".")[0] : "";
+    const dns = String(d.dnsName || "").toLowerCase(), host = String(d.hostName || "").toLowerCase(), shortDns = dns ? dns.split(".")[0] : "";
     return (dns && dns === lower) || (host && host === lower) || (shortDns && shortDns === lower);
   });
   if (byHost.length === 1) return { device: byHost[0] };
-  if (byHost.length > 1) {
-    return {
-      error: `Ambiguous device host "${q}" matches ${byHost.length} devices; specify device_id instead`,
-      status: 409
-    };
-  }
+  if (byHost.length > 1) return { error: `Ambiguous device host "${q}" matches ${byHost.length} devices; specify device_id instead`, status: 409 };
   return { error: `Unknown device "${q}"`, status: 404 };
 }
 
-export function buildEdgeInitializePayload(
-  rpc,
-  devices = [],
-  { serverName = "private-desktop-mcp-relay", version = "0.8.0", hubLabel = "Private Desktop MCP Relay", extraHint = "" } = {}
-) {
-  const requestedVersion = rpc?.params?.protocolVersion;
-  const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVersion)
-    ? requestedVersion
-    : SUPPORTED_PROTOCOL_VERSIONS[0];
+export function buildEdgeInitializePayload(rpc, devices = [], { serverName = "private-desktop-mcp-relay", version = DEFAULT_HUB_VERSION, hubLabel = "Private Desktop MCP Relay", extraHint = "" } = {}) {
+  const reqVer = rpc?.params?.protocolVersion;
   return {
     jsonrpc: "2.0",
     id: rpc?.id ?? null,
     result: {
-      protocolVersion,
-      capabilities: {
-        tools: { listChanged: false },
-        resources: {},
-        prompts: {}
-      },
-      serverInfo: {
-        name: serverName,
-        version
-      },
+      protocolVersion: SUPPORTED_PROTOCOL_VERSIONS.includes(reqVer) ? reqVer : SUPPORTED_PROTOCOL_VERSIONS[0],
+      capabilities: { tools: { listChanged: false }, resources: {}, prompts: {} },
+      serverInfo: { name: serverName, version },
       instructions: buildRelayInstructions(devices, { version, hubLabel, extraHint })
     }
   };
@@ -469,78 +258,303 @@ export function buildEdgeInitializePayload(
 export function buildRelayPromptText(name, args = {}, devices = [], meta = {}) {
   const instructions = buildRelayInstructions(devices, meta);
   if (name === "multi-device-triage") {
-    return (
-      `${instructions}\n\n` +
-      "Follow this multi-device triage workflow:\n" +
-      "1. Call `relay_list_devices` to inspect all paired/discovered devices, their OS/platform, transport, read-only state, and online status.\n" +
-      "2. For each online device relevant to the user's goal, call `relay_ping_device` to verify round-trip RTT and local gateway readiness.\n" +
-      "3. Use `_device: \"<device_name_or_id>\"` on read-only tool calls (`read_file`, `list_directory`, `list_processes`) to compare or gather evidence across machines without mutating global selection.\n" +
-      (args.task ? `\nUser task: ${args.task}` : "")
-    );
+    return `${instructions}\n\nFollow this multi-device triage workflow:\n1. Call \`relay_list_devices\`.\n2. Call \`relay_ping_device\` on relevant online devices.\n3. Use \`_device\` on read-only calls to gather evidence without changing global selection.` + (args.task ? `\n\nUser task: ${args.task}` : "");
   }
   if (name === "safe-remote-maintenance") {
-    return (
-      `${instructions}\n\n` +
-      "Follow this safe remote maintenance workflow:\n" +
-      `1. Confirm the target device (${args.target_device || "currently selected device"}) via \`relay_list_devices\` and verify it is online and not locked in read-only mode.\n` +
-      "2. Run read-only discovery (`list_directory`, `read_file`, `get_file_info`, `list_processes`) before making any modification.\n" +
-      "3. Present the exact paths or commands to the user if an operation is destructive.\n" +
-      "4. After execution, verify the outcome and call `relay_recent_activity` to confirm a clean audit trail.\n" +
-      (args.operation ? `\nRequested operation: ${args.operation}` : "")
-    );
+    return `${instructions}\n\nFollow this safe remote maintenance workflow:\n1. Confirm target device (${args.target_device || "currently selected device"}) via \`relay_list_devices\`.\n2. Run read-only discovery before making modifications.\n3. Confirm destructive paths/commands with the user.\n4. Verify outcome and inspect \`relay_recent_activity\`.` + (args.operation ? `\n\nRequested operation: ${args.operation}` : "");
   }
   return "";
 }
 
-export function buildSelfHealingDeviceErrorPayload({
-  rpc,
-  devices = [],
-  reasonCode,
-  humanMessage,
-  status,
-  connectCommand = "npx --yes --prefer-online --package=@juexibobi/private-desktop-mcp@latest -- private-desktop-mcp connect"
-}) {
-  const onlineDevices = devices
-    .filter((d) => d.online)
-    .map((d) => ({
-      id: d.id,
-      name: d.name,
-      platform: d.platform,
-      readOnly: d.readOnly,
-      ...(d.transport ? { transport: d.transport } : {})
-    }));
+function buildSelfHealingErrorObj({ rpc, devices = [], reasonCode, humanMessage, status, connectCommand }) {
+  const onlineDevices = devices.filter((d) => d.online).map((d) => ({ id: d.id, name: d.name, platform: d.platform, readOnly: d.readOnly, ...(d.transport ? { transport: d.transport } : {}) }));
   const selectedDeviceId = devices.find((d) => d.selected)?.id || null;
-  const nextActions =
-    onlineDevices.length > 1
-      ? [
-          `Call relay_select_device with one of the online devices: ${onlineDevices.map((d) => `${d.name} (${d.id})`).join(", ")}`,
-          'Or pass `_device: "<device_name_or_id>"` in the tool call arguments to target a specific machine directly.'
-        ]
-      : onlineDevices.length === 1
-        ? [
-            `Call relay_select_device with device_id "${onlineDevices[0].id}" (${onlineDevices[0].name}), or pass \`_device: "${onlineDevices[0].name}"\`.`
-          ]
-        : [
-            "No desktop device is currently online.",
-            `Ask the user to start a connector on their computer: \`${connectCommand}\``,
-            "Call `relay_list_devices` to check when the device comes online."
-          ];
+  const nextActions = onlineDevices.length > 1
+    ? [`Call relay_select_device with one of: ${onlineDevices.map((d) => `${d.name} (${d.id})`).join(", ")}`, 'Or pass `_device: "<device_name_or_id>"` in tool call arguments.']
+    : onlineDevices.length === 1
+      ? [`Call relay_select_device with device_id "${onlineDevices[0].id}" (${onlineDevices[0].name}), or pass \`_device: "${onlineDevices[0].name}"\`.`]
+      : ["No desktop device is currently online.", `Start connector: \`${connectCommand}\``, "Call `relay_list_devices` to check when it comes online."];
+  return rpc?.method === "tools/call"
+    ? { status: 200, payload: jsonRpcPayload(rpc.id, { error: humanMessage, errorCode: reasonCode, httpStatus: status, selectedDeviceId, onlineDevices, pairedDevicesCount: devices.length, nextActions }, true) }
+    : { status, payload: { error: humanMessage, errorCode: reasonCode, onlineDevices, nextActions } };
+}
 
-  if (rpc && rpc.method === "tools/call") {
-    return jsonRpcResult(
-      rpc.id,
-      {
-        error: humanMessage,
-        errorCode: reasonCode,
-        httpStatus: status,
-        selectedDeviceId,
-        onlineDevices,
-        pairedDevicesCount: devices.length,
-        nextActions
-      },
-      true
-    );
+export function buildSelfHealingDeviceErrorPayload(opts) {
+  const { status, payload } = buildSelfHealingErrorObj({ connectCommand: "npx --yes --prefer-online --package=@juexibobi/private-desktop-mcp@latest -- private-desktop-mcp connect", ...opts });
+  return jsonResponse(payload, status);
+}
+
+export function createWsRpcChannel({ defaultTimeoutMs = 75000, onManifest = null } = {}) {
+  const inflight = new Map();
+  const pings = new Map();
+
+  function request(ws, { method, headers, body, signal, timeoutMs = defaultTimeoutMs }) {
+    const reqId = crypto.randomUUID();
+    const cleanHeaders = {};
+    for (const k of ["accept", "content-type", "mcp-session-id", "mcp-protocol-version", "last-event-id", "mcp-method", "mcp-name"]) {
+      if (headers?.[k]) cleanHeaders[k] = headers[k];
+    }
+    return new Promise((resolve) => {
+      let onAbort;
+      const cleanup = () => { clearTimeout(timer); inflight.delete(reqId); if (signal && onAbort) { try { signal.removeEventListener("abort", onAbort); } catch {} } };
+      const cancel = () => { try { ws.send(JSON.stringify({ kind: "cancel", id: reqId })); } catch {} };
+      const timer = setTimeout(() => { cleanup(); cancel(); resolve({ status: 504, headers: { "content-type": "application/json" }, body: '{"error":"Timeout"}' }); }, timeoutMs);
+      onAbort = () => { cleanup(); cancel(); resolve({ status: 499, headers: { "content-type": "application/json" }, body: '{"error":"Client aborted"}' }); };
+      if (signal) { if (signal.aborted) { onAbort(); return; } signal.addEventListener("abort", onAbort, { once: true }); }
+      inflight.set(reqId, { ws, resolve: (v) => { cleanup(); resolve(v); } });
+      try { ws.send(JSON.stringify({ kind: "request", id: reqId, method, headers: cleanHeaders, body })); }
+      catch { cleanup(); resolve({ status: 503, headers: { "content-type": "application/json" }, body: '{"error":"Disconnected"}' }); }
+    });
   }
 
-  return jsonResponse({ error: humanMessage, errorCode: reasonCode, onlineDevices, nextActions }, status);
+  function ping(ws, deviceId, { transport = "", timeoutMs = 8000 } = {}) {
+    const pingId = crypto.randomUUID(), started = Date.now(), extra = transport ? { transport } : {};
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => { pings.delete(pingId); resolve({ ok: false, deviceId, ...extra, error: "Ping timed out", rttMs: Date.now() - started }); }, timeoutMs);
+      pings.set(pingId, { ws, resolve: (p) => { clearTimeout(timer); resolve({ ok: true, deviceId, ...extra, rttMs: Date.now() - started, ...p }); } });
+      try { ws.send(JSON.stringify({ kind: "ping", id: pingId })); }
+      catch { clearTimeout(timer); pings.delete(pingId); resolve({ ok: false, deviceId, ...extra, error: "WebSocket send failed", rttMs: Date.now() - started }); }
+    });
+  }
+
+  async function handleMessage(ws, rawMessage, deviceId = "") {
+    const raw = String(rawMessage);
+    if (raw === "ping") { try { ws.send("pong"); } catch {} return; }
+    let d;
+    try { d = JSON.parse(raw); } catch { return; }
+    if (d?.kind === "ping") { try { ws.send(JSON.stringify({ kind: "pong", id: d.id, ts: Date.now() })); } catch {} return; }
+    if (d?.kind === "manifest" && Array.isArray(d.tools) && deviceId && onManifest) {
+      const tools = d.tools.filter((t) => t && typeof t === "object" && typeof t.name === "string" && t.name.length > 0 && t.name.length <= 128).slice(0, 250);
+      await onManifest(ws, deviceId, tools, sanitizeContext(d.context));
+      return;
+    }
+    if (d?.kind === "pong" && d.id && pings.has(d.id)) {
+      const slot = pings.get(d.id);
+      if (slot.ws === ws) { pings.delete(d.id); slot.resolve({ uptimeMs: d.uptimeMs, gatewayReady: d.gatewayReady, mode: d.mode, cliVersion: d.version }); }
+      return;
+    }
+    const slot = d?.id && inflight.get(d.id);
+    if (d?.kind === "response" && slot && slot.ws === ws) {
+      inflight.delete(d.id);
+      slot.resolve({ status: Number(d.status) || 500, headers: d.headers || {}, body: String(d.body || "") });
+    }
+  }
+
+  function handleDisconnect(ws) {
+    for (const [id, p] of inflight) if (p.ws === ws) { inflight.delete(id); p.resolve({ status: 503, headers: { "content-type": "application/json" }, body: '{"error":"Device disconnected"}' }); }
+    for (const [id, p] of pings) if (p.ws === ws) { pings.delete(id); p.resolve({ ok: false, error: "Device disconnected" }); }
+  }
+
+  return { inflight, pings, request, ping, handleMessage, handleDisconnect };
+}
+
+export function createMcpHubCore(adapter) {
+  const hubMeta = { serverName: adapter.serverName, version: adapter.version || DEFAULT_HUB_VERSION, hubLabel: adapter.hubLabel, extraHint: adapter.extraHint || "" };
+  const okJson = (payload, extraHeaders = {}) => ({ status: 200, headers: { "content-type": "application/json", "cache-control": "no-store", ...extraHeaders }, body: JSON.stringify(payload) });
+  const selfHeal = (rpc, devices, reasonCode, humanMessage, status) => {
+    const { status: st, payload } = buildSelfHealingErrorObj({ rpc, devices, reasonCode, humanMessage, status, connectCommand: adapter.connectCommand });
+    return { status: st, headers: { "content-type": "application/json", "cache-control": "no-store" }, body: JSON.stringify(payload) };
+  };
+
+  async function handleMetaTool(rpc, { actor, headers, signal }) {
+    const started = Date.now(), name = rpc.params?.name;
+    const args = rpc.params?.arguments && typeof rpc.params.arguments === "object" ? rpc.params.arguments : {};
+    const audit = (extra) => adapter.recordAudit({ actor, mcpMethod: "tools/call", mcpName: name, durationMs: Date.now() - started, ...extra });
+
+    if (name === "relay_list_devices") {
+      const devices = await adapter.listDevices({ refresh: true, force: true });
+      audit({ status: 200, ok: true });
+      return okJson(jsonRpcPayload(rpc.id, { ...(adapter.hubMode ? { hubMode: adapter.hubMode } : {}), workerVersion: hubMeta.version, onlineCount: devices.filter((d) => d.online).length, selectedDeviceId: devices.find((d) => d.selected)?.id || null, devices }));
+    }
+    if (name === "relay_select_device") {
+      const resolved = resolveDeviceFromList(await adapter.listDevices({ refresh: true }), args.device_id || args.device_name || "");
+      if (resolved.error) { audit({ status: resolved.status, ok: false, error: resolved.error }); return okJson(jsonRpcPayload(rpc.id, { error: resolved.error }, true)); }
+      await adapter.selectDevice(resolved.device.id);
+      audit({ deviceId: resolved.device.id, deviceName: resolved.device.name, status: 200, ok: true });
+      return okJson(jsonRpcPayload(rpc.id, { selected: resolved.device.id, name: resolved.device.name, ...(resolved.device.transport ? { transport: resolved.device.transport } : {}), online: resolved.device.online, readOnly: resolved.device.readOnly }));
+    }
+    if (name === "relay_ping_device") {
+      const devices = await adapter.listDevices({ refresh: true });
+      let target = null;
+      if (args.device_id || args.device_name) {
+        const r = resolveDeviceFromList(devices, args.device_id || args.device_name);
+        if (r.error) return okJson(jsonRpcPayload(rpc.id, { error: r.error }, true));
+        target = r.device;
+      } else {
+        const online = devices.filter((d) => d.online);
+        target = devices.find((d) => d.selected) || (online.length === 1 ? online[0] : null);
+      }
+      if (!target?.online) return okJson(jsonRpcPayload(rpc.id, { ok: false, error: "Target device is offline or unselected" }, true));
+      const pingRes = await adapter.pingDevice(target);
+      audit({ deviceId: target.id, deviceName: target.name, status: pingRes.ok ? 200 : 504, ok: pingRes.ok, error: pingRes.error || "" });
+      return okJson(jsonRpcPayload(rpc.id, pingRes, !pingRes.ok));
+    }
+    if (name === "relay_set_device_policy") {
+      const devices = await adapter.listDevices({ refresh: true });
+      const resolved = resolveDeviceFromList(devices, args.device_id || args.device_name || devices.find((d) => d.selected)?.id || "");
+      if (resolved.error) { audit({ status: resolved.status, ok: false, error: resolved.error }); return okJson(jsonRpcPayload(rpc.id, { error: resolved.error }, true)); }
+      const updated = await adapter.setDevicePolicy(resolved.device, {
+        ...(typeof args.read_only === "boolean" ? { readOnly: args.read_only } : {}),
+        ...(typeof args.new_name === "string" && args.new_name.trim() ? { newName: sanitizeLabel(args.new_name, resolved.device.name, 40) } : {})
+      });
+      if (!updated) return okJson(jsonRpcPayload(rpc.id, { error: "Unknown device" }, true));
+      audit({ deviceId: updated.deviceId, deviceName: updated.name, status: 200, ok: true });
+      return okJson(jsonRpcPayload(rpc.id, updated));
+    }
+    if (name === "relay_recent_activity") {
+      const entries = adapter.listAudit(args.limit ?? 20);
+      audit({ status: 200, ok: true });
+      return okJson(jsonRpcPayload(rpc.id, { count: entries.length, entries }));
+    }
+    if (name === "relay_batch") {
+      const calls = Array.isArray(args.calls) ? args.calls : [];
+      if (calls.length === 0 || calls.length > 20) return okJson(jsonRpcPayload(rpc.id, { error: "relay_batch requires 1 to 20 calls" }, true));
+      const preloadedDevices = await adapter.listDevices({ refresh: true });
+      const subHeaders = { "content-type": "application/json", accept: "application/json", ...(headers?.["mcp-session-id"] ? { "mcp-session-id": headers["mcp-session-id"] } : {}), ...(headers?.["mcp-protocol-version"] ? { "mcp-protocol-version": headers["mcp-protocol-version"] } : {}) };
+      const results = await Promise.all(calls.map(async (sub, index) => {
+        const subStart = Date.now(), subTool = String(sub?.tool || "").trim(), subDevice = typeof sub?.device === "string" ? sub.device.trim() : "";
+        const subArgs = sub?.arguments && typeof sub.arguments === "object" ? { ...sub.arguments } : {};
+        if (!subTool || subTool === "relay_batch") return { index, tool: subTool, device: subDevice || null, ok: false, error: "Invalid or nested relay_batch tool", elapsedMs: 0 };
+        if (subDevice && !Object.hasOwn(subArgs, "_device")) subArgs._device = subDevice;
+        try {
+          const subRes = await handleMcp({ method: "POST", headers: subHeaders, body: JSON.stringify({ jsonrpc: "2.0", id: `batch-${index}-${crypto.randomUUID()}`, method: "tools/call", params: { name: subTool, arguments: subArgs } }), actor, signal, preloadedDevices });
+          let parsed = null;
+          try { parsed = JSON.parse(subRes.body || "{}"); } catch {}
+          const isErr = (subRes.status || 500) >= 400 || Boolean(parsed?.error) || Boolean(parsed?.result?.isError);
+          return {
+            index, tool: subTool, device: subDevice || null, ok: !isErr, status: subRes.status || 200, elapsedMs: Date.now() - subStart,
+            ...(parsed?.result?.structuredContent !== undefined ? { structuredContent: parsed.result.structuredContent } : { text: parsed?.result?.content?.[0]?.text || parsed?.error?.message || String(subRes.body || "").slice(0, 4000) })
+          };
+        } catch (err) {
+          return { index, tool: subTool, device: subDevice || null, ok: false, error: String(err?.message || err), elapsedMs: Date.now() - subStart };
+        }
+      }));
+      const okCount = results.filter((r) => r.ok).length;
+      audit({ status: 200, ok: okCount > 0 || results.length === 0 });
+      return okJson(jsonRpcPayload(rpc.id, { count: results.length, okCount, errorCount: results.length - okCount, elapsedMs: Date.now() - started, results }, okCount === 0 && results.length > 0));
+    }
+    return okJson(jsonRpcPayload(rpc.id, { error: "Unknown relay tool" }, true));
+  }
+
+  async function handleMcp({ method = "POST", headers = {}, body = "", actor = "owner", verified = false, authMeta = {}, forcedId = null, signal = null, preloadedDevices = null }) {
+    const started = Date.now();
+    let rpc = null;
+    if (body) { try { rpc = JSON.parse(body); } catch {} }
+    const mcpMethod = typeof rpc?.method === "string" ? rpc.method : headers["mcp-method"] || method;
+    const mcpName = mcpMethod === "tools/call" && typeof rpc?.params?.name === "string" ? rpc.params.name : headers["mcp-name"] || "";
+
+    if (mcpMethod === "tools/call" && RELAY_META_NAMES.has(mcpName)) return handleMetaTool(rpc, { actor, headers, signal });
+    if (mcpMethod === "resources/read" && String(rpc?.params?.uri || "").startsWith("relay://")) {
+      const uri = String(rpc.params.uri), devices = await adapter.listDevices({ refresh: true });
+      const payload = uri === "relay://devices" ? { ...(adapter.hubMode ? { hubMode: adapter.hubMode } : {}), workerVersion: hubMeta.version, onlineCount: devices.filter((d) => d.online).length, selectedDeviceId: devices.find((d) => d.selected)?.id || null, devices }
+        : uri === "relay://status" ? adapter.buildStatusResource({ devices, actor, verified, authMeta })
+        : uri === "relay://audit" ? (() => { const entries = adapter.listAudit(30); return { count: entries.length, entries }; })() : null;
+      if (payload) {
+        adapter.recordAudit({ actor, mcpMethod: "resources/read", mcpName: uri, status: 200, durationMs: Date.now() - started, ok: true });
+        return okJson({ jsonrpc: "2.0", id: rpc?.id ?? null, result: { contents: [{ uri, mimeType: "application/json", text: JSON.stringify(payload, null, 2) }] } });
+      }
+    }
+    if (mcpMethod === "prompts/get" && RELAY_PROMPT_NAMES.has(String(rpc?.params?.name || ""))) {
+      const name = String(rpc.params.name), devices = await adapter.listDevices({ refresh: true });
+      const text = buildRelayPromptText(name, rpc.params?.arguments || {}, devices, hubMeta);
+      adapter.recordAudit({ actor, mcpMethod: "prompts/get", mcpName: name, status: 200, durationMs: Date.now() - started, ok: true });
+      return okJson({ jsonrpc: "2.0", id: rpc?.id ?? null, result: { description: RELAY_PROMPTS.find((p) => p.name === name)?.description || name, messages: [{ role: "user", content: { type: "text", text } }] } });
+    }
+
+    const devices = preloadedDevices || (await adapter.listDevices({ refresh: true }));
+    const onlineDevices = devices.filter((d) => d.online);
+    let forwardedBody = body, targetQuery = forcedId ? "" : String(headers["x-target-device"] || "").trim();
+    if (!forcedId && mcpMethod === "tools/call" && typeof rpc?.params?.arguments?._device === "string") {
+      targetQuery = rpc.params.arguments._device.trim();
+      const cleanedArgs = { ...rpc.params.arguments };
+      delete cleanedArgs._device;
+      forwardedBody = JSON.stringify({ ...rpc, params: { ...rpc.params, arguments: cleanedArgs } });
+    }
+
+    let targetDevice = null;
+    if (forcedId) targetDevice = devices.find((d) => d.id === forcedId) || null;
+    else if (targetQuery) {
+      const r = resolveDeviceFromList(devices, targetQuery);
+      if (r.error) { adapter.recordAudit({ actor, mcpMethod, mcpName, status: r.status, durationMs: Date.now() - started, ok: false, error: r.error }); return selfHeal(rpc, devices, "DEVICE_TARGET_ERROR", r.error, r.status); }
+      targetDevice = r.device;
+    } else {
+      targetDevice = devices.find((d) => d.selected) || null;
+      if ((!targetDevice || !targetDevice.online) && onlineDevices.length === 1) targetDevice = onlineDevices[0];
+    }
+
+    if (!targetDevice || !targetDevice.online) {
+      if (mcpMethod === "initialize" || mcpMethod === "server/discover") { adapter.recordAudit({ actor, mcpMethod, mcpName, status: 200, durationMs: Date.now() - started, ok: true }); return okJson(buildEdgeInitializePayload(rpc, devices, hubMeta)); }
+      if (mcpMethod === "notifications/initialized") { adapter.recordAudit({ actor, mcpMethod, mcpName: "", status: 202, durationMs: Date.now() - started, ok: true }); return { status: 202, headers: { "cache-control": "no-store" }, body: "" }; }
+      if (mcpMethod === "ping") return okJson({ jsonrpc: "2.0", id: rpc?.id ?? null, result: {} });
+      const fallbackLists = { "tools/list": { tools: RELAY_META_TOOLS }, "resources/list": { resources: RELAY_RESOURCES }, "prompts/list": { prompts: RELAY_PROMPTS } };
+      if (fallbackLists[mcpMethod]) { adapter.recordAudit({ actor, mcpMethod, mcpName, status: 200, durationMs: Date.now() - started, ok: true }); return okJson({ jsonrpc: "2.0", id: rpc?.id ?? null, result: fallbackLists[mcpMethod] }); }
+    }
+
+    if (targetDevice && !targetDevice.online) { adapter.recordAudit({ actor, deviceId: targetDevice.id, deviceName: targetDevice.name, mcpMethod, mcpName, status: 503, durationMs: Date.now() - started, ok: false, error: "Selected device offline" }); return selfHeal(rpc, devices, "SELECTED_DEVICE_OFFLINE", adapter.offlineMessage(targetDevice), 503); }
+    if (!targetDevice) {
+      if (onlineDevices.length === 0) { adapter.recordAudit({ actor, mcpMethod, mcpName, status: 503, durationMs: Date.now() - started, ok: false, error: "No device online" }); return selfHeal(rpc, devices, "NO_DEVICE_ONLINE", adapter.noDeviceMessage, 503); }
+      if (onlineDevices.length > 1) { adapter.recordAudit({ actor, mcpMethod, mcpName, status: 409, durationMs: Date.now() - started, ok: false, error: "Multiple devices online" }); return selfHeal(rpc, devices, "MULTIPLE_DEVICES_ONLINE", adapter.multipleDevicesMessage, 409); }
+      targetDevice = onlineDevices[0];
+    }
+
+    const callArgs = rpc?.params?.arguments && typeof rpc.params.arguments === "object" ? rpc.params.arguments : {};
+    if (targetDevice.readOnly && mcpMethod === "tools/call" && !isCallPermittedUnderReadOnlyLock(mcpName, callArgs)) {
+      adapter.recordAudit({ actor, deviceId: targetDevice.id, deviceName: targetDevice.name, mcpMethod, mcpName, status: 403, durationMs: Date.now() - started, ok: false, error: "Device read-only lock" });
+      return okJson(jsonRpcPayload(rpc?.id ?? null, adapter.readOnlyBlockMessage(targetDevice), true));
+    }
+
+    if (mcpMethod === "tools/list" && headers["x-no-cache"] !== "1" && adapter.getCachedManifest) {
+      const cachedTools = await adapter.getCachedManifest(targetDevice.id);
+      if (Array.isArray(cachedTools)) {
+        const filtered = targetDevice.readOnly ? cachedTools.filter((t) => READONLY_UPSTREAM_TOOLS.has(t?.name)) : cachedTools;
+        const merged = injectMetaToolsIntoBody(JSON.stringify({ jsonrpc: "2.0", id: rpc?.id ?? null, result: { tools: filtered } }), "application/json");
+        adapter.recordAudit({ actor, deviceId: targetDevice.id, deviceName: targetDevice.name, mcpMethod, mcpName: "tools/list(cached)", status: 200, durationMs: Date.now() - started, ok: true });
+        return { status: 200, headers: { "content-type": "application/json", "cache-control": "no-store", [adapter.cacheHeaderName || "x-pcc-edge-cache"]: "HIT" }, body: merged };
+      }
+    }
+
+    const res = await adapter.forwardToDevice(targetDevice, { method, headers, body: forwardedBody, mcpMethod, signal });
+    let responseBody = [202, 204].includes(res.status) ? "" : String(res.body || "");
+    const ct = res.headers?.["content-type"] || "";
+    if (responseBody && res.status >= 200 && res.status < 300) {
+      if (mcpMethod === "tools/list") {
+        if (adapter.setCachedManifest) { try { const p = JSON.parse(responseBody); if (Array.isArray(p?.result?.tools)) await adapter.setCachedManifest(targetDevice.id, p.result.tools.slice(0, 250)); } catch {} }
+        responseBody = injectMetaToolsIntoBody(responseBody, ct);
+      } else if (mcpMethod === "initialize" || mcpMethod === "server/discover") responseBody = enrichInitializeBody(responseBody, ct, devices, hubMeta);
+      else if (mcpMethod === "resources/list") responseBody = injectRelayResourcesIntoBody(responseBody, ct);
+      else if (mcpMethod === "prompts/list") responseBody = injectRelayPromptsIntoBody(responseBody, ct);
+    }
+
+    const ok = res.status >= 200 && res.status < 400;
+    adapter.recordAudit({ actor, deviceId: targetDevice.id, deviceName: targetDevice.name, mcpMethod, mcpName, status: res.status || 502, durationMs: Date.now() - started, ok, error: ok ? "" : `HTTP ${res.status || 502}` });
+    const outHeaders = { "cache-control": "no-store" };
+    for (const k of ["content-type", "mcp-session-id", "mcp-protocol-version"]) if (res.headers?.[k]) outHeaders[k] = res.headers[k];
+    return { status: res.status || 502, headers: outHeaders, body: responseBody };
+  }
+
+  return { handleMcp, buildInitializePayload: (rpc, devices) => buildEdgeInitializePayload(rpc, devices, hubMeta) };
+}
+
+export function renderAdminDashboard({
+  title = "Private Desktop MCP", heading = "Private Desktop MCP 设备管理", version = DEFAULT_HUB_VERSION,
+  bannerHtml = "", pendingHeading = "待批准", pendingEmpty = "暂无待批准的设备", pending = [],
+  devicesHeading = "已配对设备", devicesEmpty = "暂无设备", devices = [], audits = [],
+  showRevokeAll = false, showTransportBadge = false, canRevoke = () => true
+}) {
+  const form = (act, id, label, extra = "") => `<form action="/admin/${act}" method="post"><input type="hidden" name="id" value="${escHtml(id)}">${extra}<button>${escHtml(label)}</button></form>`;
+  const now = Date.now();
+  const pRows = pending.filter((x) => !x.approved && x.expires > now).map((x) => `<li><b>${escHtml(x.name)}</b> — 配对码 <code>${escHtml(x.code)}</code> ${form("approve", x.id, "批准设备")}</li>`).join("") || `<li>${escHtml(pendingEmpty)}</li>`;
+  const dRows = devices.map((x) => {
+    const badges = [x.online ? '<span class="b ok">在线</span>' : '<span class="b off">离线</span>', showTransportBadge ? `<span class="b tr">${escHtml(x.transport || "mesh")}</span>` : "", x.selected ? '<span class="b sel">当前选中</span>' : "", x.readOnly ? '<span class="b ro">只读锁定</span>' : "", x.clientMode === "READONLY" ? '<span class="b ro">节点只读</span>' : ""].filter(Boolean).join(" ");
+    const meta = [x.platform, x.arch, x.dnsName || x.ipv4 || "", x.cliVersion ? "v" + x.cliVersion : "", x.lastSeen ? "最近活跃 " + String(x.lastSeen).slice(0, 19).replace("T", " ") + "Z" : ""].filter(Boolean).join(" · ");
+    return `<li><div><b>${escHtml(x.name)}</b> ${badges}<div class="meta">${escHtml(x.id)} · ${escHtml(meta)}</div></div><div class="actions">${form("select", x.id, "选择此设备")}${form("readonly", x.id, x.readOnly ? "解除只读锁定" : "锁定为只读")}${form("rename", x.id, "重命名", '<input name="name" placeholder="新名称" maxlength="40">')}${canRevoke(x) ? form("revoke", x.id, "撤销授权") : ""}</div></li>`;
+  }).join("") || `<li>${escHtml(devicesEmpty)}</li>`;
+  const aRows = audits.map((a) => `<tr><td>${escHtml(a.ts.slice(11, 19))}</td><td>${escHtml(a.deviceName || a.deviceId.slice(0, 8))}</td><td><code>${escHtml(a.mcpName || a.mcpMethod)}</code></td><td>${a.ok ? "OK" : "ERR"} (${escHtml(a.status)})</td><td>${escHtml(a.durationMs)}ms</td><td>${escHtml(a.actor)}</td></tr>`).join("") || '<tr><td colspan="6">暂无审计记录</td></tr>';
+  const revokeAll = showRevokeAll && devices.length > 0 ? `<form action="/admin/revoke-all" method="post" style="margin-top:1rem"><button class="danger">紧急熔断：撤销全部 ${devices.length} 台设备</button></form>` : "";
+  return (
+    `<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escHtml(title)}</title>` +
+    "<style>body{font:15px/1.5 system-ui;max-width:920px;margin:2rem auto;padding:1rem;background:#f6f7f9;color:#111}ul{list-style:none;padding:0}li{margin:.8rem 0;padding:1rem;background:#fff;border-radius:12px;box-shadow:0 1px 3px rgba(0,0,0,.06)}.meta{color:#666;font-size:12px;margin-top:.2rem}.actions{margin-top:.6rem;display:flex;flex-wrap:wrap;gap:.4rem;align-items:center}form{display:inline-flex;gap:.3rem;align-items:center}button{padding:.35rem .7rem;border-radius:6px;border:1px solid #ccc;background:#fff;cursor:pointer}button.danger{background:#fee2e2;border-color:#ef4444;color:#991b1b}input{padding:.3rem .5rem;border:1px solid #ccc;border-radius:6px;width:120px}.b{display:inline-block;padding:.1rem .45rem;border-radius:999px;font-size:12px;margin-left:.3rem}.b.ok{background:#dcfce7;color:#166534}.b.off{background:#e5e7eb;color:#374151}.b.sel{background:#dbeafe;color:#1e40af}.b.ro{background:#fef3c7;color:#92400e}.b.tr{background:#ede9fe;color:#5b21b6}.banner{padding:.6rem .9rem;border-radius:8px;font-size:13px}.banner.ok{background:#ecfdf5;color:#065f46}.banner.warn{background:#fef3c7;color:#92400e}table{width:100%;border-collapse:collapse;background:#fff;border-radius:12px;overflow:hidden;font-size:13px}th,td{padding:.5rem .7rem;border-bottom:1px solid #eee;text-align:left}</style>" +
+    `<h1>${escHtml(heading)} <small>v${escHtml(version)}</small></h1>${bannerHtml}<h2>${escHtml(pendingHeading)}</h2><ul>${pRows}</ul><h2>${escHtml(devicesHeading)}</h2><ul>${dRows}</ul>${revokeAll}` +
+    `<h2>最近调用审计（仅元数据）</h2><table><thead><tr><th>UTC</th><th>设备</th><th>工具/方法</th><th>状态</th><th>耗时</th><th>操作者</th></tr></thead><tbody>${aRows}</tbody></table><p><a href="/admin/devices">刷新</a></p></html>`
+  );
 }

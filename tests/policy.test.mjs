@@ -235,3 +235,14 @@ test("readonly mode authorizes a call against annotations learned from tools/lis
   // Call carries NO _meta annotations; must still be allowed from learned annotations
   assert.equal(evaluateToolCall(call("winremote__snapshot"), policy).allowed, true);
 });
+
+test("protected connector credential directory blocks shell glob wildcards without literal device.json", () => {
+  const dir = path.join(os.tmpdir(), "PrivateDesktopMCP");
+  const policy = createPolicy({ protectedDirs: [dir] });
+  const globBypass = evaluateToolCall(
+    { method: "tools/call", params: { name: "turbo_exec", arguments: { command: "cat ~/.config/PrivateDesktopMCP/*" } } },
+    policy
+  );
+  assert.equal(globBypass.allowed, false);
+  assert.match(globBypass.reason, /credentials via shell/i);
+});

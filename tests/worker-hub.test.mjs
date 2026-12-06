@@ -861,3 +861,92 @@ test("DeviceHub supports relay_batch multi-device parallel fan-out, edge manifes
     restore();
   }
 });
+
+test("DeviceHub preserves Turn-0 context and edge manifest cache across DO hibernation, resists reconnect close races, and rejects >1MB chunked streams", async () => {
+  const { hub, ctx, restore } = createHubEnv();
+  const base = "https://private-desktop-device-relay.ljx2043979076.workers.dev";
+  try {
+    let wsReqCount = 0;
+    const dev = await pairAndConnect(hub, "HibPC", (raw, ws) => {
+      const msg = JSON.parse(raw);
+      if (msg.kind === "request") {
+        wsReqCount++;
+        const rpc = JSON.parse(msg.body || "{}");
+        hub.webSocketMessage(ws, JSON.stringify({ kind: "response", id: msg.id, status: 200, headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { tools: [] } }) }));
+      }
+    });
+
+    await hub.webSocketMessage(
+      dev.serverWs,
+      JSON.stringify({
+        kind: "manifest",
+        tools: [{ name: "turbo_read_files", inputSchema: { type: "object", properties: {} } }],
+        context: { username: "dev", shell: "bash", cwd: "/repo/app", gitBranch: "main" }
+      })
+    );
+
+    // Simulate Cloudflare DO Hibernation: brand new DeviceHub instance with empty in-memory maps on same ctx/storage/WS
+    const awakenedHub = new DeviceHub(ctx, {});
+    assert.equal(awakenedHub.toolManifests.size, 0);
+    assert.equal(awakenedHub.deviceContexts.size, 0);
+
+    const awakenedList = await awakenedHub.list();
+    assert.equal(awakenedList[0].context.cwd, "/repo/app");
+    assert.equal(awakenedList[0].context.gitBranch, "main");
+
+    const cachedToolsRes = await awakenedHub.fetch(
+      new Request(`${base}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-pcc-actor": "owner@example.com" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" })
+      })
+    );
+    assert.equal(cachedToolsRes.headers.get("x-pcc-edge-cache"), "HIT");
+    assert.equal(wsReqCount, 0);
+
+    // Reconnect same device: closing the old socket afterwards must NOT wipe the new socket's manifest
+    const oldWs = dev.serverWs;
+    const reconnectRes = await awakenedHub.fetch(
+      new Request(`${base}/relay/ws`, {
+        method: "GET",
+        headers: {
+          upgrade: "websocket",
+          authorization: `Bearer ${dev.creds.token}`,
+          "x-device-id": dev.creds.deviceId
+        }
+      })
+    );
+    assert.equal(reconnectRes.status, 101);
+    const newWs = awakenedHub.open().get(dev.creds.deviceId).ws;
+    await awakenedHub.webSocketMessage(newWs, JSON.stringify({ kind: "manifest", tools: [{ name: "turbo_sysinfo", inputSchema: { type: "object", properties: {} } }] }));
+    await awakenedHub.webSocketClose(oldWs);
+    const afterRaceRes = await awakenedHub.fetch(
+      new Request(`${base}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" })
+      })
+    );
+    assert.equal(afterRaceRes.headers.get("x-pcc-edge-cache"), "HIT");
+
+    // Streaming chunked body > 1 MiB (without Content-Length) is rejected with 413
+    const chunk = new Uint8Array(300 * 1024).fill(65);
+    const stream = new ReadableStream({
+      start(controller) {
+        for (let i = 0; i < 5; i++) controller.enqueue(chunk);
+        controller.close();
+      }
+    });
+    const bigRes = await awakenedHub.fetch(
+      new Request(`${base}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: stream,
+        duplex: "half"
+      })
+    );
+    assert.equal(bigRes.status, 413);
+  } finally {
+    restore();
+  }
+});

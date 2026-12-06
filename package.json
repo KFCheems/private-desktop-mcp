@@ -1,6 +1,6 @@
 {
   "name": "@juexibobi/private-desktop-mcp",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Ultra-fast zero-hop multi-device local PC MCP bridge for Gemini Web, Claude, Codex & Tailscale Mesh",
   "license": "MIT",
   "type": "module",

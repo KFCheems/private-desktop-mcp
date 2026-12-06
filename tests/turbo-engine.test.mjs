@@ -343,3 +343,54 @@ test("CLI bench --json emits structured Turbo benchmark metrics", () => {
   assert.ok(parsed.benchmarks.singleReadSpeedup > 1);
   assert.ok(parsed.benchmarks.multiFile24Speedup > 1);
 });
+
+test("TurboEngine handles Windows CRLF edits, UTF-8 safe byte slicing, and standalone --allow-dir + default cwd jail", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pcc-turbo-v09-"));
+  const outsideFile = path.join(os.tmpdir(), `pcc-outside-v09-${Date.now()}.txt`);
+  fs.writeFileSync(outsideFile, "outside-secret");
+
+  const crlfFile = path.join(tmpDir, "win.txt");
+  fs.writeFileSync(crlfFile, "alpha\r\nbeta\r\ngamma\r\n");
+
+  const utf8File = path.join(tmpDir, "cjk.txt");
+  fs.writeFileSync(utf8File, "你好世界🚀".repeat(500), "utf8");
+
+  const policy = createPolicy({ allowDirs: [tmpDir], dlp: true });
+  const engine = createTurboEngine({ policy });
+
+  try {
+    // 1. CRLF-smart edit: LF-only old_text/new_text succeeds on CRLF file and preserves \r\n
+    const editRes = await engine.executeTool("turbo_edit", {
+      edits: [{ path: crlfFile, old_text: "alpha\nbeta", new_text: "ALPHA\nBETA" }]
+    });
+    assert.equal(editRes.isError, false);
+    assert.equal(fs.readFileSync(crlfFile, "utf8"), "ALPHA\r\nBETA\r\ngamma\r\n");
+
+    // 2. UTF-8 safe byte slicing never exceeds max_total_bytes and never creates U+FFFD broken runes
+    const readRes = await engine.executeTool("turbo_read_files", {
+      paths: [utf8File],
+      line_numbers: false,
+      max_total_bytes: 1025
+    });
+    assert.equal(readRes.isError, false);
+    const content = readRes.structuredContent.files[0].content;
+    assert.ok(Buffer.byteLength(content, "utf8") <= 1025);
+    assert.ok(!content.includes("\uFFFD"), "UTF-8 truncation produced replacement character U+FFFD");
+
+    // 3. Standalone TurboEngine defense-in-depth blocks reading/writing outside --allow-dir
+    const escapeRead = await engine.executeTool("read_file", { path: outsideFile });
+    assert.equal(escapeRead.isError, true);
+    assert.match(escapeRead.content[0].text, /blocked by local directory/i);
+
+    // 4. Omitting cwd in turbo_exec defaults to allowDirs[0] instead of escaping to process.cwd()
+    const cwdRes = await engine.executeTool("turbo_exec", {
+      command: `${JSON.stringify(process.execPath)} -e "console.log(process.cwd())"`
+    });
+    assert.equal(cwdRes.isError, false);
+    assert.equal(fs.realpathSync(cwdRes.structuredContent.stdout.trim()), fs.realpathSync(tmpDir));
+  } finally {
+    engine.shutdown();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    try { fs.unlinkSync(outsideFile); } catch {}
+  }
+});

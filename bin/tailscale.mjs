@@ -1,14 +1,12 @@
 import fs from "node:fs";
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { constantTimeEqual } from "../core/mcp-hub.mjs";
 import { isTailscaleIp, normalizeIpHost } from "./proxy.mjs";
 
 export const DEFAULT_TAILSCALE_HTTPS_PORT = 8443;
 export const DEFAULT_TAILSCALE_DIRECT_PORT = 8718;
 
-export function stripTrailingDot(name) {
-  return String(name || "").trim().replace(/\.+$/, "");
-}
+export const stripTrailingDot = (name) => String(name || "").trim().replace(/\.+$/, "");
 
 export function isLoopbackIp(rawIp) {
   const ip = normalizeIpHost(rawIp);
@@ -16,14 +14,22 @@ export function isLoopbackIp(rawIp) {
 }
 
 export function extractForwardedPeerIp(headerValue) {
-  const parts = String(headerValue || "")
-    .split(",")
-    .map((s) => normalizeIpHost(s))
-    .filter(Boolean);
-  if (!parts.length) return "";
-  // Use the last entry appended by the trusted local tailscaled reverse proxy,
-  // preventing clients from spoofing leading X-Forwarded-For values.
-  return parts[parts.length - 1];
+  const parts = String(headerValue || "").split(",").map((s) => normalizeIpHost(s)).filter(Boolean);
+  // Rightmost entry appended by trusted local tailscaled reverse proxy (anti-spoofing)
+  return parts.length ? parts[parts.length - 1] : "";
+}
+
+function execFileAsync(bin, args, opts) {
+  return new Promise((resolve) => {
+    execFile(bin, args, opts, (error, stdout, stderr) => {
+      resolve({
+        error: error || null,
+        status: error ? (typeof error.code === "number" ? error.code : 1) : 0,
+        stdout: String(stdout || ""),
+        stderr: String(stderr || "")
+      });
+    });
+  });
 }
 
 export function findTailscaleBinary({
@@ -34,47 +40,25 @@ export function findTailscaleBinary({
 } = {}) {
   const explicit = String(env?.TAILSCALE_BIN || "").trim();
   if (explicit) return explicit;
-
   const candidates =
     platform === "win32"
-      ? [
-          "tailscale.exe",
-          "C:\\Program Files\\Tailscale\\tailscale.exe",
-          "C:\\Program Files (x86)\\Tailscale\\tailscale.exe"
-        ]
+      ? ["tailscale.exe", "C:\\Program Files\\Tailscale\\tailscale.exe", "C:\\Program Files (x86)\\Tailscale\\tailscale.exe"]
       : platform === "darwin"
-        ? [
-            "tailscale",
-            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-            "/opt/homebrew/bin/tailscale",
-            "/usr/local/bin/tailscale"
-          ]
+        ? ["tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale", "/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale"]
         : ["tailscale", "/usr/bin/tailscale", "/usr/local/bin/tailscale"];
-
-  for (const candidate of candidates) {
-    if (candidate.includes("/") || candidate.includes("\\")) {
-      if (existsSync(candidate)) return candidate;
+  for (const c of candidates) {
+    if (c.includes("/") || c.includes("\\")) {
+      if (existsSync(c)) return c;
       continue;
     }
-    const probe = spawnSyncFn(candidate, ["version"], {
-      encoding: "utf8",
-      timeout: 2500,
-      windowsHide: true
-    });
-    if (!probe.error || probe.error.code !== "ENOENT") {
-      return candidate;
-    }
+    const probe = spawnSyncFn(c, ["version"], { encoding: "utf8", timeout: 2500, windowsHide: true });
+    if (!probe.error || probe.error.code !== "ENOENT") return c;
   }
   return null;
 }
 
-function pickIpv4(ips = []) {
-  return ips.find((ip) => /^\d{1,3}(?:\.\d{1,3}){3}$/.test(String(ip))) || "";
-}
-
-function pickIpv6(ips = []) {
-  return ips.find((ip) => String(ip).includes(":")) || "";
-}
+const pickIpv4 = (ips = []) => ips.find((ip) => /^\d{1,3}(?:\.\d{1,3}){3}$/.test(String(ip))) || "";
+const pickIpv6 = (ips = []) => ips.find((ip) => String(ip).includes(":")) || "";
 
 function normalizeUserMap(rawUsers) {
   const map = new Map();
@@ -82,11 +66,7 @@ function normalizeUserMap(rawUsers) {
   for (const [key, u] of Object.entries(rawUsers)) {
     if (!u || typeof u !== "object") continue;
     const id = String(u.ID ?? key);
-    map.set(id, {
-      id,
-      loginName: String(u.LoginName || "").trim().toLowerCase(),
-      displayName: String(u.DisplayName || "").trim()
-    });
+    map.set(id, { id, loginName: String(u.LoginName || "").trim().toLowerCase(), displayName: String(u.DisplayName || "").trim() });
   }
   return map;
 }
@@ -101,151 +81,65 @@ function normalizeNode(raw, users, selfUserId = "") {
   const isTagged = tags.length > 0 || loginName === "tagged-devices";
   const dnsName = stripTrailingDot(raw.DNSName || "");
   const hostName = String(raw.HostName || (dnsName ? dnsName.split(".")[0] : "") || "").trim();
-  const id = String(raw.ID || raw.PublicKey || dnsName || hostName || "");
   return {
-    id,
-    hostName,
-    dnsName,
-    ips,
-    ipv4: pickIpv4(ips),
-    ipv6: pickIpv6(ips),
+    id: String(raw.ID || raw.PublicKey || dnsName || hostName || ""),
+    hostName, dnsName, ips, ipv4: pickIpv4(ips), ipv6: pickIpv6(ips),
     os: String(raw.OS || "unknown").toLowerCase(),
     online: raw.Online !== undefined ? Boolean(raw.Online) : true,
     active: Boolean(raw.Active),
-    userId,
-    loginName,
-    displayName: user?.displayName || "",
-    tags,
-    isTagged,
-    lastSeen: raw.LastSeen || null,
-    relay: String(raw.Relay || ""),
-    curAddr: String(raw.CurAddr || ""),
+    userId, loginName, displayName: user?.displayName || "",
+    tags, isTagged, lastSeen: raw.LastSeen || null,
+    relay: String(raw.Relay || ""), curAddr: String(raw.CurAddr || ""),
     isSameUser: Boolean(selfUserId && userId && userId === selfUserId && !isTagged)
   };
 }
 
 export function parseTailscaleStatus(raw) {
   if (!raw || typeof raw !== "object") {
-    return {
-      running: false,
-      backendState: "Unknown",
-      magicDnsSuffix: "",
-      certDomains: [],
-      httpsEnabled: false,
-      self: null,
-      peers: []
-    };
+    return { running: false, backendState: "Unknown", magicDnsSuffix: "", certDomains: [], httpsEnabled: false, self: null, peers: [] };
   }
   const backendState = String(raw.BackendState || "Unknown");
   const running = backendState === "Running";
   const users = normalizeUserMap(raw.User);
-  const selfRaw = raw.Self || null;
-  const selfUserId = selfRaw?.UserID !== undefined && selfRaw?.UserID !== null ? String(selfRaw.UserID) : "";
-  const self = normalizeNode(selfRaw, users, selfUserId);
+  const selfUserId = raw.Self?.UserID !== undefined && raw.Self?.UserID !== null ? String(raw.Self.UserID) : "";
+  const self = normalizeNode(raw.Self, users, selfUserId);
   if (self) self.online = running;
-
-  const certDomains = Array.isArray(raw.CertDomains)
-    ? raw.CertDomains.map((d) => stripTrailingDot(d)).filter(Boolean)
-    : [];
+  const certDomains = Array.isArray(raw.CertDomains) ? raw.CertDomains.map((d) => stripTrailingDot(d)).filter(Boolean) : [];
   const magicDnsSuffix = stripTrailingDot(raw.MagicDNSSuffix || raw.CurrentTailnet?.MagicDNSSuffix || "");
-  const peerMap = raw.Peer && typeof raw.Peer === "object" ? raw.Peer : {};
-  const peers = [];
-  for (const rawPeer of Object.values(peerMap)) {
-    const peer = normalizeNode(rawPeer, users, selfUserId);
-    if (peer) peers.push(peer);
-  }
-  peers.sort((a, b) => Number(b.online) - Number(a.online) || a.hostName.localeCompare(b.hostName));
-
-  return {
-    running,
-    backendState,
-    magicDnsSuffix,
-    certDomains,
-    httpsEnabled: certDomains.length > 0,
-    self,
-    peers
-  };
+  const peers = Object.values(raw.Peer && typeof raw.Peer === "object" ? raw.Peer : {})
+    .map((p) => normalizeNode(p, users, selfUserId))
+    .filter(Boolean)
+    .sort((a, b) => Number(b.online) - Number(a.online) || a.hostName.localeCompare(b.hostName));
+  return { running, backendState, magicDnsSuffix, certDomains, httpsEnabled: certDomains.length > 0, self, peers };
 }
 
-export function getTailscaleStatus({
-  bin = null,
-  platform = process.platform,
-  env = process.env,
-  existsSync = fs.existsSync,
-  spawnSyncFn = spawnSync
-} = {}) {
-  const resolvedBin = bin || findTailscaleBinary({ platform, env, existsSync, spawnSyncFn });
-  if (!resolvedBin) {
-    return {
-      installed: false,
-      running: false,
-      backendState: "NotInstalled",
-      magicDnsSuffix: "",
-      certDomains: [],
-      httpsEnabled: false,
-      self: null,
-      peers: [],
-      error: "Tailscale CLI not found"
-    };
-  }
-
-  const res = spawnSyncFn(resolvedBin, ["status", "--json"], {
-    encoding: "utf8",
-    timeout: 5000,
-    windowsHide: true,
-    maxBuffer: 4 * 1024 * 1024
-  });
-  if (res.error) {
-    return {
-      installed: true,
-      bin: resolvedBin,
-      running: false,
-      backendState: "Error",
-      magicDnsSuffix: "",
-      certDomains: [],
-      httpsEnabled: false,
-      self: null,
-      peers: [],
-      error: res.error.message || "Failed to execute tailscale status"
-    };
-  }
-  if (res.status !== 0) {
-    const errText = String(res.stderr || res.stdout || "").trim().slice(0, 180);
-    return {
-      installed: true,
-      bin: resolvedBin,
-      running: false,
-      backendState: "Stopped",
-      magicDnsSuffix: "",
-      certDomains: [],
-      httpsEnabled: false,
-      self: null,
-      peers: [],
-      error: errText || `tailscale status exited with code ${res.status}`
-    };
-  }
-
+function statusFromExecResult(resolvedBin, res) {
+  const empty = { installed: true, bin: resolvedBin, running: false, magicDnsSuffix: "", certDomains: [], httpsEnabled: false, self: null, peers: [] };
+  if (res.error) return { ...empty, backendState: "Error", error: res.error.message || "Failed to execute tailscale status" };
+  if (res.status !== 0) return { ...empty, backendState: "Stopped", error: String(res.stderr || res.stdout || "").trim().slice(0, 180) || `tailscale status exited with code ${res.status}` };
   try {
-    const parsed = parseTailscaleStatus(JSON.parse(res.stdout || "{}"));
-    return {
-      installed: true,
-      bin: resolvedBin,
-      ...parsed
-    };
+    return { installed: true, bin: resolvedBin, ...parseTailscaleStatus(JSON.parse(res.stdout || "{}")) };
   } catch (e) {
-    return {
-      installed: true,
-      bin: resolvedBin,
-      running: false,
-      backendState: "ParseError",
-      magicDnsSuffix: "",
-      certDomains: [],
-      httpsEnabled: false,
-      self: null,
-      peers: [],
-      error: "Invalid JSON from tailscale status: " + (e?.message || e)
-    };
+    return { ...empty, backendState: "ParseError", error: "Invalid JSON from tailscale status: " + (e?.message || e) };
   }
+}
+
+const NOT_INSTALLED_STATUS = {
+  installed: false, running: false, backendState: "NotInstalled",
+  magicDnsSuffix: "", certDomains: [], httpsEnabled: false, self: null, peers: [], error: "Tailscale CLI not found"
+};
+
+export function getTailscaleStatus({ bin = null, platform = process.platform, env = process.env, existsSync = fs.existsSync, spawnSyncFn = spawnSync } = {}) {
+  const resolvedBin = bin || findTailscaleBinary({ platform, env, existsSync, spawnSyncFn });
+  if (!resolvedBin) return { ...NOT_INSTALLED_STATUS };
+  return statusFromExecResult(resolvedBin, spawnSyncFn(resolvedBin, ["status", "--json"], { encoding: "utf8", timeout: 5000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }));
+}
+
+export async function getTailscaleStatusAsync({ bin = null, platform = process.platform, env = process.env, existsSync = fs.existsSync, spawnSyncFn = spawnSync } = {}) {
+  const resolvedBin = bin || findTailscaleBinary({ platform, env, existsSync, spawnSyncFn });
+  if (!resolvedBin) return { ...NOT_INSTALLED_STATUS };
+  const res = await execFileAsync(resolvedBin, ["status", "--json"], { encoding: "utf8", timeout: 5000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 });
+  return statusFromExecResult(resolvedBin, res);
 }
 
 export function parseWhoIsOutput(raw) {
@@ -253,94 +147,66 @@ export function parseWhoIsOutput(raw) {
   const node = raw.Node || {};
   const profile = raw.UserProfile || {};
   const loginName = String(profile.LoginName || "").trim().toLowerCase();
-  const displayName = String(profile.DisplayName || "").trim();
   const tags = Array.isArray(node.Tags) ? node.Tags.map((t) => String(t).trim().toLowerCase()).filter(Boolean) : [];
-  const ips = Array.isArray(node.Addresses)
-    ? node.Addresses.map((cidr) => normalizeIpHost(String(cidr).split("/")[0])).filter(Boolean)
-    : [];
+  const ips = Array.isArray(node.Addresses) ? node.Addresses.map((c) => normalizeIpHost(String(c).split("/")[0])).filter(Boolean) : [];
   const dnsName = stripTrailingDot(node.Name || "");
-  const nodeName = String(node.ComputedName || node.Hostinfo?.Hostname || (dnsName ? dnsName.split(".")[0] : "")).trim();
-  const nodeId = String(node.StableID || node.ID || "").trim();
-  const userId = profile.ID !== undefined && profile.ID !== null ? String(profile.ID) : String(node.User || "");
-  const isTagged = tags.length > 0 || loginName === "tagged-devices";
   return {
     ok: true,
-    userId,
+    userId: profile.ID !== undefined && profile.ID !== null ? String(profile.ID) : String(node.User || ""),
     loginName,
-    displayName,
-    nodeId,
-    nodeName,
-    dnsName,
-    tags,
-    ips,
-    isTagged
+    displayName: String(profile.DisplayName || "").trim(),
+    nodeId: String(node.StableID || node.ID || "").trim(),
+    nodeName: String(node.ComputedName || node.Hostinfo?.Hostname || (dnsName ? dnsName.split(".")[0] : "")).trim(),
+    dnsName, tags, ips,
+    isTagged: tags.length > 0 || loginName === "tagged-devices"
   };
 }
 
-export function createWhoIsResolver({
-  bin = "tailscale",
-  spawnSyncFn = spawnSync,
-  ttlMs = 15000,
-  maxEntries = 256,
-  now = () => Date.now()
-} = {}) {
+export function createWhoIsResolver({ bin = "tailscale", spawnSyncFn = null, ttlMs = 15000, maxEntries = 256, now = () => Date.now() } = {}) {
   const cache = new Map();
+  const inflight = new Map();
 
   return async function resolveWhoIs(rawIp) {
     const ip = normalizeIpHost(rawIp);
-    if (!isTailscaleIp(ip)) {
-      return { ok: false, error: "Not a Tailscale IP address" };
-    }
+    if (!isTailscaleIp(ip)) return { ok: false, error: "Not a Tailscale IP address" };
     const ts = now();
     const cached = cache.get(ip);
-    if (cached && cached.expiresAt > ts) {
-      return cached.value;
-    }
+    if (cached && cached.expiresAt > ts) return cached.value;
+    if (inflight.has(ip)) return inflight.get(ip);
 
-    const res = spawnSyncFn(bin, ["whois", "--json", ip], {
-      encoding: "utf8",
-      timeout: 4000,
-      windowsHide: true,
-      maxBuffer: 512 * 1024
-    });
-    if (res.error || res.status !== 0) {
-      return {
-        ok: false,
-        error: String(res.stderr || res.error?.message || `tailscale whois exited with ${res.status}`).trim().slice(0, 160)
-      };
-    }
+    const task = (async () => {
+      const opts = { encoding: "utf8", timeout: 4000, windowsHide: true, maxBuffer: 512 * 1024 };
+      // Use non-blocking async execFile in production; allow injected spawnSyncFn for deterministic unit tests
+      const res = typeof spawnSyncFn === "function"
+        ? spawnSyncFn(bin, ["whois", "--json", ip], opts)
+        : await execFileAsync(bin, ["whois", "--json", ip], opts);
+      if (res.error || res.status !== 0) {
+        return { ok: false, error: String(res.stderr || res.error?.message || `tailscale whois exited with ${res.status}`).trim().slice(0, 160) };
+      }
+      let parsed;
+      try { parsed = parseWhoIsOutput(JSON.parse(res.stdout || "{}")); } catch { return { ok: false, error: "Invalid JSON from tailscale whois" }; }
+      if (!parsed.ok) return parsed;
+      if (cache.size >= maxEntries) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey !== undefined) cache.delete(oldestKey);
+      }
+      cache.set(ip, { value: parsed, expiresAt: ts + ttlMs });
+      return parsed;
+    })();
 
-    let parsed;
-    try {
-      parsed = parseWhoIsOutput(JSON.parse(res.stdout || "{}"));
-    } catch {
-      return { ok: false, error: "Invalid JSON from tailscale whois" };
-    }
-    if (!parsed.ok) return parsed;
-
-    if (cache.size >= maxEntries) {
-      const oldestKey = cache.keys().next().value;
-      if (oldestKey !== undefined) cache.delete(oldestKey);
-    }
-    cache.set(ip, { value: parsed, expiresAt: ts + ttlMs });
-    return parsed;
+    inflight.set(ip, task);
+    try { return await task; } finally { inflight.delete(ip); }
   };
 }
 
-export function buildTailscaleNodeUrls(
-  tsStatus,
-  { httpsPort = DEFAULT_TAILSCALE_HTTPS_PORT, directPort = DEFAULT_TAILSCALE_DIRECT_PORT } = {}
-) {
+export function buildTailscaleNodeUrls(tsStatus, { httpsPort = DEFAULT_TAILSCALE_HTTPS_PORT, directPort = DEFAULT_TAILSCALE_DIRECT_PORT } = {}) {
   const dnsName = stripTrailingDot(tsStatus?.self?.dnsName || "");
   const ipv4 = String(tsStatus?.self?.ipv4 || "").trim();
   const httpsEnabled = Boolean(tsStatus?.httpsEnabled && dnsName);
   const httpsBase = httpsEnabled ? `https://${dnsName}${Number(httpsPort) === 443 ? "" : `:${httpsPort}`}` : "";
   const directBase = ipv4 ? `http://${ipv4}:${directPort}` : "";
   return {
-    dnsName,
-    ipv4,
-    httpsEnabled,
-    httpsBase,
+    dnsName, ipv4, httpsEnabled, httpsBase,
     httpsMcpUrl: httpsBase ? `${httpsBase}/mcp` : "",
     directBase,
     directMcpUrl: directBase ? `${directBase}/mcp` : "",
@@ -349,57 +215,38 @@ export function buildTailscaleNodeUrls(
   };
 }
 
-export function normalizeAllowedPrincipals({ selfStatus = null, allowedUsers = [], allowedTags = [] } = {}) {
-  const users = new Set(
-    (allowedUsers || [])
-      .map((u) => String(u || "").trim().toLowerCase())
-      .filter((u) => u && u !== "tagged-devices")
-  );
-  const tags = new Set(
-    (allowedTags || [])
-      .map((t) => {
-        const cleaned = String(t || "").trim().toLowerCase();
-        if (!cleaned) return "";
-        return cleaned.startsWith("tag:") ? cleaned : `tag:${cleaned}`;
-      })
-      .filter(Boolean)
-  );
+export function buildAllowedTailscaleHosts({ mode, bindHost = "", actualPort, httpsPort = DEFAULT_TAILSCALE_HTTPS_PORT, self = null }) {
+  const hosts = new Set();
+  const dns = stripTrailingDot(self?.dnsName || "").toLowerCase();
+  const shortHost = String(self?.hostName || "").trim().toLowerCase();
+  const ipv4 = String(self?.ipv4 || "").trim();
+  const ipv6 = String(self?.ipv6 || "").trim();
+  if (mode === "serve") {
+    for (const h of [`127.0.0.1:${actualPort}`, `localhost:${actualPort}`, `[::1]:${actualPort}`]) hosts.add(h);
+    for (const h of [dns, shortHost, ipv4].filter(Boolean)) { hosts.add(h); hosts.add(`${h}:${httpsPort}`); }
+  } else {
+    for (const h of [bindHost, ipv4, dns, shortHost].filter(Boolean)) hosts.add(`${h}:${actualPort}`);
+    if (ipv6) hosts.add(`[${ipv6}]:${actualPort}`);
+  }
+  return [...hosts];
+}
 
-  // Default strictly to the local Tailscale owner login when no explicit allowlist is supplied.
+export function normalizeAllowedPrincipals({ selfStatus = null, allowedUsers = [], allowedTags = [] } = {}) {
+  const users = new Set((allowedUsers || []).map((u) => String(u || "").trim().toLowerCase()).filter((u) => u && u !== "tagged-devices"));
+  const tags = new Set(
+    (allowedTags || []).map((t) => { const s = String(t || "").trim().toLowerCase(); return s ? (s.startsWith("tag:") ? s : `tag:${s}`) : ""; }).filter(Boolean)
+  );
   if (users.size === 0 && tags.size === 0) {
     const selfLogin = String(selfStatus?.self?.loginName || "").trim().toLowerCase();
-    if (selfLogin && !selfStatus?.self?.isTagged && selfLogin !== "tagged-devices") {
-      users.add(selfLogin);
-    }
+    if (selfLogin && !selfStatus?.self?.isTagged && selfLogin !== "tagged-devices") users.add(selfLogin);
   }
-
   return { users, tags };
 }
 
-function isAllowedHostHeader(hostHeader, allowedHosts = []) {
-  if (!allowedHosts || allowedHosts.length === 0) return true;
-  const normalized = String(hostHeader || "").trim().toLowerCase();
-  if (!normalized) return false;
-  return allowedHosts.some((h) => String(h || "").trim().toLowerCase() === normalized);
-}
-
-/**
- * Fail-closed zero-trust request authorizer for Tailscale ingress.
- * Supports:
- * - mode="serve": request arrives over loopback from local `tailscale serve` reverse proxy
- * - mode="direct": request arrives directly on Tailscale IPv4/IPv6 interface verified via `whois`
- */
 export async function authorizeTailscaleRequest({
-  mode = "serve",
-  headers = {},
-  remoteAddress = "",
-  selfStatus = null,
-  allowedUsers = [],
-  allowedTags = [],
-  sharedToken = "",
-  allowedHosts = [],
-  allowSameOrigin = false,
-  whoisFn = null
+  mode = "serve", headers = {}, remoteAddress = "", selfStatus = null,
+  allowedUsers = [], allowedTags = [], sharedToken = "", allowedHosts = [],
+  allowSameOrigin = false, whoisFn = null
 } = {}) {
   const getHeader = (name) => {
     const lower = name.toLowerCase();
@@ -410,196 +257,111 @@ export async function authorizeTailscaleRequest({
     return "";
   };
 
-  // 1. Strict Host header validation (anti-DNS-rebinding)
   const hostHeader = getHeader("host");
-  if (!isAllowedHostHeader(hostHeader, allowedHosts)) {
+  if (allowedHosts?.length > 0 && !allowedHosts.some((h) => String(h || "").trim().toLowerCase() === hostHeader.trim().toLowerCase())) {
     return { ok: false, status: 403, error: "Forbidden: invalid Host header" };
   }
 
-  // 2. Reject browser Origin header on MCP endpoints (anti-CSRF)
   const originHeader = getHeader("origin");
   if (originHeader) {
-    if (!allowSameOrigin) {
-      return { ok: false, status: 403, error: "Forbidden: browser Origin header not allowed" };
-    }
+    if (!allowSameOrigin) return { ok: false, status: 403, error: "Forbidden: browser Origin header not allowed" };
     let originHost = "";
-    try {
-      originHost = new URL(originHeader).host.toLowerCase();
-    } catch {
-      originHost = "";
-    }
+    try { originHost = new URL(originHeader).host.toLowerCase(); } catch {}
     if (!originHost || originHost !== hostHeader.trim().toLowerCase()) {
       return { ok: false, status: 403, error: "Forbidden: cross-origin request rejected" };
     }
   }
 
-  // 3. Optional shared Bearer token (defense-in-depth / mandatory when no principal allowlist exists)
   const tokenConfigured = Boolean(String(sharedToken || "").trim());
   if (tokenConfigured) {
     const auth = getHeader("authorization");
-    const prefix = "Bearer ";
-    if (!auth.startsWith(prefix) || !constantTimeEqual(auth.slice(prefix.length), sharedToken)) {
+    if (!auth.startsWith("Bearer ") || !constantTimeEqual(auth.slice(7), sharedToken)) {
       return { ok: false, status: 401, error: "Unauthorized: invalid Tailscale node bearer token" };
     }
   }
 
   const { users, tags } = normalizeAllowedPrincipals({ selfStatus, allowedUsers, allowedTags });
   if (users.size === 0 && tags.size === 0 && !tokenConfigured) {
-    return {
-      ok: false,
-      status: 503,
-      error: "Tailscale authorization not configured (self node is tagged or has no user login; pass --allow-ts-user, --allow-ts-tag, or --token)"
-    };
+    return { ok: false, status: 503, error: "Tailscale authorization not configured (self node is tagged or has no user login; pass --allow-ts-user, --allow-ts-tag, or --token)" };
   }
 
   const checkPrincipal = (loginName, peerTags = [], isTagged = false) => {
-    const normalizedLogin = String(loginName || "").trim().toLowerCase();
-    if (!isTagged && normalizedLogin && normalizedLogin !== "tagged-devices" && users.has(normalizedLogin)) {
-      return { allowed: true, actor: normalizedLogin };
-    }
+    const login = String(loginName || "").trim().toLowerCase();
+    if (!isTagged && login && login !== "tagged-devices" && users.has(login)) return { allowed: true, actor: login };
     for (const t of peerTags || []) {
-      const normalizedTag = String(t || "").trim().toLowerCase();
-      if (tags.has(normalizedTag)) {
-        return { allowed: true, actor: normalizedTag };
-      }
+      const tag = String(t || "").trim().toLowerCase();
+      if (tags.has(tag)) return { allowed: true, actor: tag };
     }
-    // If operator configured ONLY a shared Bearer token with no user/tag allowlist on a tagged node,
-    // allow authenticated Tailscale peers carrying the valid shared token.
-    if (users.size === 0 && tags.size === 0 && tokenConfigured) {
-      return { allowed: true, actor: normalizedLogin || peerTags?.[0] || "token-peer" };
-    }
+    if (users.size === 0 && tags.size === 0 && tokenConfigured) return { allowed: true, actor: login || peerTags?.[0] || "token-peer" };
     return { allowed: false };
   };
 
-  // 4. Direct Tailnet interface mode: verify peer IP cryptographically through tailscaled whois
   if (mode === "direct") {
     const peerIp = normalizeIpHost(remoteAddress);
-    if (!isTailscaleIp(peerIp)) {
-      return { ok: false, status: 403, error: "Forbidden: source IP is outside Tailscale CGNAT/ULA range" };
-    }
-    if (typeof whoisFn !== "function") {
-      return { ok: false, status: 503, error: "Tailscale WhoIs verifier unavailable" };
-    }
+    if (!isTailscaleIp(peerIp)) return { ok: false, status: 403, error: "Forbidden: source IP is outside Tailscale CGNAT/ULA range" };
+    if (typeof whoisFn !== "function") return { ok: false, status: 503, error: "Tailscale WhoIs verifier unavailable" };
     const whois = await whoisFn(peerIp);
-    if (!whois?.ok) {
-      return { ok: false, status: 403, error: `Tailscale WhoIs verification failed: ${whois?.error || "unknown"}` };
-    }
+    if (!whois?.ok) return { ok: false, status: 403, error: `Tailscale WhoIs verification failed: ${whois?.error || "unknown"}` };
     const verdict = checkPrincipal(whois.loginName, whois.tags, whois.isTagged);
-    if (!verdict.allowed) {
-      return {
-        ok: false,
-        status: 403,
-        error: `Forbidden: Tailscale peer (${whois.loginName || whois.tags.join(",") || peerIp}) is not in the allowlist`
-      };
-    }
-    return {
-      ok: true,
-      verified: true,
-      transport: "tailscale-direct",
-      actor: verdict.actor,
-      peer: { ...whois, ip: peerIp }
-    };
+    if (!verdict.allowed) return { ok: false, status: 403, error: `Forbidden: Tailscale peer (${whois.loginName || whois.tags.join(",") || peerIp}) is not in the allowlist` };
+    return { ok: true, verified: true, transport: "tailscale-direct", actor: verdict.actor, peer: { ...whois, ip: peerIp } };
   }
 
-  // 5. Tailscale Serve mode: must arrive from local tailscaled over loopback
   if (mode === "serve") {
-    if (!isLoopbackIp(remoteAddress)) {
-      return { ok: false, status: 403, error: "Forbidden: Tailscale Serve backend accepts loopback proxy traffic only" };
-    }
+    if (!isLoopbackIp(remoteAddress)) return { ok: false, status: 403, error: "Forbidden: Tailscale Serve backend accepts loopback proxy traffic only" };
     const headerLogin = getHeader("tailscale-user-login").trim().toLowerCase();
     const forwardedIp = extractForwardedPeerIp(getHeader("x-forwarded-for"));
-
     if (forwardedIp) {
-      if (!isTailscaleIp(forwardedIp)) {
-        return { ok: false, status: 403, error: "Forbidden: X-Forwarded-For is not a Tailscale IP" };
-      }
+      if (!isTailscaleIp(forwardedIp)) return { ok: false, status: 403, error: "Forbidden: X-Forwarded-For is not a Tailscale IP" };
       if (typeof whoisFn === "function") {
         const whois = await whoisFn(forwardedIp);
-        if (!whois?.ok) {
-          return { ok: false, status: 403, error: `Tailscale WhoIs check failed: ${whois?.error || "unknown"}` };
-        }
+        if (!whois?.ok) return { ok: false, status: 403, error: `Tailscale WhoIs check failed: ${whois?.error || "unknown"}` };
         if (headerLogin && !whois.isTagged && whois.loginName && headerLogin !== whois.loginName) {
           return { ok: false, status: 403, error: "Forbidden: Tailscale-User-Login mismatch with peer WhoIs" };
         }
         const verdict = checkPrincipal(whois.loginName || headerLogin, whois.tags, whois.isTagged);
-        if (!verdict.allowed) {
-          return {
-            ok: false,
-            status: 403,
-            error: `Forbidden: Tailscale peer (${whois.loginName || whois.tags.join(",") || forwardedIp}) is not authorized`
-          };
-        }
-        return {
-          ok: true,
-          verified: true,
-          transport: "tailscale-serve",
-          actor: verdict.actor,
-          peer: { ...whois, ip: forwardedIp }
-        };
+        if (!verdict.allowed) return { ok: false, status: 403, error: `Forbidden: Tailscale peer (${whois.loginName || whois.tags.join(",") || forwardedIp}) is not authorized` };
+        return { ok: true, verified: true, transport: "tailscale-serve", actor: verdict.actor, peer: { ...whois, ip: forwardedIp } };
       }
     }
-
-    if (!headerLogin) {
-      return { ok: false, status: 403, error: "Forbidden: missing Tailscale-User-Login header" };
-    }
+    if (!headerLogin) return { ok: false, status: 403, error: "Forbidden: missing Tailscale-User-Login header" };
     const verdict = checkPrincipal(headerLogin, [], headerLogin === "tagged-devices");
-    if (!verdict.allowed) {
-      return { ok: false, status: 403, error: `Forbidden: Tailscale user "${headerLogin}" is not authorized` };
-    }
-    return {
-      ok: true,
-      verified: true,
-      transport: "tailscale-serve",
-      actor: verdict.actor,
-      peer: { loginName: headerLogin, ip: forwardedIp || "" }
-    };
+    if (!verdict.allowed) return { ok: false, status: 403, error: `Forbidden: Tailscale user "${headerLogin}" is not authorized` };
+    return { ok: true, verified: true, transport: "tailscale-serve", actor: verdict.actor, peer: { loginName: headerLogin, ip: forwardedIp || "" } };
   }
 
   return { ok: false, status: 403, error: `Unsupported Tailscale auth mode "${mode}"` };
 }
 
-/**
- * Runs `tailscale serve` in foreground mode as a managed child process so that
- * stopping the CLI tears down only this temporary serve listener without touching
- * any unrelated persistent `tailscale serve --bg` rules.
- */
 export function spawnTailscaleServe({
-  bin = "tailscale",
-  localPort,
-  httpsPort = DEFAULT_TAILSCALE_HTTPS_PORT,
-  mountPath = "",
-  spawnFn = spawn,
-  onLog = () => {},
-  onExit = () => {}
+  bin = "tailscale", localPort, httpsPort = DEFAULT_TAILSCALE_HTTPS_PORT, mountPath = "",
+  spawnFn = spawn, onLog = () => {}, onExit = () => {}
 } = {}) {
-  const args = ["serve", `--https=${httpsPort}`];
-  if (mountPath) args.push(`--set-path=${mountPath}`);
-  args.push(`http://127.0.0.1:${localPort}`);
-
-  const child = spawnFn(bin, args, {
-    stdio: ["ignore", "pipe", "pipe"],
-    windowsHide: true
-  });
-
-  child.stdout?.on("data", (chunk) => {
-    const line = String(chunk).trim();
-    if (line) onLog("info", "[tailscale serve] " + line.slice(0, 240));
-  });
-  child.stderr?.on("data", (chunk) => {
-    const line = String(chunk).trim();
-    if (line) onLog("warn", "[tailscale serve] " + line.slice(0, 240));
-  });
-  child.on("exit", (code, signal) => {
-    onExit(code, signal);
-  });
-
-  const stop = () => {
-    try {
-      if (child.exitCode === null && !child.killed) {
-        child.kill("SIGTERM");
-      }
-    } catch {}
+  const args = ["serve", `--https=${httpsPort}`, ...(mountPath ? [`--set-path=${mountPath}`] : []), `http://127.0.0.1:${localPort}`];
+  const child = spawnFn(bin, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  child.stdout?.on("data", (c) => { const s = String(c).trim(); if (s) onLog("info", "[tailscale serve] " + s.slice(0, 240)); });
+  child.stderr?.on("data", (c) => { const s = String(c).trim(); if (s) onLog("warn", "[tailscale serve] " + s.slice(0, 240)); });
+  child.on("exit", (code, signal) => onExit(code, signal));
+  return {
+    child,
+    args,
+    stop: () => { try { if (child.exitCode === null && !child.killed) child.kill("SIGTERM"); } catch {} }
   };
+}
 
-  return { child, args, stop };
+export async function startServeWithCheck({ bin, localPort, httpsPort, spawnServeFn = spawnTailscaleServe, onLog = () => {}, onServerClose = async () => {} }) {
+  let earlyExit = null;
+  const handle = spawnServeFn({
+    bin, localPort, httpsPort, onLog,
+    onExit: (code, signal) => {
+      earlyExit = { code, signal };
+      if (code !== 0 && code !== null) onLog("warn", `⚠️ tailscale serve exited (code=${code}, signal=${signal || "none"})`);
+    }
+  });
+  await new Promise((r) => setTimeout(r, 350));
+  if (earlyExit && earlyExit.code !== 0) {
+    await onServerClose();
+    throw new Error(`tailscale serve failed to start (exit ${earlyExit.code}). Enable Tailscale Serve & HTTPS or pass --ts-direct.`);
+  }
+  return handle;
 }

@@ -15,18 +15,21 @@ export function parseRpc(body,contentType=""){
  }
  try{return JSON.parse(text)}catch{return null}
 }
-export function callInfo(body,requestId=""){
- const r=parseRpc(body)||{},params=r.params&&typeof r.params==="object"?r.params:{};
+export function callInfoFromRpc(r,requestId=""){
+ const rpc=r&&typeof r==="object"?r:{},params=rpc.params&&typeof rpc.params==="object"?rpc.params:{};
  const name=typeof params.name==="string"?compact(params.name,80):"";
  const args=params.arguments&&typeof params.arguments==="object"?params.arguments:{};
  return {
   requestId:safeId(requestId),
-  method:typeof r.method==="string"?compact(r.method,80):"unknown",
+  method:typeof rpc.method==="string"?compact(rpc.method,80):"unknown",
   name,
-  jsonRpcId:safeId(r.id),
+  jsonRpcId:safeId(rpc.id),
   args,
-  label:name||compact(r.method||"unknown",80)
+  label:name||compact(rpc.method||"unknown",80)
  };
+}
+export function callInfo(body,requestId=""){
+ return callInfoFromRpc(parseRpc(body),requestId);
 }
 export function requestBrief(call){
  const {args,name,method}=call;
@@ -71,10 +74,8 @@ function safeResultSummary(result,textBlocks){
  if(!hints.length&&result&&typeof result==="object")hints.push("fields="+Object.keys(result).length);
  return hints.join(" | ")||"no result";
 }
-export function responseBrief(body,contentType="",status=200){
- const rpc=parseRpc(body,contentType);
- const payloadSize=byteSize(body);
- if(!rpc)return {failed:status>=400,kind:"non-JSON response",summary:"response="+payloadSize+" bytes",error:"",bytes:payloadSize,trace:""};
+export function responseBriefFromRpc(rpc,payloadSize=0,status=200){
+ if(!rpc||typeof rpc!=="object")return {failed:status>=400,kind:"non-JSON response",summary:"response="+payloadSize+" bytes",error:"",bytes:payloadSize,trace:""};
  const error=rpc.error&&typeof rpc.error==="object"?rpc.error:null;
  const result=rpc.result&&typeof rpc.result==="object"?rpc.result:null;
  const blocks=getTextBlocks(result);
@@ -88,6 +89,9 @@ export function responseBrief(body,contentType="",status=200){
   bytes:payloadSize,
   trace:blocks.join("\n")
  };
+}
+export function responseBrief(body,contentType="",status=200){
+ return responseBriefFromRpc(parseRpc(body,contentType),byteSize(body),status);
 }
 export function safeTraceRequest(call,limit=1200){
  const value=call.args;

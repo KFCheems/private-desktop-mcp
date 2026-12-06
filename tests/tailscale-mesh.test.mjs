@@ -271,7 +271,7 @@ test("TailnetMeshHub orchestrates multiple Tailscale peers with isolated upstrea
     port: 0,
     exposeTailscale: false,
     hubOptions: {
-      version: "0.8.0",
+      version: "0.9.0",
       statePath,
       discoverTailscale: false,
       staticPeers: [
@@ -457,7 +457,7 @@ test("TailnetMeshHub orchestrates multiple Tailscale peers with isolated upstrea
         "X-Device-ID": creds.deviceId,
         "X-Device-Platform": "win32",
         "X-Device-Arch": "x64",
-        "X-Device-Version": "0.8.0",
+        "X-Device-Version": "0.9.0",
         "X-Device-Mode": "FULL"
       }
     });
@@ -468,7 +468,7 @@ test("TailnetMeshHub orchestrates multiple Tailscale peers with isolated upstrea
     wsClient.on("message", (raw) => {
       const m = JSON.parse(String(raw));
       if (m.kind === "ping") {
-        wsClient.send(JSON.stringify({ kind: "pong", id: m.id, uptimeMs: 500, gatewayReady: true, mode: "FULL", version: "0.8.0" }));
+        wsClient.send(JSON.stringify({ kind: "pong", id: m.id, uptimeMs: 500, gatewayReady: true, mode: "FULL", version: "0.9.0" }));
       } else if (m.kind === "request") {
         const rpc = JSON.parse(m.body || "{}");
         wsClient.send(
@@ -630,7 +630,7 @@ test("TailnetMeshHub auto-discovers only eligible same-user or allowed-tag onlin
             name: "AliceWin",
             platform: "win32",
             arch: "x64",
-            cliVersion: "0.8.0",
+            cliVersion: "0.9.0",
             mode: "FULL",
             gatewayReady: true
           }),
@@ -646,7 +646,7 @@ test("TailnetMeshHub auto-discovers only eligible same-user or allowed-tag onlin
             name: "GpuBox",
             platform: "linux",
             arch: "x64",
-            cliVersion: "0.8.0",
+            cliVersion: "0.9.0",
             mode: "READONLY",
             gatewayReady: true
           }),
@@ -671,4 +671,78 @@ test("TailnetMeshHub auto-discovers only eligible same-user or allowed-tag onlin
   // Bob's peer and offline peer were NEVER probed
   assert.ok(!probedUrls.some((u) => u.includes("bob-pc") || u.includes("100.64.0.20")));
   assert.ok(!probedUrls.some((u) => u.includes("sleeping") || u.includes("100.64.0.40")));
+});
+
+test("TailnetMeshHub deduplicates concurrent upstream initialize handshakes (single-flight) and handles malformed URLs safely", async () => {
+  const localToken = "c".repeat(64);
+  const gw = await startMockMcpGateway({ label: "RacePC", localToken, requireSession: true });
+  const bridge = createLocalBridge({
+    localBaseUrl: gw.url,
+    localGatewayToken: localToken,
+    policy: createPolicy({ readonly: false, dlp: true }),
+    isGatewayHealthy: () => true,
+    log: () => {}
+  });
+  const node = await startTailscaleNodeServer({
+    tsStatus: {
+      installed: true, running: true, httpsEnabled: true,
+      self: { id: "ts-race", hostName: "racepc", dnsName: "racepc.tail1234.ts.net", ipv4: "100.64.0.55", loginName: "alice@example.com", isTagged: false },
+      peers: []
+    },
+    localBridge: bridge,
+    deviceName: "RacePC",
+    skipServeSpawn: true,
+    whoisFn: async () => ({ ok: true, loginName: "alice@example.com", tags: [], isTagged: false, nodeName: "hub" }),
+    log: () => {}
+  });
+
+  const peerFetcher = (url, init = {}) => {
+    const headers = new Headers(init.headers || {});
+    headers.set("tailscale-user-login", "alice@example.com");
+    headers.set("x-forwarded-for", "100.64.0.1");
+    return fetch(url, { ...init, headers });
+  };
+
+  const hubSrv = await startTailnetMeshHubServer({
+    port: 0,
+    exposeTailscale: false,
+    hubOptions: {
+      discoverTailscale: false,
+      staticPeers: [parseStaticPeerSpec(`RacePC=http://127.0.0.1:${node.localPort}`)],
+      fetcher: peerFetcher,
+      log: () => {}
+    },
+    log: () => {}
+  });
+
+  try {
+    // 6 parallel calls via relay_batch against a fresh peer must trigger ONLY ONE initialize handshake!
+    const res = await fetch(hubSrv.endpointUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "relay_batch",
+          arguments: {
+            calls: Array.from({ length: 6 }, (_, i) => ({ device: "RacePC", tool: "read_file", arguments: { path: `f${i}.txt` } }))
+          }
+        }
+      })
+    });
+    const body = await res.json();
+    assert.equal(body.result.structuredContent.okCount, 6);
+    const initCalls = gw.seenCalls.filter((c) => c.method === "initialize");
+    assert.equal(initCalls.length, 1, `Expected 1 single-flight initialize call, got ${initCalls.length}`);
+
+    // Malformed URL parser check (import from tailscale-node)
+    const { parseRequestPathname } = await import("../bin/tailscale-node.mjs");
+    assert.equal(parseRequestPathname("http://[::1"), null);
+  } finally {
+    await hubSrv.close();
+    await node.close();
+    await gw.close();
+  }
 });
