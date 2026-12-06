@@ -312,9 +312,12 @@ test("TurboEngine supports turbo_write_file, turbo_fs, auto-async turbo_exec pro
     assert.equal(waited.structuredContent.exitCode, 0);
     assert.match(waited.structuredContent.stdout, /finished-ok/);
 
-    // 5. Background server started with background: true can be killed cleanly via turbo_job
+    // 5. Background server with nested subshell process is killed cleanly via process-group kill (no orphan leak on dash/Ubuntu!)
     const bg = await engine.executeTool("turbo_exec", {
-      command: `${JSON.stringify(process.execPath)} -e "setInterval(() => {}, 1000)"`,
+      command:
+        process.platform === "win32"
+          ? `${JSON.stringify(process.execPath)} -e "setInterval(() => {}, 1000)"`
+          : `sh -c '${JSON.stringify(process.execPath)} -e "setInterval(() => {}, 1000)" & wait'`,
       cwd: tmpDir,
       background: true
     });

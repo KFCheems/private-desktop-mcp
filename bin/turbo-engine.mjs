@@ -460,17 +460,39 @@ function appendBounded(buf, chunk, maxBytes) {
 }
 
 function killProcessTree(child, platform = process.platform) {
-  if (!child || child.exitCode !== null) return;
+  if (!child) return;
+  const pid = child.pid;
   try {
-    if (platform === "win32" && child.pid) {
-      spawnSync("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, timeout: 5000 });
-    } else {
-      child.kill("SIGTERM");
+    child.stdin?.destroy();
+  } catch {}
+  try {
+    child.stdout?.destroy();
+  } catch {}
+  try {
+    child.stderr?.destroy();
+  } catch {}
+  if (child.exitCode !== null) return;
+  try {
+    if (platform === "win32" && pid) {
+      spawnSync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, timeout: 5000 });
+    } else if (pid) {
+      // Kill the entire process group (-pid) so shells like Ubuntu's dash never orphan grandchild processes
+      try {
+        process.kill(-pid, "SIGTERM");
+      } catch {
+        try {
+          child.kill("SIGTERM");
+        } catch {}
+      }
       setTimeout(() => {
         try {
-          if (child.exitCode === null) child.kill("SIGKILL");
-        } catch {}
-      }, 1500).unref?.();
+          process.kill(-pid, "SIGKILL");
+        } catch {
+          try {
+            if (child.exitCode === null) child.kill("SIGKILL");
+          } catch {}
+        }
+      }, 300).unref?.();
     }
   } catch {}
 }
@@ -826,6 +848,7 @@ export function createTurboEngine({
           ? { ...process.env, ...Object.fromEntries(Object.entries(env).map(([k, v]) => [k, String(v)])) }
           : process.env,
       stdio: ["pipe", "pipe", "pipe"],
+      detached: platform !== "win32",
       windowsHide: true
     });
 
@@ -1252,7 +1275,17 @@ export function createTurboEngine({
 
         if (action === "kill") {
           job.aborted = true;
+          job.status = "killed";
+          job.finishedAt = Date.now();
+          if (job.hardTimer) {
+            clearTimeout(job.hardTimer);
+            job.hardTimer = null;
+          }
           killProcessTree(job.child, platform);
+          for (const fn of [...job.waiters]) {
+            job.waiters.delete(fn);
+            fn();
+          }
           return formatToolResult({ ok: true, jobId, status: "killed", pid: job.pid });
         }
 
