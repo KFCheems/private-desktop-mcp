@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isTailscaleTarget, normalizeIpHost } from "./proxy.mjs";
 
 export const SUPPORTED_CLIENTS = [
   "claude-code",
@@ -11,6 +12,17 @@ export const SUPPORTED_CLIENTS = [
   "gemini",
   "windsurf"
 ];
+
+export function isPrivateOrTailscaleUrl(urlStr) {
+  try {
+    const u = new URL(urlStr);
+    const h = normalizeIpHost(u.hostname);
+    if (h === "127.0.0.1" || h === "localhost" || h === "::1") return true;
+    return isTailscaleTarget(u.hostname);
+  } catch {
+    return false;
+  }
+}
 
 export function resolveClientConfigPath(
   client,
@@ -49,7 +61,7 @@ export function normalizeMcpEndpointUrl(relayUrl) {
   return trimmed.endsWith("/mcp") ? trimmed : `${trimmed}/mcp`;
 }
 
-function mergeJsonClientConfig(client, existingText, mcpUrl, serverName = "private-desktop") {
+function mergeJsonClientConfig(client, existingText, mcpUrl, serverName = "private-desktop", { bearerToken = "" } = {}) {
   let root = {};
   if (String(existingText || "").trim()) {
     const parsed = JSON.parse(existingText);
@@ -58,31 +70,39 @@ function mergeJsonClientConfig(client, existingText, mcpUrl, serverName = "priva
     }
   }
 
+  const authHeaders = bearerToken ? { headers: { Authorization: `Bearer ${bearerToken}` } } : {};
+  const privateEndpoint = isPrivateOrTailscaleUrl(mcpUrl);
+
   if (client === "vscode") {
     const servers = root.servers && typeof root.servers === "object" ? { ...root.servers } : {};
-    servers[serverName] = { type: "http", url: mcpUrl };
+    servers[serverName] = { type: "http", url: mcpUrl, ...authHeaders };
     root.servers = servers;
   } else if (client === "gemini") {
     const mcpServers = root.mcpServers && typeof root.mcpServers === "object" ? { ...root.mcpServers } : {};
-    mcpServers[serverName] = { httpUrl: mcpUrl, oauth: { enabled: true } };
+    mcpServers[serverName] = privateEndpoint
+      ? { httpUrl: mcpUrl, ...authHeaders }
+      : { httpUrl: mcpUrl, oauth: { enabled: true }, ...authHeaders };
     root.mcpServers = mcpServers;
   } else if (client === "cursor" || client === "windsurf") {
     const mcpServers = root.mcpServers && typeof root.mcpServers === "object" ? { ...root.mcpServers } : {};
-    mcpServers[serverName] = { url: mcpUrl };
+    mcpServers[serverName] = { url: mcpUrl, ...authHeaders };
     root.mcpServers = mcpServers;
   } else {
     // claude-code, claude-desktop, standard mcpServers
     const mcpServers = root.mcpServers && typeof root.mcpServers === "object" ? { ...root.mcpServers } : {};
-    mcpServers[serverName] = { type: "http", url: mcpUrl };
+    mcpServers[serverName] = { type: "http", url: mcpUrl, ...authHeaders };
     root.mcpServers = mcpServers;
   }
 
   return JSON.stringify(root, null, 2) + "\n";
 }
 
-function mergeCodexTomlConfig(existingText, mcpUrl, serverName = "private_desktop") {
+function mergeCodexTomlConfig(existingText, mcpUrl, serverName = "private_desktop", { bearerToken = "" } = {}) {
   const sectionHeader = `[mcp_servers.${serverName}]`;
-  const block = `${sectionHeader}\nurl = "${mcpUrl}"\n`;
+  const headersLine = bearerToken
+    ? `http_headers = { Authorization = ${JSON.stringify(`Bearer ${bearerToken}`)} }\n`
+    : "";
+  const block = `${sectionHeader}\nurl = ${JSON.stringify(mcpUrl)}\n${headersLine}`;
   const raw = String(existingText || "");
   if (!raw.trim()) return block;
 
@@ -99,6 +119,7 @@ export function configureMcpClient({
   relayUrl,
   serverName,
   configPath,
+  bearerToken = "",
   dryRun = false,
   platform = process.platform,
   homedir = os.homedir(),
@@ -136,8 +157,8 @@ export function configureMcpClient({
 
   const nextContent =
     normalizedClient === "codex"
-      ? mergeCodexTomlConfig(existingText, mcpUrl, serverName ? serverName.replace(/-/g, "_") : "private_desktop")
-      : mergeJsonClientConfig(normalizedClient, existingText, mcpUrl, serverName || "private-desktop");
+      ? mergeCodexTomlConfig(existingText, mcpUrl, serverName ? serverName.replace(/-/g, "_") : "private_desktop", { bearerToken })
+      : mergeJsonClientConfig(normalizedClient, existingText, mcpUrl, serverName || "private-desktop", { bearerToken });
 
   const changed = nextContent !== existingText;
   const action = !existed ? "create" : changed ? "update" : "unchanged";

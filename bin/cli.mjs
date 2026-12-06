@@ -10,32 +10,25 @@ import { ProxyAgent } from "undici";
 import { HttpsProxyAgent } from "https-proxy-agent";
 import { resolveProxyForUrl } from "./proxy.mjs";
 import { logLine, sanitizeText, setStdoutMode } from "./logging.mjs";
-import {
-  callInfo,
-  requestBrief,
-  requestDebug,
-  responseBrief,
-  safeTraceRequest,
-  safeTraceOutput,
-  shortCallId,
-  formatElapsed,
-  loggingOptions
-} from "./activity.mjs";
-import {
-  createPolicy,
-  evaluateToolCall,
-  filterToolsListBody,
-  redactOutboundResponse,
-  buildPolicyBlockedResponse
-} from "./policy.mjs";
+import { shortCallId, formatElapsed, loggingOptions } from "./activity.mjs";
+import { createPolicy } from "./policy.mjs";
+import { createLocalBridge } from "./local-bridge.mjs";
 import { SUPPORTED_CLIENTS, configureMcpClient } from "./client-setup.mjs";
+import {
+  DEFAULT_TAILSCALE_HTTPS_PORT,
+  DEFAULT_TAILSCALE_DIRECT_PORT,
+  getTailscaleStatus,
+  buildTailscaleNodeUrls
+} from "./tailscale.mjs";
+import { startTailscaleNodeServer } from "./tailscale-node.mjs";
+import { DEFAULT_HUB_PORT, startTailnetMeshHubServer } from "./tailscale-hub.mjs";
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const PKG_VERSION = (() => {
   try {
-    return JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version || "0.5.0";
+    return JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version || "0.6.0";
   } catch {
-    return "0.5.0";
+    return "0.6.0";
   }
 })();
 
@@ -43,11 +36,35 @@ const DEFAULT_RELAY = "https://private-desktop-device-relay.ljx2043979076.worker
 const HEARTBEAT_INTERVAL_MS = 25000;
 const MAX_GATEWAY_LOG_BYTES = 5 * 1024 * 1024;
 
+function parseCsvList(raw) {
+  return String(raw || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
 function parseArgs(argv) {
   let command = "";
   let subarg = "";
   let relay = process.env.PCC_RELAY_URL || DEFAULT_RELAY;
+  let relayExplicit = Boolean(process.env.PCC_RELAY_URL);
+  let transport = String(process.env.PCC_TRANSPORT || "").trim().toLowerCase();
   let port = Number(process.env.MCP_PORT || 8717);
+  let hubPort = Number(process.env.PCC_HUB_PORT || DEFAULT_HUB_PORT);
+  let tsHttpsPort = Number(process.env.PCC_TS_HTTPS_PORT || DEFAULT_TAILSCALE_HTTPS_PORT);
+  let tsDirectPort = Number(process.env.PCC_TS_PORT || DEFAULT_TAILSCALE_DIRECT_PORT);
+  let tsDirect = /^(1|true|yes)$/i.test(String(process.env.PCC_TS_DIRECT || ""));
+  let exposeTailscale = false;
+  let setupTailscale = false;
+  let setupHub = false;
+  let withLocal = false;
+  let includeSelf = false;
+  let discoverTailscale = true;
+  let allowAllTailnetPeers = false;
+  let defaultDevice = process.env.PCC_DEFAULT_DEVICE || "";
+  let sharedToken = process.env.PCC_TAILSCALE_TOKEN || "";
+  let peerToken = process.env.PCC_PEER_TOKEN || "";
+  let serverName = "";
   let deviceName = os.hostname();
   let readonly = /^(1|true|yes)$/i.test(String(process.env.PCC_READONLY || ""));
   let dlp = !/^(0|false|no)$/i.test(String(process.env.PCC_DLP || "true"));
@@ -61,14 +78,12 @@ function parseArgs(argv) {
     .split(path.delimiter)
     .map((s) => s.trim())
     .filter(Boolean);
-  const allowTools = String(process.env.PCC_ALLOW_TOOLS || "")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const denyTools = String(process.env.PCC_DENY_TOOLS || "")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const allowTools = parseCsvList(process.env.PCC_ALLOW_TOOLS);
+  const denyTools = parseCsvList(process.env.PCC_DENY_TOOLS);
+  const allowTsUsers = parseCsvList(process.env.PCC_ALLOW_TS_USERS);
+  const allowTsTags = parseCsvList(process.env.PCC_ALLOW_TS_TAGS);
+  const peerTags = parseCsvList(process.env.PCC_PEER_TAGS);
+  const staticPeers = parseCsvList(process.env.PCC_PEERS);
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -83,8 +98,31 @@ function parseArgs(argv) {
     const nextVal = () => (inlineVal !== null ? inlineVal : argv[++i] || "");
 
     if (flag === "--help" || flag === "-h") command = "help";
-    else if (flag === "--relay") relay = nextVal().replace(/\/+$/, "");
-    else if (flag === "--port") port = Number(nextVal());
+    else if (flag === "--relay") {
+      relay = nextVal().replace(/\/+$/, "");
+      relayExplicit = true;
+    } else if (flag === "--transport") transport = nextVal().trim().toLowerCase();
+    else if (flag === "--tailscale") {
+      if (!transport) transport = "tailscale";
+      setupTailscale = true;
+    } else if (flag === "--hybrid") {
+      transport = "hybrid";
+    } else if (flag === "--hub") {
+      setupHub = true;
+    } else if (flag === "--port") port = Number(nextVal());
+    else if (flag === "--hub-port") hubPort = Number(nextVal());
+    else if (flag === "--ts-https-port") tsHttpsPort = Number(nextVal());
+    else if (flag === "--ts-port") tsDirectPort = Number(nextVal());
+    else if (flag === "--ts-direct") tsDirect = true;
+    else if (flag === "--expose-tailscale") exposeTailscale = true;
+    else if (flag === "--with-local") withLocal = true;
+    else if (flag === "--include-self") includeSelf = true;
+    else if (flag === "--no-discover") discoverTailscale = false;
+    else if (flag === "--allow-all-tailnet-peers") allowAllTailnetPeers = true;
+    else if (flag === "--default-device") defaultDevice = nextVal();
+    else if (flag === "--token") sharedToken = nextVal();
+    else if (flag === "--peer-token") peerToken = nextVal();
+    else if (flag === "--server-name") serverName = nextVal();
     else if (flag === "--name") deviceName = nextVal();
     else if (flag === "--readonly") readonly = true;
     else if (flag === "--no-dlp") dlp = false;
@@ -101,14 +139,44 @@ function parseArgs(argv) {
       for (const item of nextVal().split(",")) if (item.trim()) allowTools.push(item.trim());
     } else if (flag === "--deny-tools") {
       for (const item of nextVal().split(",")) if (item.trim()) denyTools.push(item.trim());
+    } else if (flag === "--allow-ts-user") {
+      for (const item of nextVal().split(",")) if (item.trim()) allowTsUsers.push(item.trim());
+    } else if (flag === "--allow-ts-tag") {
+      for (const item of nextVal().split(",")) if (item.trim()) allowTsTags.push(item.trim());
+    } else if (flag === "--peer-tag") {
+      for (const item of nextVal().split(",")) if (item.trim()) peerTags.push(item.trim());
+    } else if (flag === "--peer") {
+      const v = nextVal().trim();
+      if (v) staticPeers.push(v);
     }
   }
 
+  const resolvedCommand = command || "connect";
+  const resolvedTransport =
+    transport || (resolvedCommand === "serve" ? "tailscale" : "cloudflare");
+
   return {
-    command: command || "connect",
+    command: resolvedCommand,
     subarg,
     relay: relay.replace(/\/+$/, ""),
+    relayExplicit,
+    transport: resolvedTransport,
     port,
+    hubPort,
+    tsHttpsPort,
+    tsDirectPort,
+    tsDirect,
+    exposeTailscale,
+    setupTailscale,
+    setupHub,
+    withLocal,
+    includeSelf,
+    discoverTailscale,
+    allowAllTailnetPeers,
+    defaultDevice,
+    sharedToken,
+    peerToken: peerToken || sharedToken,
+    serverName,
     deviceName: deviceName || "Desktop",
     readonly,
     dlp,
@@ -120,7 +188,11 @@ function parseArgs(argv) {
     serversConfig,
     allowDirs,
     allowTools,
-    denyTools
+    denyTools,
+    allowTsUsers,
+    allowTsTags,
+    peerTags,
+    staticPeers
   };
 }
 
@@ -130,6 +202,7 @@ setStdoutMode(opts.json ? "json" : "text");
 const { trace, debug } = loggingOptions(process.argv.slice(2));
 const configDir = path.join(process.env.APPDATA || path.join(os.homedir(), ".config"), "PrivateDesktopMCP");
 const config = path.join(configDir, "device.json");
+const hubStatePath = path.join(configDir, "hub-state.json");
 const gatewayLogDir = path.join(configDir, "logs");
 const gatewayLogPath = path.join(gatewayLogDir, "gateway.log");
 const localBaseUrl = `http://127.0.0.1:${opts.port}/mcp`;
@@ -182,6 +255,8 @@ let gatewayHealthy = false;
 let gatewayRestartCount = 0;
 let gatewayRestartPromise = null;
 let socket = null;
+let tailscaleNodeHandle = null;
+let tailnetHubHandle = null;
 let activeCreds = null;
 let connectionAttempt = 0;
 let connectedSince = 0;
@@ -191,6 +266,25 @@ let allCalls = 0;
 let allFails = 0;
 let lastError = "";
 const inflightControllers = new Map();
+
+const localBridge = createLocalBridge({
+  localBaseUrl,
+  localGatewayToken,
+  policy,
+  isGatewayHealthy: () => gatewayHealthy,
+  getExtraSecrets: () => [activeCreds?.token || "", opts.sharedToken || "", opts.peerToken || ""],
+  debug,
+  trace,
+  inflightControllers,
+  onStats: ({ failed }) => {
+    allCalls++;
+    sessionCalls++;
+    if (failed) {
+      allFails++;
+      sessionFails++;
+    }
+  }
+});
 
 function saved() {
   try {
@@ -245,11 +339,19 @@ function tryOpenBrowser(url) {
   } catch {}
 }
 
-function reportDevice(creds) {
+function reportDevice(creds, { tsNode = null } = {}) {
   logLine("info", "━━━━━━━━━━━━━━━━ PCC DEVICE READY ━━━━━━━━━━━━━━━━");
   logLine("info", "Computer: " + opts.deviceName + " | User: " + os.userInfo().username + " | Node: " + process.version);
-  logLine("info", "Device ID: " + creds.deviceId + " | Gateway PID: " + (child?.pid || "unknown"));
-  logLine("info", "Relay: " + opts.relay + " | Local MCP: " + localBaseUrl + " (Bearer+Host protected)");
+  if (creds?.deviceId) {
+    logLine("info", "Device ID: " + creds.deviceId + " | Gateway PID: " + (child?.pid || "unknown"));
+    logLine("info", "Cloudflare Relay: " + opts.relay);
+  } else {
+    logLine("info", "Gateway PID: " + (child?.pid || "unknown"));
+  }
+  if (tsNode) {
+    logLine("info", `Tailscale Node (${tsNode.mode}): ${tsNode.endpointUrl}`);
+  }
+  logLine("info", "Local MCP: " + localBaseUrl + " (Bearer+Host protected)");
   logLine(
     "info",
     "Mode: " +
@@ -445,152 +547,26 @@ function stopGateway() {
 }
 
 async function respond(ws, msg) {
-  const started = Date.now();
-  const call = callInfo(msg.body, msg.id);
-  const callId = shortCallId(call.requestId);
-  const name = call.label;
-  const isTool = call.method === "tools/call";
-  allCalls++;
-  sessionCalls++;
-
-  logLine("info", "🔧 [" + callId + "] " + (isTool ? "Tool: " : "MCP: ") + name + " | " + requestBrief(call));
-  if (debug) logLine("debug", "    ↳ Metadata: " + requestDebug(call));
-  if (trace) logLine("warn", "    ↳ Trace args (locally visible): " + safeTraceRequest(call));
-
-  let parsedRpc = null;
-  try {
-    parsedRpc = JSON.parse(String(msg.body || ""));
-  } catch {
-    parsedRpc = null;
-  }
-
-  // Enforce local tool policy before forwarding to gateway
-  if (parsedRpc) {
-    const verdict = evaluateToolCall(parsedRpc, policy);
-    if (!verdict.allowed) {
-      allFails++;
-      sessionFails++;
-      logLine("warn", "🛡️ [" + callId + "] Policy blocked " + name + ": " + verdict.reason);
-      const blockedResp = {
-        kind: "response",
-        id: msg.id,
-        status: 200,
-        headers: { "content-type": "application/json" },
-        body: buildPolicyBlockedResponse(parsedRpc.id, verdict.reason)
-      };
-      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(blockedResp));
-      return;
-    }
-  }
-
-  if (!gatewayHealthy) {
-    allFails++;
-    sessionFails++;
-    const unavailable = {
-      kind: "response",
-      id: msg.id,
-      status: 503,
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ error: "Local MCP gateway is currently restarting; retry shortly." })
-    };
-    logLine("error", "❌ [" + callId + "] " + name + " | Local gateway unavailable");
-    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(unavailable));
-    return;
-  }
-
-  const headers = { authorization: "Bearer " + localGatewayToken };
-  for (const k of ["accept", "content-type", "mcp-session-id", "mcp-protocol-version", "last-event-id", "mcp-method", "mcp-name"]) {
-    if (msg.headers?.[k]) headers[k] = msg.headers[k];
-  }
-  if (parsedRpc && typeof parsedRpc.method === "string") {
-    headers["mcp-method"] = parsedRpc.method;
-    if (parsedRpc.method === "tools/call" && typeof parsedRpc.params?.name === "string") {
-      headers["mcp-name"] = parsedRpc.params.name;
-    }
-  }
-
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(new Error("Local gateway timeout (70s)")), 70000);
-  inflightControllers.set(msg.id, controller);
-
-  let response;
-  try {
-    const fetchOpts = {
-      method: msg.method || "POST",
-      headers,
-      signal: controller.signal
-    };
-    if (fetchOpts.method !== "DELETE" && fetchOpts.method !== "GET" && fetchOpts.method !== "HEAD") {
-      fetchOpts.body = msg.body;
-    }
-    const r = await fetch(localBaseUrl, fetchOpts);
-    let body = await r.text();
-    const forward = {};
-    for (const k of ["content-type", "mcp-session-id", "mcp-protocol-version"]) {
-      if (r.headers.has(k)) forward[k] = r.headers.get(k);
-    }
-    const ct = forward["content-type"] || "";
-
-    // Filter disallowed tools from tools/list responses
-    if (call.method === "tools/list" && r.ok) {
-      body = filterToolsListBody(body, ct, policy);
-    }
-
-    // Outbound DLP secret redaction
-    const dlpResult = redactOutboundResponse(body, ct, {
-      enabled: policy.dlp,
-      extraSecrets: [activeCreds?.token || "", localGatewayToken]
-    });
-    if (dlpResult.redactedCount > 0) {
-      logLine("warn", `🛡️ [${callId}] DLP redacted ${dlpResult.redactedCount} secret(s) before returning response to relay`);
-      body = dlpResult.body;
-    }
-
-    response = { kind: "response", id: msg.id, status: r.status, headers: forward, body: body.slice(0, 8 * 1024 * 1024) };
-  } catch (e) {
-    const aborted = controller.signal.aborted;
-    const reason = controller.signal.reason?.message || e.message || "Local gateway error";
-    response = {
-      kind: "response",
-      id: msg.id,
-      status: aborted && /client/i.test(reason) ? 499 : 502,
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ error: "Local gateway error", message: String(reason).slice(0, 180) })
-    };
-  } finally {
-    clearTimeout(timeout);
-    inflightControllers.delete(msg.id);
-  }
-
-  const result = responseBrief(response.body, response.headers?.["content-type"] || "", response.status);
-  const failed = result.failed;
-  if (failed) {
-    allFails++;
-    sessionFails++;
-  }
-  logLine(
-    failed ? "error" : "info",
-    (failed ? "❌" : "✅") +
-      " [" +
-      callId +
-      "] " +
-      name +
-      " | " +
-      result.kind +
-      " | HTTP " +
-      response.status +
-      " | " +
-      formatElapsed(Date.now() - started)
-  );
-  logLine(failed ? "warn" : "info", "    ↳ " + result.summary);
-  if (result.error) logLine("error", "    ↳ JSON-RPC: " + result.error);
-  if (debug) logLine("debug", "    ↳ Response size: " + result.bytes + " bytes | Total calls: " + allCalls + " | Errors: " + allFails);
-  if (trace) logLine("warn", "    ↳ Trace output (may contain private data): " + safeTraceOutput(result));
+  const result = await localBridge.forwardRequest({
+    id: msg.id,
+    method: msg.method || "POST",
+    headers: msg.headers || {},
+    body: msg.body || "",
+    timeoutMs: 70000,
+    maxBytes: 8 * 1024 * 1024
+  });
+  const response = {
+    kind: "response",
+    id: msg.id,
+    status: result.status,
+    headers: result.headers,
+    body: result.body
+  };
   if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(response));
   else logLine("warn", "    ↳ Response cannot be delivered: relay socket is not open");
 }
 
-async function connect(creds, { onHealthy } = {}) {
+async function connect(creds, { onHealthy, tsNode = null } = {}) {
   return new Promise((resolve) => {
     const { wsAgent } = remoteTransport();
     const attempt = ++connectionAttempt;
@@ -635,14 +611,11 @@ async function connect(creds, { onHealthy } = {}) {
       lastError = "";
       awaitingPong = false;
 
-      // Reset backoff retries once the connection proves stable for 10s
       healthyTimer = setTimeout(() => {
         if (ws.readyState === WebSocket.OPEN) onHealthy?.();
       }, 10000);
       healthyTimer.unref?.();
 
-      // RFC 6455 control-frame heartbeat: answered at the Cloudflare edge without waking hibernated DOs,
-      // and compatible with both legacy v0.3.x and v0.4.0 Workers.
       heartbeatTimer = setInterval(() => {
         if (ws.readyState !== WebSocket.OPEN) return;
         if (awaitingPong) {
@@ -665,7 +638,7 @@ async function connect(creds, { onHealthy } = {}) {
       heartbeatTimer.unref?.();
 
       logLine("info", "✅ Cloudflare relay connected in " + formatElapsed(Date.now() - opening));
-      reportDevice(creds);
+      reportDevice(creds, { tsNode });
       const connectedLine = "CONNECTED. Your AI client can now use this device. Ctrl+C to disconnect.";
       if (opts.json) console.error(connectedLine);
       else console.log(connectedLine);
@@ -685,9 +658,7 @@ async function connect(creds, { onHealthy } = {}) {
     ws.on("message", (data) => {
       awaitingPong = false;
       const text = String(data);
-      if (text === "pong") {
-        return;
-      }
+      if (text === "pong") return;
       let m;
       try {
         m = JSON.parse(text);
@@ -750,40 +721,84 @@ async function connect(creds, { onHealthy } = {}) {
   });
 }
 
+function summarizeTailscaleForDiagnostics(ts) {
+  if (!ts) return { installed: false, running: false };
+  const urls = ts.running
+    ? buildTailscaleNodeUrls(ts, { httpsPort: opts.tsHttpsPort, directPort: opts.tsDirectPort })
+    : { httpsMcpUrl: "", directMcpUrl: "", preferredMcpUrl: "" };
+  const onlinePeers = (ts.peers || []).filter((p) => p.online);
+  const sameUserOnlinePeers = onlinePeers.filter((p) => p.isSameUser);
+  return {
+    installed: Boolean(ts.installed),
+    running: Boolean(ts.running),
+    backendState: ts.backendState || "Unknown",
+    magicDnsSuffix: ts.magicDnsSuffix || "",
+    httpsEnabled: Boolean(ts.httpsEnabled),
+    self: ts.self
+      ? {
+          hostName: ts.self.hostName,
+          dnsName: ts.self.dnsName,
+          ipv4: ts.self.ipv4,
+          os: ts.self.os,
+          loginName: ts.self.loginName,
+          isTagged: ts.self.isTagged
+        }
+      : null,
+    onlinePeersCount: onlinePeers.length,
+    sameUserOnlinePeersCount: sameUserOnlinePeers.length,
+    suggestedNodeUrl: urls.preferredMcpUrl || null,
+    error: ts.error || null
+  };
+}
+
 async function runDoctor() {
+  const checkTailscaleOnly = opts.transport === "tailscale";
   let healthy = true;
   let proxyInfo = { mode: "unknown", source: "unknown" };
   let transport = {};
-  try {
-    const p = resolveProxyForUrl(opts.relay);
-    proxyInfo = { mode: p.mode, source: p.source, description: p.description || "", reason: p.reason || "" };
-    if (p.mode === "unsupported") healthy = false;
-    else if (p.mode === "proxy") transport = { dispatcher: new ProxyAgent(p.url) };
-  } catch (e) {
-    proxyInfo = { mode: "error", source: "system", reason: e.message };
-    healthy = false;
+
+  if (!checkTailscaleOnly) {
+    try {
+      const p = resolveProxyForUrl(opts.relay);
+      proxyInfo = { mode: p.mode, source: p.source, description: p.description || "", reason: p.reason || "" };
+      if (p.mode === "unsupported") healthy = false;
+      else if (p.mode === "proxy") transport = { dispatcher: new ProxyAgent(p.url) };
+    } catch (e) {
+      proxyInfo = { mode: "error", source: "system", reason: e.message };
+      healthy = false;
+    }
+  } else {
+    proxyInfo = { mode: "direct", source: "tailscale-bypass" };
   }
 
-  let relayStatus = { ok: false };
-  try {
-    const t0 = Date.now();
-    const res = await fetch(opts.relay + "/relay/status", {
-      signal: AbortSignal.timeout(8000),
-      ...transport
-    });
-    const body = await res.json();
-    relayStatus = {
-      ok: res.ok && Boolean(body?.ok),
-      httpStatus: res.status,
-      latencyMs: Date.now() - t0,
-      workerVersion: body?.version || "unknown",
-      protocol: body?.protocol || 1,
-      features: Array.isArray(body?.features) ? body.features : []
-    };
-    if (!relayStatus.ok) healthy = false;
-  } catch (e) {
-    relayStatus = { ok: false, error: sanitizeText(e.message, 140) };
-    healthy = false;
+  let relayStatus = checkTailscaleOnly ? { ok: true, skipped: true } : { ok: false };
+  if (!checkTailscaleOnly) {
+    try {
+      const t0 = Date.now();
+      const res = await fetch(opts.relay + "/relay/status", {
+        signal: AbortSignal.timeout(8000),
+        ...transport
+      });
+      const body = await res.json();
+      relayStatus = {
+        ok: res.ok && Boolean(body?.ok),
+        httpStatus: res.status,
+        latencyMs: Date.now() - t0,
+        workerVersion: body?.version || "unknown",
+        protocol: body?.protocol || 1,
+        features: Array.isArray(body?.features) ? body.features : []
+      };
+      if (!relayStatus.ok) healthy = false;
+    } catch (e) {
+      relayStatus = { ok: false, error: sanitizeText(e.message, 140) };
+      healthy = false;
+    }
+  }
+
+  const tsRaw = getTailscaleStatus();
+  const tailscaleInfo = summarizeTailscaleForDiagnostics(tsRaw);
+  if (opts.transport === "tailscale" || opts.transport === "hybrid") {
+    if (!tailscaleInfo.running) healthy = false;
   }
 
   const creds = saved();
@@ -796,16 +811,24 @@ async function runDoctor() {
     localPortOccupied = false;
   }
 
+  const recommendedTransports = [];
+  if (tailscaleInfo.running) recommendedTransports.push("tailscale", "hub");
+  if (relayStatus.ok && !relayStatus.skipped) recommendedTransports.push("cloudflare");
+  if (tailscaleInfo.running && relayStatus.ok && !relayStatus.skipped) recommendedTransports.push("hybrid");
+
   if (opts.json) {
     console.log(
       JSON.stringify(
         {
           ok: healthy,
           version: PKG_VERSION,
+          transport: opts.transport,
           runtime: { node: process.version, platform: process.platform, arch: process.arch },
           relay: opts.relay,
           proxy: proxyInfo,
           relayStatus,
+          tailscale: tailscaleInfo,
+          recommendedTransports,
           paired: Boolean(creds?.deviceId),
           deviceId: creds?.deviceId ? String(creds.deviceId).slice(0, 8) + "…" : null,
           localPort: opts.port,
@@ -834,12 +857,27 @@ async function runDoctor() {
       ? `${proxyInfo.source} (${proxyInfo.description})`
       : `${proxyInfo.mode} (${proxyInfo.source}${proxyInfo.reason ? ": " + proxyInfo.reason : ""})`
   );
-  if (relayStatus.ok) {
+  if (!relayStatus.skipped) {
+    if (relayStatus.ok) {
+      console.log(
+        `Relay Status: OK (HTTP ${relayStatus.httpStatus}, ${relayStatus.latencyMs}ms, worker v${relayStatus.workerVersion}, features: ${relayStatus.features.join(",") || "legacy"})`
+      );
+    } else {
+      console.log("Relay Status: UNREACHABLE -", relayStatus.error || `HTTP ${relayStatus.httpStatus || 0}`);
+    }
+  }
+  if (tailscaleInfo.running) {
     console.log(
-      `Relay Status: OK (HTTP ${relayStatus.httpStatus}, ${relayStatus.latencyMs}ms, worker v${relayStatus.workerVersion}, features: ${relayStatus.features.join(",") || "legacy"})`
+      `Tailscale: RUNNING (${tailscaleInfo.self?.dnsName || tailscaleInfo.self?.ipv4}, HTTPS: ${tailscaleInfo.httpsEnabled ? "ON" : "OFF"}, same-user online peers: ${tailscaleInfo.sameUserOnlinePeersCount}/${tailscaleInfo.onlinePeersCount})`
     );
+    if (tailscaleInfo.suggestedNodeUrl) {
+      console.log("Tailscale Node URL:", tailscaleInfo.suggestedNodeUrl);
+    }
   } else {
-    console.log("Relay Status: UNREACHABLE -", relayStatus.error || `HTTP ${relayStatus.httpStatus || 0}`);
+    console.log(
+      "Tailscale:",
+      tailscaleInfo.installed ? `NOT RUNNING (${tailscaleInfo.backendState})` : "not installed"
+    );
   }
   console.log("Device Pairing:", creds ? `paired (id=${String(creds.deviceId || "").slice(0, 8)}…)` : "not paired");
   console.log(`Local Port ${opts.port}:`, localPortOccupied ? `occupied (HTTP ${localHttpStatus})` : "free");
@@ -850,6 +888,7 @@ async function runDoctor() {
 function runReport() {
   const p = resolveProxyForUrl(opts.relay);
   const creds = saved();
+  const tsSummary = summarizeTailscaleForDiagnostics(getTailscaleStatus());
   let gatewayLogTail = [];
   try {
     const raw = fs.readFileSync(gatewayLogPath, "utf8");
@@ -873,6 +912,7 @@ function runReport() {
       description: p.description || "",
       reason: p.reason || ""
     },
+    tailscale: tsSummary,
     policy: {
       readonly: policy.readonly,
       dlp: policy.dlp,
@@ -885,6 +925,36 @@ function runReport() {
   console.log(JSON.stringify(report, null, 2));
 }
 
+function resolveSetupEndpoint() {
+  if (opts.relayExplicit) {
+    return { url: opts.relay, mode: "custom-relay" };
+  }
+  if (opts.setupHub) {
+    if (opts.exposeTailscale || opts.setupTailscale) {
+      const ts = getTailscaleStatus();
+      if (!ts.running) {
+        throw new Error(`Tailscale is not running (${ts.backendState}). Start Tailscale or omit --expose-tailscale.`);
+      }
+      const urls = buildTailscaleNodeUrls(ts, { httpsPort: opts.tsHttpsPort, directPort: opts.tsDirectPort });
+      const base = opts.tsDirect ? urls.directBase : urls.preferredBase;
+      if (!base) throw new Error("Unable to determine Tailscale hub URL.");
+      return { url: base, mode: "tailscale-hub" };
+    }
+    return { url: `http://127.0.0.1:${opts.hubPort}`, mode: "local-hub" };
+  }
+  if (opts.setupTailscale) {
+    const ts = getTailscaleStatus();
+    if (!ts.running) {
+      throw new Error(`Tailscale is not running (${ts.backendState}). Run \`tailscale up\` or pass --relay <url>.`);
+    }
+    const urls = buildTailscaleNodeUrls(ts, { httpsPort: opts.tsHttpsPort, directPort: opts.tsDirectPort });
+    const base = opts.tsDirect ? urls.directBase : urls.preferredBase;
+    if (!base) throw new Error("Unable to determine Tailscale node URL (no MagicDNS name or IPv4 found).");
+    return { url: base, mode: "tailscale-node" };
+  }
+  return { url: opts.relay, mode: "cloudflare" };
+}
+
 function runSetupClient() {
   const target = String(opts.targetClient || "").toLowerCase().trim();
   if (!target) {
@@ -895,17 +965,29 @@ function runSetupClient() {
     return;
   }
 
+  let resolvedEndpoint;
+  try {
+    resolvedEndpoint = resolveSetupEndpoint();
+  } catch (e) {
+    if (opts.json) console.log(JSON.stringify({ ok: false, error: e.message }, null, 2));
+    else console.error(`❌ ${e.message}`);
+    process.exitCode = 1;
+    return;
+  }
+
   const clients = target === "all" ? SUPPORTED_CLIENTS : [target];
   const results = [];
   for (const client of clients) {
     try {
       const res = configureMcpClient({
         client,
-        relayUrl: opts.relay,
+        relayUrl: resolvedEndpoint.url,
+        serverName: opts.serverName || undefined,
+        bearerToken: opts.sharedToken || "",
         configPath: clients.length === 1 && opts.clientConfigPath ? opts.clientConfigPath : undefined,
         dryRun: opts.dryRun
       });
-      results.push(res);
+      results.push({ ...res, endpointMode: resolvedEndpoint.mode });
     } catch (e) {
       results.push({ ok: false, client, error: e.message });
       process.exitCode = 1;
@@ -922,10 +1004,186 @@ function runSetupClient() {
       console.error(`❌ [${r.client}] ${r.error}`);
       continue;
     }
-    console.log(`${r.dryRun ? "🔍 [DRY-RUN]" : "✅"} [${r.client}] ${r.action.toUpperCase()} → ${r.path}`);
+    console.log(`${r.dryRun ? "🔍 [DRY-RUN]" : "✅"} [${r.client}] ${r.action.toUpperCase()} (${r.endpointMode}) → ${r.path}`);
     if (r.dryRun) {
       console.log(r.preview.trimEnd());
     }
+  }
+}
+
+async function startTailscaleTransport() {
+  const tsStatus = getTailscaleStatus();
+  const handle = await startTailscaleNodeServer({
+    tsStatus,
+    localBridge,
+    deviceName: opts.deviceName,
+    cliVersion: PKG_VERSION,
+    policyMode: policy.readonly ? "READONLY" : "FULL",
+    isGatewayHealthy: () => gatewayHealthy,
+    preferDirect: opts.tsDirect,
+    httpsPort: opts.tsHttpsPort,
+    directPort: opts.tsDirectPort,
+    allowedUsers: opts.allowTsUsers,
+    allowedTags: opts.allowTsTags,
+    sharedToken: opts.sharedToken
+  });
+  tailscaleNodeHandle = handle;
+  logLine("info", `🔒 Tailscale node ready (${handle.mode}): ${handle.endpointUrl}`);
+  if (opts.json) {
+    console.log(
+      JSON.stringify({
+        event: "tailscale_node_ready",
+        mode: handle.mode,
+        deviceName: handle.name,
+        nodeId: handle.nodeId,
+        endpointUrl: handle.endpointUrl,
+        policy: policy.readonly ? "READONLY" : "FULL"
+      })
+    );
+  }
+  return handle;
+}
+
+async function runServeOnly() {
+  logLine("info", `╔══════════════ PCC TAILSCALE NODE v${PKG_VERSION} ══════════════╗`);
+  logLine(
+    "info",
+    "Transport: TAILSCALE | Logging: " +
+      (trace ? "TRACE" : debug ? "DEBUG" : "LIVE") +
+      " | Policy: " +
+      (policy.readonly ? "READONLY" : "FULL") +
+      " | DLP: " +
+      (policy.dlp ? "ON" : "OFF")
+  );
+  if (trace) logLine("warn", "TRACE mode can display private user content in this terminal; do not share these logs.");
+  logLine("info", "╚═══════════════════════════════════════════════════════════╝");
+  try {
+    await startGateway();
+    const tsNode = await startTailscaleTransport();
+    reportDevice(null, { tsNode });
+    const readyLine = `SERVING OVER TAILSCALE at ${tsNode.endpointUrl} (Ctrl+C to stop).`;
+    if (opts.json) console.error(readyLine);
+    else console.log(readyLine);
+    await new Promise((resolve) => {
+      const check = setInterval(() => {
+        if (stopping) {
+          clearInterval(check);
+          resolve();
+        }
+      }, 250);
+    });
+  } catch (e) {
+    logLine("error", "ERROR: " + sanitizeText(e.message, 250));
+    process.exitCode = 1;
+  } finally {
+    await tailscaleNodeHandle?.close().catch(() => {});
+    tailscaleNodeHandle = null;
+    stopGateway();
+  }
+}
+
+async function runHub() {
+  logLine("info", `╔══════════════ PCC TAILNET MESH HUB v${PKG_VERSION} ══════════════╗`);
+  logLine(
+    "info",
+    "Mode: " +
+      (opts.exposeTailscale ? "TAILSCALE-EXPOSED HUB" : "LOCAL LOOPBACK MESH HUB") +
+      " | Auto-Discovery: " +
+      (opts.discoverTailscale ? "ON" : "OFF") +
+      (opts.withLocal ? " | Local Gateway: ON" : "")
+  );
+  logLine("info", "╚═══════════════════════════════════════════════════════════╝");
+
+  try {
+    let localDevice = null;
+    if (opts.withLocal) {
+      await startGateway();
+      localDevice = {
+        id: "local:" + os.hostname().toLowerCase(),
+        name: opts.deviceName,
+        hostName: os.hostname(),
+        platform: process.platform,
+        arch: process.arch,
+        mode: policy.readonly ? "READONLY" : "FULL",
+        isGatewayHealthy: () => gatewayHealthy,
+        localBridge
+      };
+    }
+
+    const handle = await startTailnetMeshHubServer({
+      port: opts.hubPort,
+      exposeTailscale: opts.exposeTailscale,
+      preferDirect: opts.tsDirect,
+      tsHttpsPort: opts.tsHttpsPort,
+      tsDirectPort: opts.tsDirectPort,
+      allowedUsers: opts.allowTsUsers,
+      allowedTags: opts.allowTsTags,
+      sharedToken: opts.sharedToken,
+      hubOptions: {
+        version: PKG_VERSION,
+        statePath: hubStatePath,
+        staticPeers: opts.staticPeers,
+        localDevice,
+        peerToken: opts.peerToken,
+        tsHttpsPort: opts.tsHttpsPort,
+        tsDirectPort: opts.tsDirectPort,
+        preferDirect: opts.tsDirect,
+        discoverTailscale: opts.discoverTailscale,
+        includeSelfPeer: opts.includeSelf,
+        peerTags: opts.peerTags,
+        allowAllTailnetPeers: opts.allowAllTailnetPeers,
+        defaultDevice: opts.defaultDevice
+      }
+    });
+    tailnetHubHandle = handle;
+
+    const devices = handle.hub.getDevicesList();
+    const onlineCount = devices.filter((d) => d.online).length;
+    logLine("info", `🕸️  Tailnet Mesh Hub listening (${handle.mode}): ${handle.endpointUrl}`);
+    logLine("info", `📋 Admin Dashboard: ${handle.adminUrl}`);
+    logLine("info", `🖥️  Discovered/Known Devices: ${onlineCount}/${devices.length} online`);
+    for (const d of devices) {
+      logLine("info", `    • ${d.name} (${d.transport}, ${d.online ? "ONLINE" : "offline"}, ${d.platform})`);
+    }
+    if (opts.json) {
+      console.log(
+        JSON.stringify({
+          event: "tailnet_hub_ready",
+          mode: handle.mode,
+          endpointUrl: handle.endpointUrl,
+          adminUrl: handle.adminUrl,
+          onlineDevices: onlineCount,
+          devices: devices.map((d) => ({
+            id: d.id,
+            name: d.name,
+            transport: d.transport,
+            online: d.online,
+            platform: d.platform,
+            readOnly: d.readOnly
+          }))
+        })
+      );
+    } else {
+      console.log(`\nTAILNET MESH HUB READY: ${handle.endpointUrl}`);
+      console.log("Configure your AI client with: private-desktop-mcp setup-client <client> --hub --dry-run");
+      console.log("Ctrl+C to stop.\n");
+    }
+
+    await new Promise((resolve) => {
+      const check = setInterval(() => {
+        if (stopping) {
+          clearInterval(check);
+          resolve();
+        }
+      }, 250);
+    });
+  } catch (e) {
+    logLine("error", "ERROR: " + sanitizeText(e.message, 250));
+    process.exitCode = 1;
+  } finally {
+    await tailnetHubHandle?.close().catch(() => {});
+    tailnetHubHandle = null;
+    stopGateway();
   }
 }
 
@@ -936,8 +1194,10 @@ function stop() {
   try {
     socket?.close(1000, "Manual disconnect");
   } catch {}
-  stopGateway();
-  setTimeout(() => process.exit(0), 200).unref();
+  Promise.allSettled([tailscaleNodeHandle?.close(), tailnetHubHandle?.close()]).finally(() => {
+    stopGateway();
+    setTimeout(() => process.exit(0), 200).unref();
+  });
 }
 
 process.on("SIGINT", stop);
@@ -945,18 +1205,39 @@ process.on("SIGTERM", stop);
 
 if (opts.command === "help") {
   console.log(
-    `Private Desktop MCP v${PKG_VERSION}: connect | status | doctor | report | setup-client | reset\n` +
+    `Private Desktop MCP v${PKG_VERSION}: connect | serve | hub | status | doctor | report | setup-client | reset\n` +
       "Subcommands:\n" +
-      "  connect                      Pair (if needed), start local gateway, and connect to relay\n" +
-      "  status [--json]              Check local pairing and gateway port state\n" +
-      "  doctor [--json]              End-to-end preflight check (proxy, relay health, pairing, port)\n" +
+      "  connect                      Pair & connect to Cloudflare relay (or --tailscale / --hybrid)\n" +
+      "  serve                        Serve this desktop over Tailscale P2P (zero Cloudflare required)\n" +
+      "  hub                          Start multi-device Tailnet Mesh Hub (auto-discovers Tailscale nodes)\n" +
+      "  status [--json]              Check local pairing, gateway port, and Tailscale state\n" +
+      "  doctor [--json]              End-to-end preflight check (proxy, relay, Tailscale, pairing, port)\n" +
       "  report [--json]              Generate sanitized JSON diagnostic bundle\n" +
       `  setup-client <client|all>    Configure MCP client (${SUPPORTED_CLIENTS.join(", ")})\n` +
       "  reset [--json]               Clear local device pairing credentials\n" +
-      "Options:\n" +
-      "  --relay <url>                Custom Cloudflare Worker relay URL (env: PCC_RELAY_URL)\n" +
+      "Transport & Tailscale Options:\n" +
+      "  --transport <mode>           cloudflare (default for connect) | tailscale | hybrid\n" +
+      "  --tailscale                  Use Tailscale transport (for connect/doctor/setup-client)\n" +
+      "  --hybrid                     Run BOTH Tailscale node AND Cloudflare relay simultaneously\n" +
+      "  --hub                        Configure client for local Tailnet Mesh Hub (for setup-client)\n" +
+      "  --hub-port <port>            Tailnet Mesh Hub local port (default: 8720, env: PCC_HUB_PORT)\n" +
+      "  --expose-tailscale           Expose the Mesh Hub over Tailscale (for hub / setup-client --hub)\n" +
+      "  --with-local                 Also register this computer inside `hub` as a local device\n" +
+      "  --peer <[name=]url>          Add static peer node URL to `hub` (repeatable)\n" +
+      "  --peer-tag <tag>             Also discover Tailscale peers with ACL tag (repeatable)\n" +
+      "  --ts-https-port <port>       Tailscale Serve HTTPS port (default: 8443)\n" +
+      "  --ts-port <port>             Direct Tailnet IP HTTP port (default: 8718)\n" +
+      "  --ts-direct                  Bind directly to Tailnet IPv4 with WhoIs auth instead of `tailscale serve`\n" +
+      "  --allow-ts-user <login>      Allowed Tailscale user login (defaults to local Tailscale owner)\n" +
+      "  --allow-ts-tag <tag>         Allowed Tailscale caller ACL tag (repeatable)\n" +
+      "  --token <secret>             Optional defense-in-depth Bearer token for Tailscale node/hub\n" +
+      "  --peer-token <secret>        Bearer token sent by `hub` to `--token`-protected peers\n" +
+      "  --default-device <name>      Default target device name/ID for `hub`\n" +
+      "  --no-discover                Disable automatic Tailscale peer discovery in `hub`\n" +
+      "General Options:\n" +
+      "  --relay <url>                Custom Cloudflare Worker or Tailnet Hub URL (env: PCC_RELAY_URL)\n" +
       "  --port <port>                Local MCP gateway port (default: 8717, env: MCP_PORT)\n" +
-      "  --name <name>                Device display name when pairing (default: hostname)\n" +
+      "  --name <name>                Device display name (default: hostname)\n" +
       "  --readonly                   Allow read-only tools only and hide mutating tools\n" +
       "  --allow-dir <dir>            Restrict file tool paths to allowed directories (repeatable)\n" +
       "  --allow-tools <csv>          Explicit allowlist of MCP tool names\n" +
@@ -974,6 +1255,7 @@ if (opts.command === "help") {
   );
 } else if (opts.command === "status") {
   const creds = saved();
+  const tsSummary = summarizeTailscaleForDiagnostics(getTailscaleStatus());
   let localHttpStatus = null;
   try {
     localHttpStatus = (await fetch(localBaseUrl, { signal: AbortSignal.timeout(2000) })).status;
@@ -992,6 +1274,7 @@ if (opts.command === "help") {
           localPort: opts.port,
           localGatewayRunning: localHttpStatus !== null,
           localHttpStatus,
+          tailscale: tsSummary,
           policy: { readonly: policy.readonly, dlp: policy.dlp }
         },
         null,
@@ -1001,6 +1284,10 @@ if (opts.command === "help") {
   } else {
     console.log("Paired:", !!creds);
     console.log("Relay:", opts.relay);
+    console.log(
+      "Tailscale:",
+      tsSummary.running ? `running (${tsSummary.suggestedNodeUrl || tsSummary.self?.ipv4})` : tsSummary.backendState
+    );
     if (localHttpStatus !== null) console.log("Local HTTP:", localHttpStatus);
     else console.log("Local MCP offline");
   }
@@ -1017,50 +1304,71 @@ if (opts.command === "help") {
   } else {
     console.log("Local credentials cleared. Revoke old credentials in the admin page too.");
   }
+} else if (opts.command === "serve") {
+  await runServeOnly();
+} else if (opts.command === "hub") {
+  await runHub();
 } else if (opts.command === "connect") {
-  logLine("info", `╔══════════════ PCC REMOTE v${PKG_VERSION} ══════════════╗`);
-  logLine(
-    "info",
-    "Logging: " +
-      (trace ? "TRACE" : debug ? "DEBUG" : "LIVE") +
-      " | Policy: " +
-      (policy.readonly ? "READONLY" : "FULL") +
-      " | DLP: " +
-      (policy.dlp ? "ON" : "OFF") +
-      " | Gateway: Desktop Commander MCP"
-  );
-  if (trace) logLine("warn", "TRACE mode can display private user content in this terminal; do not share these logs.");
-  logLine("info", "╚═══════════════════════════════════════════════╝");
-  try {
-    const existing = saved();
-    const credentials = existing || (await pair());
-    activeCreds = credentials;
-    if (existing) logLine("info", "💾 Stored device pairing found");
-    await startGateway();
-    let retries = 0;
-    while (!stopping) {
-      const r = await connect(credentials, {
-        onHealthy: () => {
-          retries = 0;
-        }
-      });
-      if (r.unauthorized) {
-        forget();
-        logLine("error", "Credentials revoked; run again to pair.");
-        break;
+  if (!["cloudflare", "tailscale", "hybrid"].includes(opts.transport)) {
+    console.error(`Invalid --transport "${opts.transport}". Expected cloudflare, tailscale, or hybrid.`);
+    process.exitCode = 2;
+  } else if (opts.transport === "tailscale") {
+    await runServeOnly();
+  } else {
+    const isHybrid = opts.transport === "hybrid";
+    logLine("info", `╔══════════════ PCC REMOTE v${PKG_VERSION}${isHybrid ? " (HYBRID)" : ""} ══════════════╗`);
+    logLine(
+      "info",
+      "Transport: " +
+        opts.transport.toUpperCase() +
+        " | Logging: " +
+        (trace ? "TRACE" : debug ? "DEBUG" : "LIVE") +
+        " | Policy: " +
+        (policy.readonly ? "READONLY" : "FULL") +
+        " | DLP: " +
+        (policy.dlp ? "ON" : "OFF") +
+        " | Gateway: Desktop Commander MCP"
+    );
+    if (trace) logLine("warn", "TRACE mode can display private user content in this terminal; do not share these logs.");
+    logLine("info", "╚═══════════════════════════════════════════════╝");
+    try {
+      const existing = saved();
+      const credentials = existing || (await pair());
+      activeCreds = credentials;
+      if (existing) logLine("info", "💾 Stored device pairing found");
+      await startGateway();
+      let tsNode = null;
+      if (isHybrid) {
+        tsNode = await startTailscaleTransport();
       }
-      if (stopping) break;
-      retries++;
-      const baseMs = Math.min(30000, 1500 * 2 ** Math.min(5, retries));
-      const jitterMs = Math.round(baseMs * (0.75 + Math.random() * 0.5));
-      logLine("warn", "Reconnecting in " + (jitterMs / 1000).toFixed(1) + "s");
-      await sleep(jitterMs);
+      let retries = 0;
+      while (!stopping) {
+        const r = await connect(credentials, {
+          tsNode,
+          onHealthy: () => {
+            retries = 0;
+          }
+        });
+        if (r.unauthorized) {
+          forget();
+          logLine("error", "Credentials revoked; run again to pair.");
+          break;
+        }
+        if (stopping) break;
+        retries++;
+        const baseMs = Math.min(30000, 1500 * 2 ** Math.min(5, retries));
+        const jitterMs = Math.round(baseMs * (0.75 + Math.random() * 0.5));
+        logLine("warn", "Reconnecting in " + (jitterMs / 1000).toFixed(1) + "s");
+        await sleep(jitterMs);
+      }
+    } catch (e) {
+      logLine("error", "ERROR: " + sanitizeText(e.message, 250));
+      process.exitCode = 1;
+    } finally {
+      await tailscaleNodeHandle?.close().catch(() => {});
+      tailscaleNodeHandle = null;
+      stopGateway();
     }
-  } catch (e) {
-    logLine("error", "ERROR: " + sanitizeText(e.message, 250));
-    process.exitCode = 1;
-  } finally {
-    stopGateway();
   }
 } else {
   console.error("Unknown command. Use help");

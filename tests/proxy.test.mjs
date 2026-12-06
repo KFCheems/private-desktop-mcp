@@ -1,6 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { hasEnvironmentProxy, normalizeProxy, queryWindowsProxy, parseMacOsScutilProxy, queryMacOsProxy, resolveProxyForUrl } from "../bin/proxy.mjs";
+import {
+  hasEnvironmentProxy,
+  normalizeProxy,
+  queryWindowsProxy,
+  parseMacOsScutilProxy,
+  queryMacOsProxy,
+  resolveProxyForUrl,
+  isTailscaleIp,
+  isTailscaleTarget
+} from "../bin/proxy.mjs";
 const relay="https://private-desktop-device-relay.ljx2043979076.workers.dev";
 
 test("Windows system HTTP/Mixed proxy gets selected when env proxy is not set",()=>{
@@ -84,4 +93,39 @@ test("macOS scutil proxy detection parses HTTPS proxy and respects ExceptionsLis
  });
  assert.equal(resolved.mode,"proxy");
  assert.equal(resolved.source,"macos");
+});
+
+test("Tailscale MagicDNS, IPv4 CGNAT 100.64/10, and IPv6 ULA targets always bypass proxies", () => {
+ assert.equal(isTailscaleIp("100.64.0.1"), true);
+ assert.equal(isTailscaleIp("100.127.255.254"), true);
+ assert.equal(isTailscaleIp("::ffff:100.100.100.100"), true);
+ assert.equal(isTailscaleIp("fd7a:115c:a1e0::1234"), true);
+ assert.equal(isTailscaleIp("100.63.255.255"), false);
+ assert.equal(isTailscaleIp("100.128.0.1"), false);
+ assert.equal(isTailscaleIp("192.168.1.10"), false);
+
+ assert.equal(isTailscaleTarget("https://workpc.tail1234.ts.net:8443/mcp"), true);
+ assert.equal(isTailscaleTarget("http://100.88.1.2:8718/mcp"), true);
+ assert.equal(isTailscaleTarget("http://[fd7a:115c:a1e0::ab]:8718/mcp"), true);
+ assert.equal(isTailscaleTarget("https://evil-ts.net/mcp"), false);
+ assert.equal(isTailscaleTarget(relay), false);
+
+ for (const tsUrl of [
+  "https://workpc.tail1234.ts.net:8443/mcp",
+  "http://100.88.1.2:8718/mcp",
+  "http://[fd7a:115c:a1e0::ab]:8718/mcp"
+ ]) {
+  const res = resolveProxyForUrl(tsUrl, {
+   platform: "win32",
+   env: { HTTPS_PROXY: "http://127.0.0.1:7890" },
+   envLookup: () => {
+    throw Error("Should bypass env proxy for Tailscale targets");
+   },
+   windowsLookup: () => {
+    throw Error("Should bypass Windows proxy for Tailscale targets");
+   }
+  });
+  assert.equal(res.mode, "direct");
+  assert.equal(res.source, "tailscale-bypass");
+ }
 });

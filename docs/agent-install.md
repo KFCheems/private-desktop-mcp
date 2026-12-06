@@ -84,8 +84,25 @@ For `claude-code`, `claude-desktop`, `cursor`, `vscode`, `codex`, `gemini`, or `
    npx --yes @juexibobi/private-desktop-mcp@latest setup-client <client> --json
    ```
 
-### Step 3: Pair & Start the Device Connector (When Controlling the Local Machine)
+### Step 3: Choose Transport & Start Device Connector / Tailnet Hub
 
+#### Option 1: Tailscale P2P & Multi-Device Mesh Hub (Zero Cloudflare Required)
+If `doctor --json` reports `tailscale.running: true`:
+1. On each desktop to control:
+   ```bash
+   npx --yes --prefer-online --package=@juexibobi/private-desktop-mcp@latest -- private-desktop-mcp serve --readonly --allow-dir "<workspace_path>" --json
+   ```
+   *(Omit `--readonly` for full shell/write access.)*
+2. For multiple Tailscale machines, start the zero-server **Tailnet Mesh Hub** on the AI client machine:
+   ```bash
+   npx --yes --prefer-online --package=@juexibobi/private-desktop-mcp@latest -- private-desktop-mcp hub --json
+   ```
+   Then preview client configuration pointing to the Hub (`--hub`) or a direct Tailscale node (`--tailscale`):
+   ```bash
+   npx --yes @juexibobi/private-desktop-mcp@latest setup-client <client> --hub --dry-run --json
+   ```
+
+#### Option 2: Cloudflare Worker Relay (or Hybrid Dual-Transport)
 1. Choose the appropriate safety profile with the user:
    - **Read-only + Workspace Jail (Safest default for exploration/debugging)**:
      ```bash
@@ -94,6 +111,10 @@ For `claude-code`, `claude-desktop`, `cursor`, `vscode`, `codex`, `gemini`, or `
    - **Full Desktop Commander access (Filesystem + Shell + Process management)**:
      ```bash
      npx --yes --prefer-online --package=@juexibobi/private-desktop-mcp@latest -- private-desktop-mcp connect --json
+     ```
+   - **Hybrid (BOTH Tailscale P2P AND Cloudflare Relay simultaneously)**:
+     ```bash
+     npx --yes --prefer-online --package=@juexibobi/private-desktop-mcp@latest -- private-desktop-mcp connect --hybrid --json
      ```
 2. If `"paired": false`, the connector emits a single JSON line:
    ```json

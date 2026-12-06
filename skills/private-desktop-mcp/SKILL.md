@@ -55,11 +55,16 @@ When running local shell commands on a machine to diagnose, pair, or configure P
 
 | Task | Command |
 |---|---|
-| End-to-end health & proxy check | `npx --yes @juexibobi/private-desktop-mcp@latest doctor --json` |
-| Check local pairing & port state | `npx --yes @juexibobi/private-desktop-mcp@latest status --json` |
+| End-to-end health, proxy & Tailscale check | `npx --yes @juexibobi/private-desktop-mcp@latest doctor --json` |
+| Tailscale-only preflight check | `npx --yes @juexibobi/private-desktop-mcp@latest doctor --tailscale --json` |
+| Check local pairing, port & Tailscale state | `npx --yes @juexibobi/private-desktop-mcp@latest status --json` |
 | Export sanitized diagnostic bundle | `npx --yes @juexibobi/private-desktop-mcp@latest report --json` |
 | Preview client config (`--dry-run`) | `npx --yes @juexibobi/private-desktop-mcp@latest setup-client <client> --dry-run --json` |
+| Preview client config for local Tailnet Hub | `npx --yes @juexibobi/private-desktop-mcp@latest setup-client <client> --hub --dry-run --json` |
 | Apply client config | `npx --yes @juexibobi/private-desktop-mcp@latest setup-client <client> --json` |
+| Serve desktop over Tailscale P2P (zero cloud) | `npx --yes --prefer-online --package=@juexibobi/private-desktop-mcp@latest -- private-desktop-mcp serve --json` |
+| Start multi-device Tailnet Mesh Hub | `npx --yes --prefer-online --package=@juexibobi/private-desktop-mcp@latest -- private-desktop-mcp hub --json` |
+| Hybrid mode (Tailscale P2P + Cloudflare) | `npx --yes --prefer-online --package=@juexibobi/private-desktop-mcp@latest -- private-desktop-mcp connect --hybrid --json` |
 | Connect in read-only jailed mode | `npx --yes @juexibobi/private-desktop-mcp@latest connect --readonly --allow-dir <dir> --json` |
 
 Supported `<client>` targets for `setup-client`: `claude-code`, `claude-desktop`, `cursor`, `vscode`, `codex`, `gemini`, `windsurf`, `all`.

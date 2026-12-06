@@ -1,8 +1,11 @@
 # Private Desktop MCP
 
-Self-hosted, **Agent-Native** multi-device [Model Context Protocol](https://modelcontextprotocol.io/) bridge for Desktop Commander (and optional additional local MCP servers) using Cloudflare Workers, SQLite-backed Durable Objects, and a one-command cross-platform connector.
+Self-hosted, **Agent-Native** multi-device [Model Context Protocol](https://modelcontextprotocol.io/) bridge for Desktop Commander (and optional additional local MCP servers) supporting **Cloudflare Workers**, **Tailscale P2P / Tailnet Mesh Hub (zero cloud)**, and **Hybrid dual-transport**.
 
-**Transport:** Streamable HTTP (`POST` + `DELETE`, supporting both MCP `2025-*` and stateless `2026-07-28`) to AI clients; outgoing WebSocket with zero-cost hibernation heartbeat from each device to the relay.
+**Transports:**
+- **Tailscale P2P & Mesh Hub (Zero Cloud)**: End-to-end encrypted WireGuard direct connections via `tailscale serve` HTTPS (`*.ts.net:8443`) or direct Tailnet IPv4 (`100.x.y.z:8718` + `whois` verification), with automatic zero-pairing multi-device discovery via `private-desktop-mcp hub`.
+- **Cloudflare Workers + Durable Objects**: Streamable HTTP (`POST` + `DELETE`) to public/cloud AI clients behind Cloudflare Access; outgoing WebSocket with zero-cost hibernation heartbeat from each device.
+- **Hybrid (`connect --hybrid`)**: Runs **both** Tailscale node ingress and Cloudflare outbound WebSocket simultaneously through the same local gateway, policy guardrails, and DLP pipeline.
 
 ## Quick Start: Install with Your Coding Agent
 
@@ -42,6 +45,13 @@ npx.cmd --yes --prefer-online --package=@juexibobi/private-desktop-mcp@latest --
 
 Each release gets its own immutable npm version. **Do not overwrite a fixed `.tgz` at a stable URL**: npm caching might start an old version.
 
+## What's new in v0.6.0 (Tailscale P2P, Mesh Hub & Hybrid Edition)
+
+- **Zero-Cloud Tailscale P2P Node (`private-desktop-mcp serve`)**: Expose any Windows, macOS, or Linux desktop over end-to-end encrypted WireGuard using managed foreground `tailscale serve --https=8443` (official Let's Encrypt TLS, cleaned up automatically on Ctrl+C) or direct Tailnet IPv4 (`--ts-direct`), with fail-closed Tailscale user/tag WhoIs verification and no 75s/1MB Worker limits.
+- **Zero-Server Multi-Device Tailnet Mesh Hub (`private-desktop-mcp hub`)**: Shared runtime-agnostic MCP Hub core (`core/mcp-hub.mjs`) with automatic zero-pairing discovery of same-user/tagged Tailscale nodes, isolated per-device upstream MCP sessions, static `--peer` support, optional `--with-local`, `--expose-tailscale`, and compatible push-WebSocket relay (`/relay/ws`).
+- **Hybrid Dual-Transport (`private-desktop-mcp connect --hybrid`)**: Run both Tailscale P2P ingress and Cloudflare outbound WebSocket relay concurrently through the shared local policy/DLP guardrail pipeline (`bin/local-bridge.mjs`).
+- **Automatic Tailscale Proxy Bypass & Agent CLI Integration**: `bin/proxy.mjs` and the Mesh Hub automatically bypass system/Clash HTTP proxies for `*.ts.net`, `100.64.0.0/10`, and `fd7a:115c:a1e0::/48`; `doctor --json`, `status --json`, `report --json`, and `setup-client --hub | --tailscale` all support Tailscale natively.
+
 ## What's new in v0.5.0 (Agent-Native Edition)
 
 ### Agent-Native MCP Protocol & Multi-Device Self-Healing
@@ -68,25 +78,61 @@ Each release gets its own immutable npm version. **Do not overwrite a fixed `.tg
 ## CLI commands & flags
 
 ```powershell
-# Connect (default)
+# Connect via Cloudflare relay (default)
 private-desktop-mcp connect
+
+# Serve directly over Tailscale P2P (zero Cloudflare account or pairing required)
+private-desktop-mcp serve
+private-desktop-mcp serve --readonly --allow-dir C:\workspace
+
+# Run BOTH Tailscale P2P AND Cloudflare relay simultaneously (Hybrid mode)
+private-desktop-mcp connect --hybrid
+
+# Start a zero-server multi-device Tailnet Mesh Hub (auto-discovers Tailscale nodes)
+private-desktop-mcp hub
+private-desktop-mcp hub --with-local --expose-tailscale
 
 # Safe read-only mode jailed to a workspace directory
 private-desktop-mcp connect --readonly --allow-dir C:\workspace
 
-# Configure MCP clients (with --dry-run preview and --json for agents)
+# Configure MCP clients (Cloudflare, local Tailnet Mesh Hub, or Tailscale node)
 private-desktop-mcp setup-client claude-code --dry-run --json
-private-desktop-mcp setup-client cursor
+private-desktop-mcp setup-client claude-code --hub --dry-run --json
+private-desktop-mcp setup-client cursor --tailscale --dry-run --json
 
 # Aggregate extra local MCP servers alongside Desktop Commander
 private-desktop-mcp connect --servers ./client-configs/servers.example.json
 
-# Machine-readable diagnostics & status
+# Machine-readable diagnostics & status (includes Tailscale detection)
 private-desktop-mcp doctor --json
+private-desktop-mcp doctor --tailscale --json
 private-desktop-mcp report --json
 private-desktop-mcp status --json
 private-desktop-mcp reset --json
 ```
+
+## Tailscale P2P & Multi-Device Mesh Hub (Zero Cloud)
+
+If your machines are on the same [Tailscale](https://tailscale.com/) tailnet, you can run Private Desktop MCP **without any Cloudflare account, domain, or pairing codes**:
+
+1. **On each desktop you want to control**, run:
+   ```bash
+   npx --yes --prefer-online --package=@juexibobi/private-desktop-mcp@latest -- private-desktop-mcp serve
+   ```
+   - Automatically uses foreground `tailscale serve --https=8443` (valid Let's Encrypt cert at `https://<node>.<tailnet>.ts.net:8443/mcp`, torn down cleanly on Ctrl+C) or falls back to direct Tailnet IP (`--ts-direct`, `http://100.x.y.z:8718/mcp`).
+   - Enforces fail-closed Tailscale user identity (`Tailscale-User-Login` + `tailscale whois` — defaults strictly to your own Tailscale login so other users on a shared tailnet are rejected), plus the exact same `--readonly`, `--allow-dir`, self-credential guard, and outbound DLP as Cloudflare mode.
+   - Automatic proxy bypass in `bin/proxy.mjs` ensures `*.ts.net`, `100.64.0.0/10`, and `fd7a:115c:a1e0::/48` never break under Clash/system HTTP proxies.
+
+2. **On the machine running your AI client (or a homelab/NAS)**, start the **Tailnet Mesh Hub**:
+   ```bash
+   npx --yes --prefer-online --package=@juexibobi/private-desktop-mcp@latest -- private-desktop-mcp hub
+   ```
+   - Automatically discovers all online same-user Tailscale peers running `private-desktop-mcp serve` (plus optional `--peer-tag tag:mcp-desktop`, static `--peer`, `--with-local`, and paired WebSocket relays).
+   - Exposes ONE unified Streamable HTTP MCP server (`http://127.0.0.1:8720/mcp`, or `https://<hub>.<tailnet>.ts.net:8443/mcp` with `--expose-tailscale`) with full `relay_list_devices`, `relay_select_device`, `relay_ping_device`, `relay_set_device_policy`, `_device` per-call routing (with isolated per-device upstream MCP sessions), `relay://*` resources, and audit logs.
+   - Configure your AI client in one command:
+     ```bash
+     npx --yes @juexibobi/private-desktop-mcp@latest setup-client claude-code --hub --dry-run --json
+     ```
 
 ## Current canonical endpoint
 

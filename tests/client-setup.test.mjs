@@ -102,6 +102,46 @@ test("CLI setup-client --dry-run --json and status --json emit machine-readable 
   const statusPayload = JSON.parse(statusRes.stdout);
   assert.equal(statusPayload.ok, true);
   assert.equal(typeof statusPayload.paired, "boolean");
+  assert.equal(typeof statusPayload.tailscale, "object");
+
+  const hubSetupRes = spawnSync(
+    process.execPath,
+    ["bin/cli.mjs", "setup-client", "claude-code", "--hub", "--dry-run", "--json"],
+    { encoding: "utf8" }
+  );
+  assert.equal(hubSetupRes.status, 0, hubSetupRes.stderr);
+  const hubSetup = JSON.parse(hubSetupRes.stdout);
+  assert.equal(hubSetup.ok, true);
+  assert.equal(hubSetup.endpointMode, "local-hub");
+  assert.equal(hubSetup.mcpUrl, "http://127.0.0.1:8720/mcp");
+});
+
+test("configureMcpClient handles Tailscale/local endpoints without broken Gemini OAuth and supports Bearer tokens", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pcc-client-ts-"));
+  try {
+    const tsUrl = "https://workpc.tail1234.ts.net:8443";
+    const geminiFile = path.join(tmpDir, "gemini.json");
+    configureMcpClient({ client: "gemini", relayUrl: tsUrl, configPath: geminiFile });
+    const geminiJson = JSON.parse(fs.readFileSync(geminiFile, "utf8"));
+    assert.deepEqual(geminiJson.mcpServers["private-desktop"], { httpUrl: `${tsUrl}/mcp` });
+
+    const claudeFile = path.join(tmpDir, "claude.json");
+    configureMcpClient({ client: "claude-code", relayUrl: tsUrl, bearerToken: "secret-tok-123", configPath: claudeFile });
+    const claudeJson = JSON.parse(fs.readFileSync(claudeFile, "utf8"));
+    assert.deepEqual(claudeJson.mcpServers["private-desktop"], {
+      type: "http",
+      url: `${tsUrl}/mcp`,
+      headers: { Authorization: "Bearer secret-tok-123" }
+    });
+
+    const codexFile = path.join(tmpDir, "codex.toml");
+    configureMcpClient({ client: "codex", relayUrl: tsUrl, bearerToken: "secret-tok-123", configPath: codexFile });
+    const codexToml = fs.readFileSync(codexFile, "utf8");
+    assert.match(codexToml, /url = "https:\/\/workpc\.tail1234\.ts\.net:8443\/mcp"/);
+    assert.match(codexToml, /http_headers = \{ Authorization = "Bearer secret-tok-123" \}/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test("configureMcpClient refuses to overwrite a config it cannot read", () => {
