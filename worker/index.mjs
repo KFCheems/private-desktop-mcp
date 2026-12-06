@@ -5,7 +5,7 @@ import {
   normalizeAuditEntry, createWsRpcChannel, createMcpHubCore, renderAdminDashboard
 } from "../core/mcp-hub.mjs";
 
-export const WORKER_VERSION = "0.9.0";
+export const WORKER_VERSION = "1.0.0";
 export { SUPPORTED_PROTOCOL_VERSIONS, RELAY_META_TOOLS, RELAY_RESOURCES, RELAY_PROMPTS };
 
 const DEFAULT_SHARED_HOSTS = ["private-desktop-device-relay.ljx2043979076.workers.dev"];
@@ -13,7 +13,7 @@ const DEFAULT_OWNER_HOSTS = ["mcp.qqking.top"];
 const DEFAULT_RELAY_HOSTS = ["relay.qqking.top"];
 const OWNER_PATHS = new Set(["/mcp", "/admin/devices", "/admin/approve", "/admin/select", "/admin/revoke", "/admin/revoke-all", "/admin/rename", "/admin/readonly"]);
 const RELAY_PATHS = new Set(["/relay/status", "/relay/pair/start", "/relay/pair/poll", "/relay/ws", "/relay/diagnostic"]);
-const MAX_MCP_BYTES = 1048576;
+const MAX_MCP_BYTES = 8 * 1024 * 1024; // 8 MiB streaming-guarded (chunked over WS in 256 KiB frames)
 
 const html = (s) => new Response(s, { headers: { "content-type": "text/html;charset=utf-8", "cache-control": "no-store", "content-security-policy": "default-src 'none';style-src 'unsafe-inline';form-action 'self';frame-ancestors 'none'" } });
 const hex = (n) => [...crypto.getRandomValues(new Uint8Array(n))].map((x) => x.toString(16).padStart(2, "0")).join("");
@@ -102,12 +102,19 @@ export class DeviceHub {
 
     this.wsChannel = createWsRpcChannel({
       defaultTimeoutMs: 75000,
-      onManifest: async (ws, deviceId, tools, machineCtx) => {
+      onManifest: async (ws, deviceId, tools, machineCtx, e2eePublicKey) => {
         this.toolManifests.set(deviceId, tools);
         try { await this.ctx.storage.put("manifest:" + deviceId, tools); } catch {}
-        if (machineCtx) {
-          this.deviceContexts.set(deviceId, machineCtx);
-          try { ws.serializeAttachment?.({ ...(ws.deserializeAttachment?.() || {}), context: machineCtx }); } catch {}
+        if (machineCtx || e2eePublicKey) {
+          if (machineCtx) this.deviceContexts.set(deviceId, machineCtx);
+          try {
+            const prev = ws.deserializeAttachment?.() || {};
+            ws.serializeAttachment?.({
+              ...prev,
+              ...(machineCtx ? { context: machineCtx } : {}),
+              ...(e2eePublicKey ? { e2eePublicKey } : {})
+            });
+          } catch {}
         }
       }
     });
@@ -207,11 +214,14 @@ export class DeviceHub {
     return [...r.values()].map((d) => {
       const conn = online.get(d.id);
       const context = conn ? this.deviceContexts.get(d.id) || conn.meta?.context || null : null;
+      const e2eePublicKey = conn?.meta?.e2eePublicKey || "";
       return {
         id: d.id, name: d.name, approvedAt: d.approvedAt, lastSeen: conn ? new Date().toISOString() : d.lastSeen || d.approvedAt,
         platform: conn?.meta?.platform || d.platform || "unknown", arch: conn?.meta?.arch || d.arch || "",
         cliVersion: conn?.meta?.cliVersion || d.cliVersion || "", clientMode: conn?.meta?.clientMode || d.clientMode || "FULL",
-        readOnly: Boolean(d.readOnly), online: Boolean(conn), selected: selected === d.id, ...(context ? { context } : {})
+        readOnly: Boolean(d.readOnly), online: Boolean(conn), selected: selected === d.id,
+        ...(context ? { context } : {}),
+        ...(e2eePublicKey ? { e2eePublicKey } : {})
       };
     });
   }
@@ -219,7 +229,7 @@ export class DeviceHub {
   async fetch(req) {
     const p = new URL(req.url).pathname, m = req.method;
     try {
-      if (p === "/relay/status" && m === "GET") return json({ ok: true, version: WORKER_VERSION, protocol: HUB_PROTOCOL_VERSION, features: ["heartbeat", "meta-tools", "device-targeting", "cancel", "audit", "readonly-lock", "agent-native-discovery", "mcp-resources", "mcp-prompts", "self-healing-errors", "relay-batch", "edge-tool-cache", "hibernation-safe-cache"] });
+      if (p === "/relay/status" && m === "GET") return json({ ok: true, version: WORKER_VERSION, protocol: HUB_PROTOCOL_VERSION, features: ["heartbeat", "meta-tools", "device-targeting", "cancel", "audit", "readonly-lock", "agent-native-discovery", "mcp-resources", "mcp-prompts", "self-healing-errors", "relay-batch", "edge-tool-cache", "hibernation-safe-cache", "ws-streaming-chunks", "e2ee-blind-relay", "native-workspace-index"] });
       if (p === "/relay/pair/start" && m === "POST") return await this.pairStart(req);
       if (p === "/relay/pair/poll" && m === "POST") return await this.pairPoll(req);
       if (p === "/relay/ws" && m === "GET") return await this.connect(req);
@@ -360,6 +370,7 @@ export class DeviceHub {
       method: req.method, headers, body, actor: req.headers.get("x-pcc-actor") || "owner",
       verified: req.headers.get("x-pcc-verified") === "1", forcedId, signal: req.signal || null
     });
+    if (out.bodyStream) return new Response(out.bodyStream, { status: out.status, headers: out.headers });
     return new Response([202, 204].includes(out.status) ? null : out.body, { status: out.status, headers: out.headers });
   }
 

@@ -862,7 +862,7 @@ test("DeviceHub supports relay_batch multi-device parallel fan-out, edge manifes
   }
 });
 
-test("DeviceHub preserves Turn-0 context and edge manifest cache across DO hibernation, resists reconnect close races, and rejects >1MB chunked streams", async () => {
+test("DeviceHub preserves Turn-0 context and edge manifest cache across DO hibernation, resists reconnect close races, and rejects >8MB chunked streams", async () => {
   const { hub, ctx, restore } = createHubEnv();
   const base = "https://private-desktop-device-relay.ljx2043979076.workers.dev";
   try {
@@ -929,11 +929,11 @@ test("DeviceHub preserves Turn-0 context and edge manifest cache across DO hiber
     );
     assert.equal(afterRaceRes.headers.get("x-pcc-edge-cache"), "HIT");
 
-    // Streaming chunked body > 1 MiB (without Content-Length) is rejected with 413
-    const chunk = new Uint8Array(300 * 1024).fill(65);
+    // Streaming chunked body > 8 MiB (without Content-Length) is rejected with 413 without buffering
+    const chunk = new Uint8Array(512 * 1024).fill(65);
     const stream = new ReadableStream({
       start(controller) {
-        for (let i = 0; i < 5; i++) controller.enqueue(chunk);
+        for (let i = 0; i < 18; i++) controller.enqueue(chunk);
         controller.close();
       }
     });

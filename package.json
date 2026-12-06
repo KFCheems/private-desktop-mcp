@@ -1,6 +1,6 @@
 {
   "name": "@juexibobi/private-desktop-mcp",
-  "version": "0.9.0",
+  "version": "1.0.0",
   "description": "Ultra-fast zero-hop multi-device local PC MCP bridge for Gemini Web, Claude, Codex & Tailscale Mesh",
   "license": "MIT",
   "type": "module",
@@ -18,12 +18,14 @@
     "bin/logging.mjs",
     "bin/policy.mjs",
     "bin/turbo-engine.mjs",
+    "bin/workspace-index.mjs",
     "bin/local-bridge.mjs",
     "bin/tailscale.mjs",
     "bin/tailscale-node.mjs",
     "bin/tailscale-hub.mjs",
     "bin/client-setup.mjs",
     "bin/relay-auth.mjs",
+    "core/e2ee.mjs",
     "core/mcp-hub.mjs",
     "gateway.mjs",
     "skills/private-desktop-mcp/SKILL.md",
@@ -38,8 +40,9 @@
   },
   "homepage": "https://github.com/KFCheems/private-desktop-mcp",
   "scripts": {
-    "test": "node --check core/mcp-hub.mjs && node --check bin/cli.mjs && node --check bin/turbo-engine.mjs && node --check bin/local-bridge.mjs && node --check bin/tailscale.mjs && node --check bin/tailscale-node.mjs && node --check bin/tailscale-hub.mjs && node --check bin/policy.mjs && node --check bin/client-setup.mjs && node --check bin/relay-auth.mjs && node --check bin/proxy.mjs && node --check gateway.mjs && node --check worker/index.mjs && node --check worker/auth.mjs && node --test tests/*.test.mjs",
-    "deploy:worker": "npx wrangler deploy"
+    "test": "node --check core/e2ee.mjs && node --check core/mcp-hub.mjs && node --check bin/cli.mjs && node --check bin/workspace-index.mjs && node --check bin/turbo-engine.mjs && node --check bin/local-bridge.mjs && node --check bin/tailscale.mjs && node --check bin/tailscale-node.mjs && node --check bin/tailscale-hub.mjs && node --check bin/policy.mjs && node --check bin/client-setup.mjs && node --check bin/relay-auth.mjs && node --check bin/proxy.mjs && node --check gateway.mjs && node --check worker/index.mjs && node --check worker/auth.mjs && node --test tests/*.test.mjs",
+    "build:native": "cargo build --release --manifest-path native/pcc-native/Cargo.toml",
+    "deploy:worker": "npx wrangler deploy --config wrangler.toml --keep-vars"
   },
   "dependencies": {
     "@modelcontextprotocol/client": "2.3.1",

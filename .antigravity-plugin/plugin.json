@@ -3,7 +3,7 @@
   "name": "private-desktop-mcp",
   "displayName": "Private Desktop MCP",
   "description": "Use files, terminal, and processes across your paired computers from Antigravity via your self-hosted Cloudflare Access & Durable Object relay.",
-  "version": "0.9.0",
+  "version": "1.0.0",
   "suggestedPrompts": [
     "List my paired desktop devices and check their latency",
     "Inspect the active processes and workspace directory on my connected machine",

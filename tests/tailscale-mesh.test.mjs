@@ -271,7 +271,7 @@ test("TailnetMeshHub orchestrates multiple Tailscale peers with isolated upstrea
     port: 0,
     exposeTailscale: false,
     hubOptions: {
-      version: "0.9.0",
+      version: "1.0.0",
       statePath,
       discoverTailscale: false,
       staticPeers: [
@@ -457,7 +457,7 @@ test("TailnetMeshHub orchestrates multiple Tailscale peers with isolated upstrea
         "X-Device-ID": creds.deviceId,
         "X-Device-Platform": "win32",
         "X-Device-Arch": "x64",
-        "X-Device-Version": "0.9.0",
+        "X-Device-Version": "1.0.0",
         "X-Device-Mode": "FULL"
       }
     });
@@ -468,7 +468,7 @@ test("TailnetMeshHub orchestrates multiple Tailscale peers with isolated upstrea
     wsClient.on("message", (raw) => {
       const m = JSON.parse(String(raw));
       if (m.kind === "ping") {
-        wsClient.send(JSON.stringify({ kind: "pong", id: m.id, uptimeMs: 500, gatewayReady: true, mode: "FULL", version: "0.9.0" }));
+        wsClient.send(JSON.stringify({ kind: "pong", id: m.id, uptimeMs: 500, gatewayReady: true, mode: "FULL", version: "1.0.0" }));
       } else if (m.kind === "request") {
         const rpc = JSON.parse(m.body || "{}");
         wsClient.send(
@@ -630,7 +630,7 @@ test("TailnetMeshHub auto-discovers only eligible same-user or allowed-tag onlin
             name: "AliceWin",
             platform: "win32",
             arch: "x64",
-            cliVersion: "0.9.0",
+            cliVersion: "1.0.0",
             mode: "FULL",
             gatewayReady: true
           }),
@@ -646,7 +646,7 @@ test("TailnetMeshHub auto-discovers only eligible same-user or allowed-tag onlin
             name: "GpuBox",
             platform: "linux",
             arch: "x64",
-            cliVersion: "0.9.0",
+            cliVersion: "1.0.0",
             mode: "READONLY",
             gatewayReady: true
           }),

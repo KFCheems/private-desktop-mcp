@@ -1,13 +1,16 @@
-export const HUB_PROTOCOL_VERSION = 3;
+export const HUB_PROTOCOL_VERSION = 4;
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
-export const DEFAULT_HUB_VERSION = "0.9.0";
+export const DEFAULT_HUB_VERSION = "1.0.0";
+export const WS_CHUNK_SIZE = 256 * 1024;
+const MAX_REASSEMBLED_BYTES = 16 * 1024 * 1024;
 
 export const READONLY_UPSTREAM_TOOLS = new Set([
   "read_file", "read_multiple_files", "list_directory", "get_file_info",
   "start_search", "get_more_search_results", "list_searches", "stop_search",
   "list_processes", "list_sessions", "read_process_output",
   "get_config", "get_usage_stats", "get_recent_tool_calls", "get_prompts",
-  "turbo_read_files", "turbo_search", "turbo_sysinfo", "turbo_tree", "turbo_tailnet_peers", "turbo_batch"
+  "turbo_read_files", "turbo_search", "turbo_sysinfo", "turbo_tree",
+  "turbo_locate", "turbo_symbol", "turbo_tailnet_peers", "turbo_batch"
 ]);
 
 export function isCallPermittedUnderReadOnlyLock(mcpName, args = {}, depth = 0) {
@@ -140,12 +143,19 @@ export const jsonRpcResult = (id, payload, isError = false) => jsonResponse(json
 export function sanitizeContext(raw) {
   if (!raw || typeof raw !== "object") return null;
   const out = {};
-  for (const [k, max] of [["username", 64], ["shell", 32], ["cwd", 260], ["homeDir", 200], ["gitBranch", 64]]) {
+  for (const [k, max] of [["username", 64], ["shell", 32], ["cwd", 260], ["homeDir", 200], ["gitBranch", 64], ["nativeEngine", 24]]) {
     const val = String(raw[k] || "").replace(/[\r\n\t\x00-\x1f]/g, " ").trim().slice(0, max);
     if (val) out[k] = val;
   }
   if (typeof raw.ripgrep === "boolean") out.ripgrep = raw.ripgrep;
+  if (Number.isFinite(raw.indexedFiles) && raw.indexedFiles >= 0) out.indexedFiles = Math.floor(raw.indexedFiles);
+  if (Number.isFinite(raw.indexedSymbols) && raw.indexedSymbols >= 0) out.indexedSymbols = Math.floor(raw.indexedSymbols);
   return Object.keys(out).length > 0 ? out : null;
+}
+
+export function sanitizePublicKey(raw) {
+  const s = String(raw || "").trim();
+  return /^pcc_pub_[A-Za-z0-9_-]{40,64}$/.test(s) ? s : "";
 }
 
 export function buildRelayInstructions(devices = [], { version = DEFAULT_HUB_VERSION, hubLabel = "Private Desktop MCP Relay", extraHint = "" } = {}) {
@@ -153,16 +163,16 @@ export function buildRelayInstructions(devices = [], { version = DEFAULT_HUB_VER
   const selected = devices.find((d) => d.selected);
   const summary = devices.length
     ? devices.map((d) => {
-        const tags = [d.online ? "ONLINE" : "offline", d.platform || "unknown", d.transport || "", d.readOnly || d.clientMode === "READONLY" ? "READONLY" : "", d.selected ? "SELECTED" : ""].filter(Boolean);
+        const tags = [d.online ? "ONLINE" : "offline", d.platform || "unknown", d.transport || "", d.readOnly || d.clientMode === "READONLY" ? "READONLY" : "", d.e2eePublicKey ? "E2EE" : "", d.selected ? "SELECTED" : ""].filter(Boolean);
         const c = d.context;
-        const cp = c ? [c.username && `user=${c.username}`, c.shell && `shell=${c.shell}`, c.cwd && `cwd=${c.cwd}`, c.gitBranch && `git=${c.gitBranch}`].filter(Boolean) : [];
+        const cp = c ? [c.username && `user=${c.username}`, c.shell && `shell=${c.shell}`, c.cwd && `cwd=${c.cwd}`, c.gitBranch && `git=${c.gitBranch}`, c.indexedFiles && `idx=${c.indexedFiles}f/${c.indexedSymbols || 0}s`].filter(Boolean) : [];
         return `${d.name} (${String(d.id).slice(0, 8)}…: ${tags.join(", ")})${cp.length ? ` [${cp.join(", ")}]` : ""}`;
       }).join("; ")
     : "none connected yet";
   return (
     `[${hubLabel} v${version}] Devices (${online.length}/${devices.length} online): ${summary}. ` +
     (selected ? `Active target: ${selected.name} (${selected.id}). ` : "") +
-    "Playbook (minimize round-trips): 1) Batch with `turbo_batch` / `relay_batch`; 2) Inspect via `turbo_tree`, `turbo_search`, `turbo_read_files`; " +
+    "Playbook (minimize round-trips): 1) Batch with `turbo_batch` / `relay_batch`; 2) Locate files/symbols in <1ms via `turbo_locate`, `turbo_symbol`, `turbo_tree`, `turbo_search`, `turbo_read_files`; " +
     "3) Edit via `turbo_edit` / `turbo_write_file` / `turbo_fs`; 4) Run via `turbo_exec` (auto-promotes long cmds -> `turbo_job`); " +
     "5) Multi-device: `relay_list_devices`, `relay_select_device`, `relay_ping_device`, `relay_set_device_policy`, `_device`. " +
     "Resources `relay://devices`, `relay://status`, `relay://audit` are always available." + (extraHint ? ` ${extraHint}` : "")
@@ -284,26 +294,80 @@ export function buildSelfHealingDeviceErrorPayload(opts) {
   return jsonResponse(payload, status);
 }
 
+/**
+ * Sends a JSON WebSocket frame, automatically splitting bodies larger than `chunkSize`
+ * into `<prefix>_start` / `<prefix>_chunk` / `<prefix>_end` frames so payloads can safely
+ * exceed Cloudflare Workers' 1 MiB single-message WebSocket frame ceiling.
+ */
+export function sendChunkedWsFrame(ws, baseMeta, bodyStr, { singleKind, startKind, chunkKind, endKind, chunkSize = WS_CHUNK_SIZE }) {
+  const text = String(bodyStr || "");
+  if (text.length <= chunkSize) {
+    ws.send(JSON.stringify({ kind: singleKind, ...baseMeta, body: text }));
+    return 1;
+  }
+  ws.send(JSON.stringify({ kind: startKind, ...baseMeta }));
+  let seq = 0;
+  for (let offset = 0; offset < text.length; offset += chunkSize) {
+    ws.send(JSON.stringify({ kind: chunkKind, id: baseMeta.id, seq: seq++, data: text.slice(offset, offset + chunkSize) }));
+  }
+  ws.send(JSON.stringify({ kind: endKind, id: baseMeta.id, totalSeq: seq }));
+  return seq;
+}
+
 export function createWsRpcChannel({ defaultTimeoutMs = 75000, onManifest = null } = {}) {
   const inflight = new Map();
   const pings = new Map();
+  const encoder = new TextEncoder();
 
-  function request(ws, { method, headers, body, signal, timeoutMs = defaultTimeoutMs }) {
+  function request(ws, { method, headers, body, signal, timeoutMs = defaultTimeoutMs, allowStream = false }) {
     const reqId = crypto.randomUUID();
     const cleanHeaders = {};
-    for (const k of ["accept", "content-type", "mcp-session-id", "mcp-protocol-version", "last-event-id", "mcp-method", "mcp-name"]) {
+    for (const k of ["accept", "content-type", "mcp-session-id", "mcp-protocol-version", "last-event-id", "mcp-method", "mcp-name", "x-pcc-e2ee", "x-pcc-stream"]) {
       if (headers?.[k]) cleanHeaders[k] = headers[k];
     }
     return new Promise((resolve) => {
       let onAbort;
-      const cleanup = () => { clearTimeout(timer); inflight.delete(reqId); if (signal && onAbort) { try { signal.removeEventListener("abort", onAbort); } catch {} } };
+      const slot = { ws, allowStream, streamController: null, chunks: null, totalBytes: 0, status: 200, headers: {}, settled: false, cleanup: null, resolve: null };
+      const cleanup = () => {
+        clearTimeout(timer);
+        inflight.delete(reqId);
+        if (signal && onAbort) { try { signal.removeEventListener("abort", onAbort); } catch {} }
+      };
       const cancel = () => { try { ws.send(JSON.stringify({ kind: "cancel", id: reqId })); } catch {} };
-      const timer = setTimeout(() => { cleanup(); cancel(); resolve({ status: 504, headers: { "content-type": "application/json" }, body: '{"error":"Timeout"}' }); }, timeoutMs);
-      onAbort = () => { cleanup(); cancel(); resolve({ status: 499, headers: { "content-type": "application/json" }, body: '{"error":"Client aborted"}' }); };
+      const finish = (v) => {
+        if (slot.settled) return;
+        slot.settled = true;
+        cleanup();
+        resolve(v);
+      };
+      const abortStream = (reason) => {
+        if (slot.streamController) {
+          try { slot.streamController.error(new Error(reason)); } catch {}
+          slot.streamController = null;
+          cleanup();
+        } else {
+          finish({ status: reason === "Timeout" ? 504 : 499, headers: { "content-type": "application/json" }, body: JSON.stringify({ error: reason }) });
+        }
+      };
+      const timer = setTimeout(() => { cancel(); abortStream("Timeout"); }, timeoutMs);
+      onAbort = () => { cancel(); abortStream("Client aborted"); };
       if (signal) { if (signal.aborted) { onAbort(); return; } signal.addEventListener("abort", onAbort, { once: true }); }
-      inflight.set(reqId, { ws, resolve: (v) => { cleanup(); resolve(v); } });
-      try { ws.send(JSON.stringify({ kind: "request", id: reqId, method, headers: cleanHeaders, body })); }
-      catch { cleanup(); resolve({ status: 503, headers: { "content-type": "application/json" }, body: '{"error":"Disconnected"}' }); }
+      slot.cleanup = cleanup;
+      slot.resolve = finish;
+      slot.resolveStream = (status, resHeaders, bodyStream) => {
+        if (slot.settled) return;
+        slot.settled = true;
+        clearTimeout(timer);
+        resolve({ status, headers: resHeaders, body: "", bodyStream });
+      };
+      inflight.set(reqId, slot);
+      try {
+        sendChunkedWsFrame(ws, { id: reqId, method, headers: cleanHeaders }, body, {
+          singleKind: "request", startKind: "request_start", chunkKind: "request_chunk", endKind: "request_end"
+        });
+      } catch {
+        finish({ status: 503, headers: { "content-type": "application/json" }, body: '{"error":"Disconnected"}' });
+      }
     });
   }
 
@@ -325,7 +389,7 @@ export function createWsRpcChannel({ defaultTimeoutMs = 75000, onManifest = null
     if (d?.kind === "ping") { try { ws.send(JSON.stringify({ kind: "pong", id: d.id, ts: Date.now() })); } catch {} return; }
     if (d?.kind === "manifest" && Array.isArray(d.tools) && deviceId && onManifest) {
       const tools = d.tools.filter((t) => t && typeof t === "object" && typeof t.name === "string" && t.name.length > 0 && t.name.length <= 128).slice(0, 250);
-      await onManifest(ws, deviceId, tools, sanitizeContext(d.context));
+      await onManifest(ws, deviceId, tools, sanitizeContext(d.context), sanitizePublicKey(d.e2eePublicKey));
       return;
     }
     if (d?.kind === "pong" && d.id && pings.has(d.id)) {
@@ -334,14 +398,67 @@ export function createWsRpcChannel({ defaultTimeoutMs = 75000, onManifest = null
       return;
     }
     const slot = d?.id && inflight.get(d.id);
-    if (d?.kind === "response" && slot && slot.ws === ws) {
-      inflight.delete(d.id);
+    if (!slot || slot.ws !== ws) return;
+
+    if (d.kind === "response") {
       slot.resolve({ status: Number(d.status) || 500, headers: d.headers || {}, body: String(d.body || "") });
+      return;
+    }
+    if (d.kind === "response_start") {
+      slot.status = Number(d.status) || 200;
+      slot.headers = d.headers || {};
+      const ct = String(slot.headers["content-type"] || "").toLowerCase();
+      if (slot.allowStream && (d.stream === true || ct.includes("text/event-stream"))) {
+        const bodyStream = new ReadableStream({
+          start(controller) { slot.streamController = controller; },
+          cancel() {
+            slot.streamController = null;
+            slot.cleanup?.();
+            try { ws.send(JSON.stringify({ kind: "cancel", id: d.id })); } catch {}
+          }
+        });
+        slot.resolveStream(slot.status, slot.headers, bodyStream);
+      } else {
+        slot.chunks = [];
+        slot.totalBytes = 0;
+      }
+      return;
+    }
+    if (d.kind === "response_chunk") {
+      const piece = String(d.data || "");
+      slot.totalBytes += piece.length;
+      if (slot.totalBytes > MAX_REASSEMBLED_BYTES) {
+        if (slot.streamController) { try { slot.streamController.error(new Error("Stream exceeded 16 MiB limit")); } catch {} slot.streamController = null; slot.cleanup?.(); }
+        else slot.resolve({ status: 502, headers: { "content-type": "application/json" }, body: '{"error":"Streamed response exceeded 16 MiB limit"}' });
+        return;
+      }
+      if (slot.streamController) {
+        try { slot.streamController.enqueue(encoder.encode(piece)); } catch {}
+      } else if (slot.chunks) {
+        slot.chunks.push(piece);
+      }
+      return;
+    }
+    if (d.kind === "response_end") {
+      if (slot.streamController) {
+        try { slot.streamController.close(); } catch {}
+        slot.streamController = null;
+        slot.cleanup?.();
+      } else if (slot.chunks) {
+        const body = slot.chunks.join("");
+        slot.chunks = null;
+        slot.resolve({ status: slot.status, headers: slot.headers, body });
+      }
     }
   }
 
   function handleDisconnect(ws) {
-    for (const [id, p] of inflight) if (p.ws === ws) { inflight.delete(id); p.resolve({ status: 503, headers: { "content-type": "application/json" }, body: '{"error":"Device disconnected"}' }); }
+    for (const [id, p] of inflight) {
+      if (p.ws === ws) {
+        if (p.streamController) { try { p.streamController.error(new Error("Device disconnected")); } catch {} p.streamController = null; p.cleanup?.(); }
+        else p.resolve({ status: 503, headers: { "content-type": "application/json" }, body: '{"error":"Device disconnected"}' });
+      }
+    }
     for (const [id, p] of pings) if (p.ws === ws) { pings.delete(id); p.resolve({ ok: false, error: "Device disconnected" }); }
   }
 
@@ -438,10 +555,11 @@ export function createMcpHubCore(adapter) {
 
   async function handleMcp({ method = "POST", headers = {}, body = "", actor = "owner", verified = false, authMeta = {}, forcedId = null, signal = null, preloadedDevices = null }) {
     const started = Date.now();
+    const isE2ee = String(headers["x-pcc-e2ee"] || "").toLowerCase() === "v1";
     let rpc = null;
-    if (body) { try { rpc = JSON.parse(body); } catch {} }
-    const mcpMethod = typeof rpc?.method === "string" ? rpc.method : headers["mcp-method"] || method;
-    const mcpName = mcpMethod === "tools/call" && typeof rpc?.params?.name === "string" ? rpc.params.name : headers["mcp-name"] || "";
+    if (body && !isE2ee) { try { rpc = JSON.parse(body); } catch {} }
+    const mcpMethod = isE2ee ? "e2ee/blind" : (typeof rpc?.method === "string" ? rpc.method : headers["mcp-method"] || method);
+    const mcpName = isE2ee ? "e2ee" : (mcpMethod === "tools/call" && typeof rpc?.params?.name === "string" ? rpc.params.name : headers["mcp-name"] || "");
 
     if (mcpMethod === "tools/call" && RELAY_META_NAMES.has(mcpName)) return handleMetaTool(rpc, { actor, headers, signal });
     if (mcpMethod === "resources/read" && String(rpc?.params?.uri || "").startsWith("relay://")) {
@@ -513,10 +631,20 @@ export function createMcpHubCore(adapter) {
       }
     }
 
-    const res = await adapter.forwardToDevice(targetDevice, { method, headers, body: forwardedBody, mcpMethod, signal });
+    const allowStream = isE2ee || mcpMethod === "tools/call";
+    const res = await adapter.forwardToDevice(targetDevice, { method, headers, body: forwardedBody, mcpMethod, signal, allowStream });
+    const outHeaders = { "cache-control": "no-store" };
+    for (const k of ["content-type", "mcp-session-id", "mcp-protocol-version", "x-pcc-e2ee"]) if (res.headers?.[k]) outHeaders[k] = res.headers[k];
+
+    if (res.bodyStream) {
+      const ok = (res.status || 200) >= 200 && (res.status || 200) < 400;
+      adapter.recordAudit({ actor, deviceId: targetDevice.id, deviceName: targetDevice.name, mcpMethod, mcpName, status: res.status || 200, durationMs: Date.now() - started, ok, error: ok ? "" : `HTTP ${res.status || 502}` });
+      return { status: res.status || 200, headers: outHeaders, body: "", bodyStream: res.bodyStream };
+    }
+
     let responseBody = [202, 204].includes(res.status) ? "" : String(res.body || "");
     const ct = res.headers?.["content-type"] || "";
-    if (responseBody && res.status >= 200 && res.status < 300) {
+    if (!isE2ee && responseBody && res.status >= 200 && res.status < 300) {
       if (mcpMethod === "tools/list") {
         if (adapter.setCachedManifest) { try { const p = JSON.parse(responseBody); if (Array.isArray(p?.result?.tools)) await adapter.setCachedManifest(targetDevice.id, p.result.tools.slice(0, 250)); } catch {} }
         responseBody = injectMetaToolsIntoBody(responseBody, ct);
@@ -527,8 +655,6 @@ export function createMcpHubCore(adapter) {
 
     const ok = res.status >= 200 && res.status < 400;
     adapter.recordAudit({ actor, deviceId: targetDevice.id, deviceName: targetDevice.name, mcpMethod, mcpName, status: res.status || 502, durationMs: Date.now() - started, ok, error: ok ? "" : `HTTP ${res.status || 502}` });
-    const outHeaders = { "cache-control": "no-store" };
-    for (const k of ["content-type", "mcp-session-id", "mcp-protocol-version"]) if (res.headers?.[k]) outHeaders[k] = res.headers[k];
     return { status: res.status || 502, headers: outHeaders, body: responseBody };
   }
 

@@ -5,6 +5,9 @@ dist/
 .env.*
 !.env.example
 **/device.json
+**/e2ee-key.json
+native/pcc-native/target/
+.wrangler/
 *token*
 *.pem
 *.p12

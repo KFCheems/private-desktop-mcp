@@ -5,6 +5,7 @@ import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { runPool } from "../core/mcp-hub.mjs";
 import { isPathInside } from "./policy.mjs";
+import { createWorkspaceIndex, searchWithNativeRust } from "./workspace-index.mjs";
 
 const SKIP_DIRS = new Set([".git", "node_modules", ".next", ".nuxt", ".venv", "__pycache__", "target", ".cache"]);
 const BINARY_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".pdf", ".zip", ".gz", ".tar", ".7z", ".rar", ".exe", ".dll", ".so", ".dylib", ".wasm", ".bin", ".mp3", ".mp4", ".mov", ".avi", ".woff", ".woff2", ".ttf", ".xlsx", ".xls", ".docx", ".pptx", ".sqlite", ".db"]);
@@ -52,6 +53,12 @@ export const TURBO_TOOLS = [
   toolDef("turbo_tree", "Ultra-fast parallel directory tree snapshot in one round-trip (skips .git and node_modules by default).", {
     path: S("Directory path to inspect"), max_depth: I("Max depth (default 3)", 1, 8), max_entries: I("Max entries (default 300)", 1, 2000), include_hidden: B("Include dotfiles (default false)"), sizes: B("Include file sizes in bytes (default false)")
   }, ["path"], RO),
+  toolDef("turbo_locate", "Sub-millisecond fuzzy file path locator backed by the live incremental workspace index (Rust-native accelerated when built).", {
+    query: S("Filename or partial path fragment to match (fuzzy)"), max_results: I("Max file matches (default 30)", 1, 200)
+  }, ["query"], RO),
+  toolDef("turbo_symbol", "Sub-millisecond code symbol definition lookup (functions, classes, interfaces, structs, traits, defs) from the live incremental workspace index.", {
+    query: S("Symbol name or fragment (optional — omit to list top symbols)"), kind: S("Optional kind filter: function, class, interface, type, fn, struct, enum, trait, def, func, const"), path_prefix: S("Optional relative path prefix filter (e.g. 'bin/' or 'core/')"), max_results: I("Max symbols returned (default 50)", 1, 200)
+  }, [], RO),
   toolDef("turbo_exec", "Direct shell execution with smart auto-async promotion: fast commands return in 1 round-trip; long builds/servers auto-promote to a background job_id (manage via turbo_job) so cloud requests NEVER time out.", {
     command: S("Shell command to execute"), cwd: S("Working directory (defaults to allow-dir root or connector cwd)"), yield_after_ms: I("Auto-promote threshold ms (default 25000)", 100, 55000), timeout_ms: I("Hard wall-clock timeout ms (default 600000)", 100, 3600000), background: B("Immediately return a job_id without waiting"), max_output_bytes: I("Max capture per stream (default 262144)", 1024, 2097152), env: { type: "object", description: "Optional additional env vars" }
   }, ["command"], EXEC_ANN),
@@ -301,13 +308,22 @@ async function execNativeAsyncSearch({ rootPath, query, isRegex, caseSensitive, 
 export function createTurboEngine({
   policy, fastPathStandardTools = true, exposeLegacyAliases = false,
   tailnetBridgeHub = null, fallbackForwarder = null, platform = process.platform,
-  defaultYieldAfterMs = DEFAULT_YIELD_AFTER_MS
+  defaultYieldAfterMs = DEFAULT_YIELD_AFTER_MS, workspaceIndex = null, watchIndex = false
 } = {}) {
   const enableTailnetBridge = Boolean(tailnetBridgeHub);
   const jobs = new Map();
 
   // Defense-in-depth path jail: protects even when TurboEngine is invoked directly outside LocalBridge
   const defaultWorkDir = () => (policy?.allowDirs?.length > 0 ? path.resolve(policy.allowDirs[0]) : process.cwd());
+  let ownedIndex = false;
+  let activeIndex = workspaceIndex;
+  const getIndex = () => {
+    if (!activeIndex) {
+      activeIndex = createWorkspaceIndex({ rootDir: defaultWorkDir(), policy, platform, watch: watchIndex });
+      ownedIndex = true;
+    }
+    return activeIndex;
+  };
   const resolveAndCheck = (rawPath, fallbackToDefault = false) => {
     const p = rawPath !== undefined && rawPath !== null && String(rawPath).trim() !== ""
       ? path.resolve(String(rawPath))
@@ -334,6 +350,7 @@ export function createTurboEngine({
       if (job.status === "running") killProcessTree(job.child, platform);
     }
     jobs.clear();
+    if (ownedIndex && activeIndex) { activeIndex.close(); activeIndex = null; }
   }
 
   function getAdvertisedTools({ gatewayReady = false } = {}) {
@@ -415,7 +432,7 @@ export function createTurboEngine({
     ...(res.stderr ? ["--- stderr ---\n" + res.stderr.trimEnd()] : [])
   ].join("\n");
 
-  async function runShellExecWithPromotion({ command, cwd, yieldAfterMs = defaultYieldAfterMs, timeoutMs = 600000, background = false, maxOutputBytes = 262144, env, signal }) {
+  async function runShellExecWithPromotion({ command, cwd, yieldAfterMs = defaultYieldAfterMs, timeoutMs = 600000, background = false, maxOutputBytes = 262144, env, signal, onChunk = null }) {
     pruneOldJobs();
     const activeCount = [...jobs.values()].filter((j) => j.status === "running").length;
     if (activeCount >= MAX_ACTIVE_JOBS) {
@@ -448,8 +465,8 @@ export function createTurboEngine({
     };
     job.hardTimer = setTimeout(() => { if (job.status === "running") { job.timedOut = true; killProcessTree(child, platform); } }, timeoutMs);
     job.hardTimer.unref?.();
-    child.stdout.on("data", (c) => { const r = appendBounded(job.stdout, c.toString("utf8"), cap); job.stdout = r.next; if (r.truncated) job.truncated = true; });
-    child.stderr.on("data", (c) => { const r = appendBounded(job.stderr, c.toString("utf8"), cap); job.stderr = r.next; if (r.truncated) job.truncated = true; });
+    child.stdout.on("data", (c) => { const s = c.toString("utf8"); const r = appendBounded(job.stdout, s, cap); job.stdout = r.next; if (r.truncated) job.truncated = true; onChunk?.({ stream: "stdout", chunk: s }); });
+    child.stderr.on("data", (c) => { const s = c.toString("utf8"); const r = appendBounded(job.stderr, s, cap); job.stderr = r.next; if (r.truncated) job.truncated = true; onChunk?.({ stream: "stderr", chunk: s }); });
     child.on("error", (err) => finalize(-1, null, err.message));
     child.on("close", (code, sig) => finalize(code, sig));
     jobs.set(jobId, job);
@@ -480,7 +497,7 @@ export function createTurboEngine({
     return { ok: job.exitCode === 0 && !job.timedOut && !job.aborted, status: job.status, exitCode: job.exitCode, signal: job.signal, stdout: job.stdout, stderr: job.stderr, truncated: job.truncated, timedOut: job.timedOut, aborted: job.aborted, durationMs: Date.now() - started };
   }
 
-  async function executeTool(name, args = {}, { signal = null } = {}) {
+  async function executeTool(name, args = {}, { signal = null, onChunk = null } = {}) {
     const started = Date.now();
     try {
       if (name === "turbo_read_files") {
@@ -520,6 +537,7 @@ export function createTurboEngine({
         const append = Boolean(args.append);
         if (args.create_dirs !== false) await fsp.mkdir(path.dirname(target), { recursive: true });
         await (append ? fsp.appendFile(target, content, "utf8") : fsp.writeFile(target, content, "utf8"));
+        activeIndex?.notifyFileChanged(target).catch(() => {});
         const payload = { ok: true, path: target, mode: append ? "append" : "write", bytes, lines: content ? content.split(/\r?\n/).length : 0, elapsedMs: Date.now() - started };
         return formatToolResult(payload, false, `${append ? "Appended" : "Wrote"} ${bytes} bytes (${payload.lines} lines) → ${target}`);
       }
@@ -535,14 +553,15 @@ export function createTurboEngine({
           const src = resolveAndCheck(args.source);
           const dst = resolveAndCheck(args.destination);
           await fsp.mkdir(path.dirname(dst), { recursive: true });
-          if (action === "move") await fsp.rename(src, dst);
-          else await fsp.cp(src, dst, { recursive: args.recursive !== false, force: true });
+          if (action === "move") { await fsp.rename(src, dst); activeIndex?.notifyFileChanged(src).catch(() => {}); activeIndex?.notifyFileChanged(dst).catch(() => {}); }
+          else { await fsp.cp(src, dst, { recursive: args.recursive !== false, force: true }); activeIndex?.notifyFileChanged(dst).catch(() => {}); }
           return formatToolResult({ ok: true, action, source: src, destination: dst, elapsedMs: Date.now() - started }, false, `${action === "move" ? "Moved" : "Copied"} ${src} → ${dst}`);
         }
         if (action === "delete") {
           const target = resolveAndCheck(args.path);
           if (isDangerousDeleteTarget(target, platform)) return formatToolResult({ error: `Refused to delete protected root/home path: ${target}` }, true);
           await fsp.rm(target, { recursive: Boolean(args.recursive), force: false });
+          activeIndex?.notifyFileChanged(target).catch(() => {});
           return formatToolResult({ ok: true, action, path: target, elapsedMs: Date.now() - started }, false, `Deleted ${target}`);
         }
         if (action === "stat") {
@@ -558,15 +577,38 @@ export function createTurboEngine({
         const query = String(args.query || "");
         if (!query) return formatToolResult({ error: "Empty search query" }, true);
         const searchOpts = { rootPath, query, isRegex: Boolean(args.regex), caseSensitive: Boolean(args.case_sensitive), glob: typeof args.glob === "string" ? args.glob.trim() : "", maxResults: Math.min(500, Math.max(1, Number(args.max_results) || 100)), policy, platform, signal };
-        let res;
+        let res = null;
         if (hasRipgrep()) {
-          try { res = await execRipgrep(searchOpts); } catch { res = await execNativeAsyncSearch(searchOpts); }
-        } else {
-          res = await execNativeAsyncSearch(searchOpts);
+          try { res = await execRipgrep(searchOpts); } catch {}
         }
+        if (!res && !searchOpts.isRegex && !searchOpts.glob) {
+          try {
+            const rustRes = await searchWithNativeRust({ rootPath, query, caseSensitive: searchOpts.caseSensitive, maxResults: searchOpts.maxResults });
+            if (rustRes) {
+              rustRes.matches = rustRes.matches.filter((m) => !isProtectedOrOutside(m.file, policy, platform));
+              res = rustRes;
+            }
+          } catch {}
+        }
+        if (!res) res = await execNativeAsyncSearch(searchOpts);
         const compactLines = res.matches.map((m) => `${path.relative(rootPath, m.file) || m.file}:${m.line}: ${m.text}`);
         const header = `[${res.engine}] ${res.matches.length} match(es) in ${Date.now() - started}ms${res.truncated ? " (truncated)" : ""}`;
         return formatToolResult({ engine: res.engine, root: rootPath, query, matchCount: res.matches.length, truncated: res.truncated, elapsedMs: Date.now() - started, matches: res.matches }, false, compactLines.length ? `${header}\n${compactLines.join("\n")}` : header);
+      }
+
+      if (name === "turbo_locate") {
+        const idxRes = await getIndex().locate(args.query, { maxResults: Math.min(200, Math.max(1, Number(args.max_results) || 30)) });
+        const compact = `[${idxRes.engine} ${idxRes.elapsedUs}µs] ${idxRes.matches.length}/${idxRes.totalIndexedFiles} file(s)\n` + idxRes.matches.map((m) => m.path).join("\n");
+        return formatToolResult(idxRes, false, compact);
+      }
+
+      if (name === "turbo_symbol") {
+        const symRes = await getIndex().findSymbols({
+          query: args.query || "", kind: args.kind || "", pathPrefix: args.path_prefix || "",
+          maxResults: Math.min(200, Math.max(1, Number(args.max_results) || 50))
+        });
+        const compact = `[${symRes.engine} ${symRes.elapsedUs}µs] ${symRes.symbols.length}/${symRes.totalIndexedSymbols} symbol(s)\n` + symRes.symbols.map((s) => `${s.file}:${s.line} [${s.kind}] ${s.name}`).join("\n");
+        return formatToolResult(symRes, false, compact);
       }
 
       if (name === "turbo_tree") {
@@ -612,7 +654,9 @@ export function createTurboEngine({
           fileBuffers.set(resolved, edit.replace_all ? current.split(oldText).join(newText) : current.replace(oldText, newText));
           fileStats.get(resolved).replacements += edit.replace_all ? occurrences : 1;
         }
-        if (!dryRun) await runPool([...fileBuffers.entries()], 8, ([p, c]) => fsp.writeFile(p, c, "utf8"));
+        if (!dryRun) {
+          await runPool([...fileBuffers.entries()], 8, async ([p, c]) => { await fsp.writeFile(p, c, "utf8"); activeIndex?.notifyFileChanged(p).catch(() => {}); });
+        }
         const files = [...fileStats.values()].map((st) => ({ path: st.path, replacements: st.replacements, linesDelta: fileBuffers.get(st.path).split(/\r?\n/).length - st.beforeLines }));
         const summary = `${dryRun ? "[DRY-RUN] " : ""}Applied ${edits.length} edit(s) across ${files.length} file(s):\n` + files.map((f) => `- ${f.path}: ${f.replacements} replacement(s), Δ${f.linesDelta >= 0 ? "+" : ""}${f.linesDelta} lines`).join("\n");
         return formatToolResult({ ok: true, dryRun, appliedCount: edits.length, files, elapsedMs: Date.now() - started }, false, summary);
@@ -627,7 +671,7 @@ export function createTurboEngine({
           timeoutMs: Math.min(3600000, Math.max(100, Number(args.timeout_ms) || 600000)),
           background: Boolean(args.background),
           maxOutputBytes: Math.min(2 * 1024 * 1024, Math.max(1024, Number(args.max_output_bytes) || 256 * 1024)),
-          env: args.env, signal
+          env: args.env, signal, onChunk
         });
         return formatToolResult(res, !res.ok, formatExecCompactText(res));
       }
@@ -806,5 +850,5 @@ export function createTurboEngine({
     }
   }
 
-  return { getAdvertisedTools, canHandleTool, executeTool, shutdown, enableTailnetBridge };
+  return { getAdvertisedTools, canHandleTool, executeTool, shutdown, enableTailnetBridge, getIndexStats: () => activeIndex?.getStats() || null };
 }

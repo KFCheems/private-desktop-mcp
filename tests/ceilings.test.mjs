@@ -1,0 +1,500 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import worker, { DeviceHub } from "../worker/index.mjs";
+import { sendChunkedWsFrame, WS_CHUNK_SIZE } from "../core/mcp-hub.mjs";
+import {
+  E2EE_VERSION,
+  E2EE_HEADER,
+  generateE2eeKeyPair,
+  encryptEnvelope,
+  decryptEnvelope,
+  isEncryptedEnvelope,
+  isValidPublicKey
+} from "../core/e2ee.mjs";
+import { createWorkspaceIndex, findNativeBinary } from "../bin/workspace-index.mjs";
+import { createTurboEngine } from "../bin/turbo-engine.mjs";
+import { createLocalBridge } from "../bin/local-bridge.mjs";
+import { createPolicy } from "../bin/policy.mjs";
+
+class MockStorage {
+  constructor() {
+    this.map = new Map();
+    this.auditRows = [];
+    this.sql = {
+      exec: (query, ...params) => {
+        if (/^CREATE TABLE/i.test(query)) return [];
+        if (/^INSERT INTO audit_logs/i.test(query)) {
+          this.auditRows.push({
+            id: this.auditRows.length + 1,
+            ts: params[0], actor: params[1], device_id: params[2], device_name: params[3],
+            mcp_method: params[4], mcp_name: params[5], status: params[6], duration_ms: params[7],
+            ok: params[8], error: params[9]
+          });
+          return [];
+        }
+        if (/^DELETE FROM audit_logs/i.test(query)) {
+          if (this.auditRows.length > 500) this.auditRows = this.auditRows.slice(-500);
+          return [];
+        }
+        if (/^SELECT .* FROM audit_logs/i.test(query)) {
+          return [...this.auditRows].reverse().slice(0, params[0] || 20);
+        }
+        return [];
+      }
+    };
+  }
+  async get(k) { return this.map.get(k); }
+  async put(k, v) { this.map.set(k, v); }
+  async delete(k) { this.map.delete(k); }
+  async list({ prefix = "" } = {}) {
+    const out = new Map();
+    for (const [k, v] of this.map) if (k.startsWith(prefix)) out.set(k, v);
+    return out;
+  }
+}
+
+class MockSocket {
+  constructor() {
+    this.readyState = 1;
+    this.attachment = null;
+    this.sent = [];
+    this.onSend = null;
+  }
+  serializeAttachment(a) { this.attachment = a; }
+  deserializeAttachment() { return this.attachment; }
+  send(msg) { this.sent.push(msg); this.onSend?.(msg); }
+  close() { this.readyState = 3; }
+}
+
+function createHubEnv() {
+  const storage = new MockStorage();
+  const sockets = new Set();
+  const ctx = {
+    storage,
+    setWebSocketAutoResponse() {},
+    acceptWebSocket(ws) { sockets.add(ws); },
+    getWebSockets() { return [...sockets].filter((w) => w.readyState === 1); }
+  };
+  const origPair = globalThis.WebSocketPair;
+  const origRes = globalThis.Response;
+  class FakeWebSocketPair {
+    constructor() { this[0] = new MockSocket(); this[1] = new MockSocket(); }
+  }
+  class PatchedResponse extends origRes {
+    constructor(body, init) {
+      if (init && init.status === 101 && init.webSocket) {
+        super(null, { status: 200 });
+        Object.defineProperty(this, "status", { value: 101 });
+        this.webSocket = init.webSocket;
+      } else {
+        super(body, init);
+      }
+    }
+  }
+  globalThis.WebSocketPair = FakeWebSocketPair;
+  globalThis.Response = PatchedResponse;
+  const hub = new DeviceHub(ctx, {});
+  return {
+    hub,
+    ctx,
+    storage,
+    restore() {
+      globalThis.WebSocketPair = origPair;
+      globalThis.Response = origRes;
+    }
+  };
+}
+
+async function pairAndConnect(hub, name, onDeviceReceive) {
+  const base = "https://private-desktop-device-relay.ljx2043979076.workers.dev";
+  const started = await (await hub.fetch(new Request(`${base}/relay/pair/start`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name })
+  }))).json();
+  await hub.fetch(new Request(`${base}/admin/approve`, {
+    method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ id: started.pairId })
+  }));
+  const polled = await (await hub.fetch(new Request(`${base}/relay/pair/poll`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ pairId: started.pairId, proof: started.proof })
+  }))).json();
+  const wsRes = await hub.fetch(new Request(`${base}/relay/ws`, {
+    method: "GET",
+    headers: {
+      upgrade: "websocket",
+      authorization: `Bearer ${polled.token}`,
+      "x-device-id": polled.deviceId,
+      "x-device-platform": "linux",
+      "x-device-arch": "x64",
+      "x-device-version": "1.0.0"
+    }
+  }));
+  assert.equal(wsRes.status, 101);
+  const serverWs = hub.open().get(polled.deviceId).ws;
+  serverWs.onSend = (raw) => onDeviceReceive?.(raw, serverWs);
+  return { creds: polled, serverWs };
+}
+
+test("Ceiling 1: WorkspaceIndex (Rust native + Node async fallback) indexes files & symbols and updates incrementally via Turbo tools", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pcc-ceiling1-"));
+  const subDir = path.join(tmpDir, "src");
+  fs.mkdirSync(subDir, { recursive: true });
+  fs.writeFileSync(path.join(subDir, "engine.mjs"), "export function computeMatrix(a, b) { return a + b; }\nexport class QuantumRouter {}\n", "utf8");
+  fs.writeFileSync(path.join(subDir, "worker.py"), "def train_model(x):\n  return x * 2\n\nclass DataLoader:\n  pass\n", "utf8");
+  fs.writeFileSync(path.join(subDir, "accel.rs"), "pub struct NativeIndex {}\npub fn fast_scan() {}\n", "utf8");
+
+  const policy = createPolicy({ allowDirs: [tmpDir], dlp: true });
+  const nodeFallbackIndex = createWorkspaceIndex({ rootDir: tmpDir, policy, watch: false, nativeBin: "" });
+  const autoIndex = createWorkspaceIndex({ rootDir: tmpDir, policy, watch: false });
+
+  try {
+    // Verify pure Node fallback works identically everywhere
+    const fbStats = await nodeFallbackIndex.ensureReady();
+    assert.equal(fbStats.engine, "node-async");
+    assert.equal(fbStats.fileCount, 3);
+    assert.ok(fbStats.symbolCount >= 5);
+    const fbSym = await nodeFallbackIndex.findSymbols({ query: "QuantumRouter" });
+    assert.equal(fbSym.symbols[0].name, "QuantumRouter");
+    assert.equal(fbSym.symbols[0].kind, "class");
+
+    // Verify auto-detected index (rust-native if compiled, else node-async) wired into TurboEngine
+    const engine = createTurboEngine({ policy, workspaceIndex: autoIndex });
+    const loc1 = await engine.executeTool("turbo_locate", { query: "engine" });
+    assert.equal(loc1.isError, false);
+    assert.equal(loc1.structuredContent.matches[0].path, "src/engine.mjs");
+    if (findNativeBinary()) {
+      assert.equal(loc1.structuredContent.engine, "rust-native");
+    }
+
+    const sym1 = await engine.executeTool("turbo_symbol", { query: "fast_scan" });
+    assert.equal(sym1.isError, false);
+    assert.equal(sym1.structuredContent.symbols[0].name, "fast_scan");
+    assert.equal(sym1.structuredContent.symbols[0].file, "src/accel.rs");
+
+    // Incremental update after turbo_write_file -> immediately locatable without full rebuild
+    const createdPath = path.join(subDir, "fresh-module.mjs");
+    assert.equal((await engine.executeTool("turbo_write_file", {
+      path: createdPath,
+      content: "export async function ultraFastHandler() { return 42; }\n"
+    })).isError, false);
+    // Allow microtask notifyFileChanged to settle
+    await new Promise((r) => setTimeout(r, 30));
+
+    const loc2 = await engine.executeTool("turbo_locate", { query: "fresh-module" });
+    assert.equal(loc2.structuredContent.matches[0].path, "src/fresh-module.mjs");
+    const sym2 = await engine.executeTool("turbo_symbol", { query: "ultraFastHandler" });
+    assert.equal(sym2.structuredContent.symbols[0].name, "ultraFastHandler");
+
+    // Incremental update after turbo_edit -> renamed symbol reflected immediately
+    assert.equal((await engine.executeTool("turbo_edit", {
+      edits: [{ path: createdPath, old_text: "ultraFastHandler", new_text: "hyperFastHandler" }]
+    })).isError, false);
+    await new Promise((r) => setTimeout(r, 30));
+
+    const sym3 = await engine.executeTool("turbo_symbol", { query: "hyperFastHandler" });
+    assert.equal(sym3.structuredContent.symbols[0].name, "hyperFastHandler");
+    const oldSym = await engine.executeTool("turbo_symbol", { query: "ultraFastHandler" });
+    assert.equal(oldSym.structuredContent.symbols.length, 0);
+
+    // Incremental update after turbo_fs delete -> removed from index
+    assert.equal((await engine.executeTool("turbo_fs", { action: "delete", path: createdPath })).isError, false);
+    await new Promise((r) => setTimeout(r, 30));
+    const loc3 = await engine.executeTool("turbo_locate", { query: "fresh-module" });
+    assert.equal(loc3.structuredContent.matches.length, 0);
+
+    engine.shutdown();
+  } finally {
+    nodeFallbackIndex.close();
+    autoIndex.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Ceiling 2: Streaming WS Frame Chunking breaks Cloudflare 1 MiB ceiling (1.5 MiB req & res) + live progressive SSE streaming with DLP", async () => {
+  const { hub, restore } = createHubEnv();
+  const base = "https://private-desktop-device-relay.ljx2043979076.workers.dev";
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pcc-ceiling2-"));
+  const policy = createPolicy({ allowDirs: [tmpDir], dlp: true });
+  const engine = createTurboEngine({ policy });
+  const bridge = createLocalBridge({
+    localBaseUrl: "http://127.0.0.1:1/mcp",
+    localGatewayToken: "local-secret-token-0123456789abcdef",
+    policy,
+    isGatewayHealthy: () => false,
+    turboEngine: engine,
+    log: () => {}
+  });
+
+  try {
+    // Device-side WS handler supporting chunked request reassembly + chunked/streaming response
+    const incoming = new Map();
+    const observedReqFrames = [];
+    const observedResFrames = [];
+
+    const dev = await pairAndConnect(hub, "StreamPC", (raw, ws) => {
+      const m = JSON.parse(raw);
+      observedReqFrames.push({ kind: m.kind, bytes: raw.length });
+
+      const dispatch = (reqMsg) => {
+        let streamSeq = 0;
+        let streaming = false;
+        const sendToHub = (frameObj) => {
+          const serialized = JSON.stringify(frameObj);
+          observedResFrames.push({ kind: frameObj.kind, bytes: serialized.length });
+          hub.webSocketMessage(ws, serialized);
+        };
+        bridge.forwardRequest({
+          id: reqMsg.id,
+          method: reqMsg.method,
+          headers: reqMsg.headers,
+          body: reqMsg.body,
+          onStreamStart: ({ status, headers, stream }) => {
+            streaming = true;
+            sendToHub({ kind: "response_start", id: reqMsg.id, status, headers, stream });
+          },
+          onStreamChunk: (chunk) => {
+            sendToHub({ kind: "response_chunk", id: reqMsg.id, seq: streamSeq++, data: chunk });
+          },
+          onStreamEnd: () => {
+            sendToHub({ kind: "response_end", id: reqMsg.id, totalSeq: streamSeq });
+          }
+        }).then((r) => {
+          if (streaming || r.streamed) return;
+          sendChunkedWsFrame({ send: (s) => { const o = JSON.parse(s); observedResFrames.push({ kind: o.kind, bytes: s.length }); hub.webSocketMessage(ws, s); } }, { id: reqMsg.id, status: r.status, headers: r.headers }, r.body, {
+            singleKind: "response", startKind: "response_start", chunkKind: "response_chunk", endKind: "response_end", chunkSize: WS_CHUNK_SIZE
+          });
+        });
+      };
+
+      if (m.kind === "request") dispatch(m);
+      else if (m.kind === "request_start") incoming.set(m.id, { id: m.id, method: m.method, headers: m.headers, chunks: [] });
+      else if (m.kind === "request_chunk" && incoming.has(m.id)) incoming.get(m.id).chunks.push(m.data);
+      else if (m.kind === "request_end" && incoming.has(m.id)) {
+        const entry = incoming.get(m.id);
+        incoming.delete(m.id);
+        dispatch({ id: entry.id, method: entry.method, headers: entry.headers, body: entry.chunks.join("") });
+      }
+    });
+
+    // 1. Write a 1.4 MiB file via turbo_write_file (request > 1 MiB must split into 256 KiB WS frames!)
+    const bigFile = path.join(tmpDir, "huge.txt");
+    const bigPayload = "X".repeat(1400 * 1024);
+    const writeRes = await hub.fetch(new Request(`${base}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-pcc-actor": "owner@example.com" },
+      body: JSON.stringify({
+        jsonrpc: "2.0", id: 101, method: "tools/call",
+        params: { name: "turbo_write_file", arguments: { path: bigFile, content: bigPayload } }
+      })
+    }));
+    assert.equal(writeRes.status, 200);
+    const writeJson = await writeRes.json();
+    assert.equal(writeJson.result.isError, false);
+    assert.equal(writeJson.result.structuredContent.bytes, bigPayload.length);
+    assert.ok(observedReqFrames.some((f) => f.kind === "request_start"));
+    assert.ok(observedReqFrames.filter((f) => f.kind === "request_chunk").length >= 5);
+    assert.ok(observedReqFrames.every((f) => f.bytes < 512 * 1024), "Every WS request frame stays far below 1 MiB Cloudflare limit");
+
+    // 2. Read back the 1.4 MiB file via turbo_read_files (response > 1 MiB must split into 256 KiB WS frames!)
+    observedResFrames.length = 0;
+    const readRes = await hub.fetch(new Request(`${base}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-pcc-actor": "owner@example.com" },
+      body: JSON.stringify({
+        jsonrpc: "2.0", id: 102, method: "tools/call",
+        params: { name: "turbo_read_files", arguments: { paths: [bigFile], line_numbers: false, max_total_bytes: 2 * 1024 * 1024 } }
+      })
+    }));
+    assert.equal(readRes.status, 200);
+    const readJson = await readRes.json();
+    assert.equal(readJson.result.isError, false);
+    assert.equal(readJson.result.structuredContent.files[0].content.length, bigPayload.length);
+    assert.ok(observedResFrames.some((f) => f.kind === "response_start"));
+    assert.ok(observedResFrames.filter((f) => f.kind === "response_chunk").length >= 5);
+    assert.ok(observedResFrames.every((f) => f.bytes < 512 * 1024), "Every WS response frame stays far below 1 MiB Cloudflare limit");
+
+    // 3. True progressive SSE streaming on turbo_exec with outbound DLP redaction on live chunks
+    const fakeSecret = "AKIA" + "1234567890ABCDEF";
+    const sseRes = await hub.fetch(new Request(`${base}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "text/event-stream",
+        "x-pcc-stream": "1",
+        "x-pcc-actor": "owner@example.com"
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0", id: 103, method: "tools/call",
+        params: {
+          name: "turbo_exec",
+          _meta: { progressToken: "tok-stream-1" },
+          arguments: {
+            cwd: tmpDir,
+            command: `${JSON.stringify(process.execPath)} -e "console.log('step1'); setTimeout(() => { console.log('leaked=' + '${fakeSecret}'); }, 40);"`
+          }
+        }
+      })
+    }));
+    assert.equal(sseRes.status, 200);
+    assert.ok((sseRes.headers.get("content-type") || "").includes("text/event-stream"));
+    const sseText = await sseRes.text();
+    assert.ok(!sseText.includes(fakeSecret), "DLP MUST redact secrets inside live streamed SSE chunks");
+    assert.ok(sseText.includes("[REDACTED_BY_PCC_DLP]"));
+    const events = sseText
+      .split(/\n\n+/)
+      .map((b) => b.trim())
+      .filter((b) => b.startsWith("data:"))
+      .map((b) => JSON.parse(b.slice(5).trim()));
+    const progressEvents = events.filter((e) => e.method === "notifications/progress");
+    const finalEvent = events.find((e) => e.id === 103 && e.result);
+    assert.ok(progressEvents.length >= 1, "Expected live notifications/progress events");
+    assert.equal(progressEvents[0].params.progressToken, "tok-stream-1");
+    assert.ok(finalEvent, "Expected final JSON-RPC result SSE event");
+    assert.equal(finalEvent.result.isError, false);
+    assert.ok(dev.creds.deviceId);
+  } finally {
+    engine.shutdown();
+    restore();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Ceiling 3: Zero-Knowledge E2EE (X25519+HKDF+AES-256-GCM) blind-relays ciphertext through Worker while enforcing local readonly & DLP", async () => {
+  // 1. Primitive tests: forward secrecy, AAD binding, tamper rejection
+  const deviceKeys = await generateE2eeKeyPair();
+  const clientKeys = await generateE2eeKeyPair();
+  assert.equal(isValidPublicKey(deviceKeys.publicKey), true);
+  assert.equal(isValidPublicKey("invalid_key"), false);
+
+  const e1 = await encryptEnvelope("top-secret-payload", deviceKeys.publicKey, { aad: "req", replyPub: clientKeys.publicKey });
+  const e2 = await encryptEnvelope("top-secret-payload", deviceKeys.publicKey, { aad: "req", replyPub: clientKeys.publicKey });
+  assert.equal(isEncryptedEnvelope(e1), true);
+  assert.notEqual(e1.epk, e2.epk, "Ephemeral keys must provide forward secrecy");
+  assert.notEqual(e1.ct, e2.ct);
+
+  const dec1 = await decryptEnvelope(e1, deviceKeys.privateKeyPkcs8, { aad: "req" });
+  assert.equal(dec1.plaintext, "top-secret-payload");
+  assert.equal(dec1.replyPub, clientKeys.publicKey);
+  await assert.rejects(() => decryptEnvelope(e1, deviceKeys.privateKeyPkcs8, { aad: "res" }), "Wrong AAD must reject");
+  await assert.rejects(() => decryptEnvelope({ ...e1, ct: e1.ct.slice(0, -4) + "AAAA" }, deviceKeys.privateKeyPkcs8, { aad: "req" }), "Tampered ciphertext must reject");
+
+  // 2. End-to-end blind relay through DeviceHub -> readonly LocalBridge
+  const { hub, storage, restore } = createHubEnv();
+  const base = "https://private-desktop-device-relay.ljx2043979076.workers.dev";
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pcc-ceiling3-"));
+  const secretFile = path.join(tmpDir, "notes.txt");
+  const awsKey = "AKIA" + "9876543210FEDCBA";
+  fs.writeFileSync(secretFile, `hello zero knowledge\nsecret=${awsKey}\n`, "utf8");
+
+  const roPolicy = createPolicy({ readonly: true, allowDirs: [tmpDir], dlp: true });
+  const engine = createTurboEngine({ policy: roPolicy });
+  const bridge = createLocalBridge({
+    localBaseUrl: "http://127.0.0.1:1/mcp",
+    localGatewayToken: "",
+    policy: roPolicy,
+    isGatewayHealthy: () => false,
+    turboEngine: engine,
+    e2eeKeyPair: deviceKeys,
+    e2eeRequired: true,
+    log: () => {}
+  });
+
+  try {
+    let relayObservedWireBody = "";
+    const dev = await pairAndConnect(hub, "ZeroTrustPC", (raw, ws) => {
+      const m = JSON.parse(raw);
+      if (m.kind !== "request") return;
+      relayObservedWireBody = m.body;
+      bridge.forwardRequest({ id: m.id, method: m.method, headers: m.headers, body: m.body }).then((r) => {
+        hub.webSocketMessage(ws, JSON.stringify({ kind: "response", id: m.id, status: r.status, headers: r.headers, body: r.body }));
+      });
+    });
+
+    // Push manifest with device's X25519 public key -> persisted in WS attachment & surfaced in relay_list_devices
+    await hub.webSocketMessage(dev.serverWs, JSON.stringify({
+      kind: "manifest",
+      tools: [{ name: "turbo_read_files", inputSchema: { type: "object", properties: {} } }],
+      e2eePublicKey: deviceKeys.publicKey,
+      context: { cwd: tmpDir, indexedFiles: 1, indexedSymbols: 0, nativeEngine: "rust-native" }
+    }));
+
+    const listRes = await (await hub.fetch(new Request(`${base}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "relay_list_devices", arguments: {} } })
+    }))).json();
+    assert.equal(listRes.result.structuredContent.devices[0].e2eePublicKey, deviceKeys.publicKey);
+
+    // Encrypted read call: Worker sees ONLY opaque ciphertext, never tool name or path
+    const readRpc = JSON.stringify({
+      jsonrpc: "2.0", id: 201, method: "tools/call",
+      params: { name: "turbo_read_files", arguments: { paths: [secretFile] } }
+    });
+    const reqEnv = await encryptEnvelope(readRpc, deviceKeys.publicKey, { aad: "req", replyPub: clientKeys.publicKey });
+    const encRes = await hub.fetch(new Request(`${base}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", [E2EE_HEADER]: E2EE_VERSION, "x-pcc-actor": "owner@example.com" },
+      body: JSON.stringify(reqEnv)
+    }));
+    assert.equal(encRes.status, 200);
+    assert.equal(encRes.headers.get(E2EE_HEADER), E2EE_VERSION);
+    const encResBody = await encRes.text();
+    assert.ok(!relayObservedWireBody.includes("turbo_read_files"), "Relay must never see plaintext tool name");
+    assert.ok(!encResBody.includes("hello zero knowledge"), "Relay must never see plaintext file content");
+
+    // Audit log recorded opaque e2ee/blind instead of plaintext tool name
+    const lastAudit = storage.auditRows.at(-1);
+    assert.equal(lastAudit.mcp_method, "e2ee/blind");
+    assert.equal(lastAudit.mcp_name, "e2ee");
+
+    // Client decrypts response and verifies DLP STILL redacted the AWS key before re-encryption!
+    const decRes = await decryptEnvelope(JSON.parse(encResBody), clientKeys.privateKeyPkcs8, { aad: "res" });
+    const parsedOut = JSON.parse(decRes.plaintext);
+    assert.equal(parsedOut.id, 201);
+    assert.equal(parsedOut.result.isError, false);
+    const fileContent = parsedOut.result.structuredContent.files[0].content;
+    assert.ok(fileContent.includes("hello zero knowledge"));
+    assert.ok(!fileContent.includes(awsKey), "DLP must run locally before E2EE re-encryption");
+    assert.ok(fileContent.includes("[REDACTED_BY_PCC_DLP]"));
+
+    // Encrypted mutating tool call MUST still be blocked by local --readonly policy!
+    const writeRpc = JSON.stringify({
+      jsonrpc: "2.0", id: 202, method: "tools/call",
+      params: { name: "turbo_write_file", arguments: { path: secretFile, content: "pwned" } }
+    });
+    const writeEnv = await encryptEnvelope(writeRpc, deviceKeys.publicKey, { aad: "req", replyPub: clientKeys.publicKey });
+    const blockedRes = await hub.fetch(new Request(`${base}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", [E2EE_HEADER]: E2EE_VERSION },
+      body: JSON.stringify(writeEnv)
+    }));
+    assert.equal(blockedRes.headers.get(E2EE_HEADER), E2EE_VERSION);
+    const decBlocked = JSON.parse((await decryptEnvelope(await blockedRes.json(), clientKeys.privateKeyPkcs8, { aad: "res" })).plaintext);
+    assert.equal(decBlocked.result.isError, true);
+    assert.match(decBlocked.result.content[0].text, /--readonly/i);
+
+    // Plaintext request against e2eeRequired bridge MUST return HTTP 426
+    const plainRes = await hub.fetch(new Request(`${base}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: readRpc
+    }));
+    assert.equal(plainRes.status, 426);
+
+    // /relay/status advertises v1.0.0 protocol 4 and all three ceilings
+    const statusRes = await worker.fetch(new Request(`${base}/relay/status`), { HUB: { getByName: () => hub } });
+    const statusJson = await statusRes.json();
+    assert.equal(statusJson.version, "1.0.0");
+    assert.equal(statusJson.protocol, 4);
+    assert.ok(statusJson.features.includes("ws-streaming-chunks"));
+    assert.ok(statusJson.features.includes("e2ee-blind-relay"));
+    assert.ok(statusJson.features.includes("native-workspace-index"));
+  } finally {
+    engine.shutdown();
+    restore();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

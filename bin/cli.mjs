@@ -10,22 +10,25 @@ import { fileURLToPath } from "node:url";
 import WebSocket from "ws";
 import { ProxyAgent } from "undici";
 import { HttpsProxyAgent } from "https-proxy-agent";
+import { sendChunkedWsFrame, WS_CHUNK_SIZE } from "../core/mcp-hub.mjs";
+import { E2EE_VERSION, E2EE_HEADER, generateE2eeKeyPair, encryptEnvelope, decryptEnvelope, isValidPublicKey } from "../core/e2ee.mjs";
 import { resolveProxyForUrl } from "./proxy.mjs";
 import { relayAcceptsSharedToken } from "./relay-auth.mjs";
 import { logLine, sanitizeText, setStdoutMode, writeFileAtomic } from "./logging.mjs";
 import { shortCallId, formatElapsed, loggingOptions } from "./activity.mjs";
 import { createPolicy } from "./policy.mjs";
+import { createWorkspaceIndex, findNativeBinary } from "./workspace-index.mjs";
 import { createTurboEngine, collectMachineContext, hasRipgrep } from "./turbo-engine.mjs";
 import { createLocalBridge } from "./local-bridge.mjs";
 import { SUPPORTED_CLIENTS, configureMcpClient } from "./client-setup.mjs";
 import { DEFAULT_TAILSCALE_HTTPS_PORT, DEFAULT_TAILSCALE_DIRECT_PORT, getTailscaleStatus, buildTailscaleNodeUrls } from "./tailscale.mjs";
-import { startTailscaleNodeServer } from "./tailscale-node.mjs";
+import { startTailscaleNodeServer, readIncomingBody, sendJson } from "./tailscale-node.mjs";
 import { DEFAULT_HUB_PORT, TailnetMeshHub, startTailnetMeshHubServer } from "./tailscale-hub.mjs";
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const PKG_VERSION = (() => {
-  try { return JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version || "0.9.0"; }
-  catch { return "0.9.0"; }
+  try { return JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version || "1.0.0"; }
+  catch { return "1.0.0"; }
 })();
 
 const DEFAULT_RELAY = "https://private-desktop-device-relay.ljx2043979076.workers.dev";
@@ -47,12 +50,15 @@ function parseArgs(argv) {
     transport: String(process.env.PCC_TRANSPORT || "").trim().toLowerCase(),
     port: Number(process.env.MCP_PORT || 8717),
     hubPort: Number(process.env.PCC_HUB_PORT || DEFAULT_HUB_PORT),
+    e2eePort: Number(process.env.PCC_E2EE_PORT || 8722),
     tsHttpsPort: Number(process.env.PCC_TS_HTTPS_PORT || DEFAULT_TAILSCALE_HTTPS_PORT),
     tsDirectPort: Number(process.env.PCC_TS_PORT || DEFAULT_TAILSCALE_DIRECT_PORT),
     tsDirect: envFlag("PCC_TS_DIRECT"), exposeTailscale: false, setupTailscale: false, setupHub: false,
     withLocal: false, withHub: false, withCloud: false, cloudOnly: false, tailscaleOnly: false,
     bridgeTailnet: envFlag("PCC_BRIDGE_TAILNET"), turboEnabled: envFlag("PCC_TURBO", true),
     withDesktopCommander: envFlag("PCC_WITH_DC"), fastOnly: envFlag("PCC_FAST_ONLY"),
+    e2ee: envFlag("PCC_E2EE"), e2eeRequired: envFlag("PCC_E2EE_REQUIRED"),
+    e2eePubKey: process.env.PCC_E2EE_PUBKEY || "", targetDevice: process.env.PCC_DEVICE || "",
     includeSelf: false, discoverTailscale: true, allowAllTailnetPeers: false,
     defaultDevice: process.env.PCC_DEFAULT_DEVICE || "", sharedToken: process.env.PCC_TAILSCALE_TOKEN || "",
     relayToken: process.env.PCC_RELAY_TOKEN || "", peerToken: process.env.PCC_PEER_TOKEN || "",
@@ -72,11 +78,13 @@ function parseArgs(argv) {
     "--expose-tailscale": ["exposeTailscale", true], "--with-local": ["withLocal", true], "--include-self": ["includeSelf", true],
     "--no-discover": ["discoverTailscale", false], "--allow-all-tailnet-peers": ["allowAllTailnetPeers", true],
     "--readonly": ["readonly", true], "--no-dlp": ["dlp", false], "--no-open": ["autoOpen", false],
+    "--e2ee": ["e2ee", true], "--e2ee-required": ["e2eeRequired", true],
     "--json": ["json", true], "--dry-run": ["dryRun", true]
   };
-  const NUM = { "--port": "port", "--hub-port": "hubPort", "--ts-https-port": "tsHttpsPort", "--ts-port": "tsDirectPort" };
+  const NUM = { "--port": "port", "--hub-port": "hubPort", "--e2ee-port": "e2eePort", "--ts-https-port": "tsHttpsPort", "--ts-port": "tsDirectPort" };
   const STR = {
-    "--default-device": "defaultDevice", "--token": "sharedToken", "--relay-token": "relayToken",
+    "--default-device": "defaultDevice", "--device": "targetDevice", "--pub-key": "e2eePubKey",
+    "--token": "sharedToken", "--relay-token": "relayToken",
     "--peer-token": "peerToken", "--server-name": "serverName", "--name": "deviceName",
     "--client": "targetClient", "--config": "clientConfigPath", "--servers": "serversConfig"
   };
@@ -117,6 +125,7 @@ function parseArgs(argv) {
   }
   o.relay = o.relay.replace(/\/+$/, "");
   o.fastOnly = !(!o.fastOnly && (o.withDesktopCommander || Boolean(o.serversConfig) || !o.turboEnabled));
+  if (o.e2eeRequired) o.e2ee = true;
   o.peerToken = o.peerToken || o.sharedToken;
   o.deviceName = o.deviceName || "Desktop";
   o.targetClient = o.targetClient || o.subarg;
@@ -128,6 +137,7 @@ setStdoutMode(opts.json ? "json" : "text");
 const { trace, debug } = loggingOptions(process.argv.slice(2));
 const configDir = path.join(process.env.APPDATA || path.join(os.homedir(), ".config"), "PrivateDesktopMCP");
 const configPath = path.join(configDir, "device.json");
+const e2eeKeyPath = path.join(configDir, "e2ee-key.json");
 const hubStatePath = path.join(configDir, "hub-state.json");
 const gatewayLogPath = path.join(configDir, "logs", "gateway.log");
 const localBaseUrl = `http://127.0.0.1:${opts.port}/mcp`;
@@ -189,12 +199,32 @@ const hubBaseOptions = () => ({
   allowAllTailnetPeers: opts.allowAllTailnetPeers, defaultDevice: opts.defaultDevice
 });
 
+const readSavedE2eeKey = () => {
+  try {
+    const k = JSON.parse(fs.readFileSync(e2eeKeyPath, "utf8"));
+    return isValidPublicKey(k?.publicKey) && typeof k?.privateKeyPkcs8 === "string" ? k : null;
+  } catch { return null; }
+};
+async function loadOrCreateE2eeKeyPair() {
+  const existing = readSavedE2eeKey();
+  if (existing) return existing;
+  const created = await generateE2eeKeyPair();
+  writeFileAtomic(e2eeKeyPath, JSON.stringify(created, null, 2), { mode: 0o600 });
+  return created;
+}
+
+const isDaemonCommand = ["up", "serve", "connect"].includes(opts.command) || (opts.command === "hub" && opts.withLocal);
+const e2eeKeyPair = opts.e2ee && isDaemonCommand ? await loadOrCreateE2eeKeyPair() : null;
+const workspaceIndex = opts.turboEnabled && isDaemonCommand
+  ? createWorkspaceIndex({ rootDir: policy.allowDirs[0] || process.cwd(), policy, watch: true })
+  : null;
+
 const tailnetBridgeHub = opts.bridgeTailnet ? new TailnetMeshHub(hubBaseOptions()) : null;
 let localBridge = null;
 
 const turboEngine = opts.turboEnabled
   ? createTurboEngine({
-      policy, fastPathStandardTools: true, tailnetBridgeHub,
+      policy, fastPathStandardTools: true, tailnetBridgeHub, workspaceIndex,
       fallbackForwarder: async ({ tool, arguments: args, signal }) => {
         if (!gatewayHealthy) return { ok: false, error: `Upstream gateway still warming up for tool "${tool}"` };
         const res = await localBridge.forwardRequest({
@@ -217,18 +247,31 @@ const turboEngine = opts.turboEnabled
 
 localBridge = createLocalBridge({
   localBaseUrl, localGatewayToken, policy, isGatewayHealthy: () => gatewayHealthy, turboEngine, version: PKG_VERSION,
-  getExtraSecrets: () => [activeCreds?.token || "", opts.sharedToken || "", opts.relayToken || "", opts.peerToken || ""],
+  e2eeKeyPair, e2eeRequired: opts.e2eeRequired,
+  getExtraSecrets: () => [activeCreds?.token || "", opts.sharedToken || "", opts.relayToken || "", opts.peerToken || "", e2eeKeyPair?.privateKeyPkcs8 || ""],
   debug, trace, inflightControllers,
   onStats: ({ failed }) => { sessionCalls++; if (failed) sessionFails++; }
 });
+
+function collectEnrichedContext() {
+  const base = collectMachineContext();
+  const idx = turboEngine?.getIndexStats?.();
+  return idx
+    ? { ...base, indexedFiles: idx.fileCount, indexedSymbols: idx.symbolCount, nativeEngine: idx.engine }
+    : { ...base, nativeEngine: findNativeBinary() ? "rust-native" : "node-async" };
+}
 
 async function pushToolManifest(ws, { refreshFromGateway = false } = {}) {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
   try {
     const tools = await localBridge.getToolManifest({ refreshFromGateway });
-    const context = collectMachineContext();
+    const context = collectEnrichedContext();
     if (tools.length > 0 && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ kind: "manifest", tools, context, turbo: Boolean(turboEngine), gatewayReady: gatewayHealthy || Boolean(turboEngine) }));
+      ws.send(JSON.stringify({
+        kind: "manifest", tools, context, turbo: Boolean(turboEngine),
+        gatewayReady: gatewayHealthy || Boolean(turboEngine),
+        ...(e2eeKeyPair?.publicKey ? { e2eePublicKey: e2eeKeyPair.publicKey } : {})
+      }));
       if (debug) logLine("debug", `⚡ Pushed ${tools.length} tools + Turn-0 workspace context to edge cache`);
     }
   } catch {}
@@ -260,17 +303,20 @@ function tryOpenBrowser(url) {
 }
 
 function reportDevice(creds, { tsNode = null, hubHandle = null } = {}) {
-  const ctx = collectMachineContext();
+  const ctx = collectEnrichedContext();
   logLine("info", "━━━━━━━━━━━━━━━━ PCC TURBO READY ━━━━━━━━━━━━━━━━━");
   logLine("info", `Computer: ${opts.deviceName} | User: ${ctx.username || os.userInfo().username} | OS: ${process.platform}/${process.arch} | Node: ${process.version}`);
-  logLine("info", `Workspace: ${ctx.cwd}${ctx.gitBranch ? ` (git: ${ctx.gitBranch})` : ""}`);
+  logLine("info", `Workspace: ${ctx.cwd}${ctx.gitBranch ? ` (git: ${ctx.gitBranch})` : ""}${ctx.indexedFiles ? ` | Index: ${ctx.indexedFiles} files, ${ctx.indexedSymbols || 0} symbols (${ctx.nativeEngine})` : ""}`);
   if (creds?.deviceId) {
     logLine("info", `Gemini / Cloud MCP URL: ${opts.relay}/mcp  (OAuth Client ID/Secret: leave blank)`);
     logLine("info", `Device ID: ${creds.deviceId}`);
   }
+  if (e2eeKeyPair?.publicKey) {
+    logLine("info", `E2EE Blind Relay (${opts.e2eeRequired ? "REQUIRED" : "ENABLED"}): ${e2eeKeyPair.publicKey}`);
+  }
   if (tsNode) logLine("info", `Tailscale P2P (${tsNode.mode}): ${tsNode.endpointUrl}`);
   if (hubHandle) logLine("info", `Tailnet Mesh Hub (${hubHandle.mode}): ${hubHandle.endpointUrl}`);
-  logLine("info", `Engine: ${turboEngine ? `TURBO In-Process (${hasRipgrep() ? "ripgrep+native" : "native-async"}, 0 external processes)` : "Gateway-Only"}${opts.fastOnly ? "" : ` + Desktop Commander (${gatewayHealthy ? "READY" : "warming up"})`}${opts.bridgeTailnet ? " + Cloud-to-Tailnet Bridge" : ""}`);
+  logLine("info", `Engine: ${turboEngine ? `TURBO In-Process (${ctx.nativeEngine || (hasRipgrep() ? "ripgrep+native" : "native-async")}, 0 external processes)` : "Gateway-Only"}${opts.fastOnly ? "" : ` + Desktop Commander (${gatewayHealthy ? "READY" : "warming up"})`}${opts.bridgeTailnet ? " + Cloud-to-Tailnet Bridge" : ""}`);
   logLine("info", `Mode: ${trace ? "TRACE" : debug ? "DEBUG" : "LIVE"} | Policy: ${policy.readonly ? "READONLY" : "FULL"} | DLP: ${policy.dlp ? "ON" : "OFF"}${policy.allowDirs.length ? " | AllowDirs: " + policy.allowDirs.length : ""}`);
   logLine("info", "Return to Gemini Web or your AI client; keep this terminal running. Ctrl+C to stop.");
   logLine("info", "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
@@ -406,6 +452,7 @@ function scheduleGatewayRestart() {
 function stopGateway() {
   gatewayHealthy = false;
   abortAllInflight("Connector shutting down");
+  try { workspaceIndex?.close?.(); } catch {}
   try { turboEngine?.shutdown?.(); } catch {}
   if (child?.pid) {
     if (process.platform === "win32") spawnSync("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, timeout: 8000 });
@@ -436,7 +483,37 @@ async function connectWs(creds, { onHealthy, tsNode = null, hubHandle = null } =
     let awaitingPong = false;
     let heartbeatTimer = null;
     let healthyTimer = null;
+    const incomingChunked = new Map();
     const clearTimers = () => { clearInterval(heartbeatTimer); clearTimeout(healthyTimer); heartbeatTimer = healthyTimer = null; };
+
+    const handleRpcRequest = (reqMsg) => {
+      let streamSeq = 0;
+      let streaming = false;
+      localBridge.forwardRequest({
+        id: reqMsg.id, method: reqMsg.method || "POST", headers: reqMsg.headers || {}, body: reqMsg.body || "",
+        timeoutMs: 70000, maxBytes: 16 * 1024 * 1024,
+        onStreamStart: ({ status: st, headers: h, stream }) => {
+          if (ws.readyState !== WebSocket.OPEN) return;
+          streaming = true;
+          ws.send(JSON.stringify({ kind: "response_start", id: reqMsg.id, status: st || 200, headers: h || {}, stream: Boolean(stream) }));
+        },
+        onStreamChunk: (chunk) => {
+          if (ws.readyState !== WebSocket.OPEN) return;
+          ws.send(JSON.stringify({ kind: "response_chunk", id: reqMsg.id, seq: streamSeq++, data: String(chunk || "") }));
+        },
+        onStreamEnd: () => {
+          if (ws.readyState !== WebSocket.OPEN) return;
+          ws.send(JSON.stringify({ kind: "response_end", id: reqMsg.id, totalSeq: streamSeq }));
+        }
+      })
+        .then((r) => {
+          if (streaming || r.streamed || ws.readyState !== WebSocket.OPEN) return;
+          sendChunkedWsFrame(ws, { id: reqMsg.id, status: r.status, headers: r.headers }, r.body, {
+            singleKind: "response", startKind: "response_start", chunkKind: "response_chunk", endKind: "response_end", chunkSize: WS_CHUNK_SIZE
+          });
+        })
+        .catch((e) => logLine("error", "Request handler: " + sanitizeText(e.message, 240)));
+    };
 
     ws.on("open", () => {
       connectedSince = Date.now(); sessionCalls = 0; sessionFails = 0; lastError = ""; awaitingPong = false;
@@ -469,19 +546,40 @@ async function connectWs(creds, { onHealthy, tsNode = null, hubHandle = null } =
         return;
       }
       if (m.kind === "cancel" && m.id) {
+        incomingChunked.delete(m.id);
         const ctrl = inflightControllers.get(m.id);
         if (ctrl) { logLine("warn", `🛑 [${shortCallId(m.id)}] Aborting in-flight call`); try { ctrl.abort(new Error("Cancelled by client")); } catch {} }
         return;
       }
       if (m.kind === "request") {
-        localBridge.forwardRequest({ id: m.id, method: m.method || "POST", headers: m.headers || {}, body: m.body || "", timeoutMs: 70000, maxBytes: 8 * 1024 * 1024 })
-          .then((r) => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ kind: "response", id: m.id, status: r.status, headers: r.headers, body: r.body })); })
-          .catch((e) => logLine("error", "Request handler: " + sanitizeText(e.message, 240)));
+        handleRpcRequest(m);
+        return;
+      }
+      if (m.kind === "request_start" && m.id) {
+        incomingChunked.set(m.id, { id: m.id, method: m.method || "POST", headers: m.headers || {}, chunks: [], totalBytes: 0 });
+        return;
+      }
+      if (m.kind === "request_chunk" && m.id && incomingChunked.has(m.id)) {
+        const entry = incomingChunked.get(m.id);
+        const piece = String(m.data || "");
+        entry.totalBytes += piece.length;
+        if (entry.totalBytes > 16 * 1024 * 1024) {
+          incomingChunked.delete(m.id);
+          if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ kind: "response", id: m.id, status: 413, headers: { "content-type": "application/json" }, body: '{"error":"Chunked request exceeded 16 MiB limit"}' }));
+          return;
+        }
+        entry.chunks.push(piece);
+        return;
+      }
+      if (m.kind === "request_end" && m.id && incomingChunked.has(m.id)) {
+        const entry = incomingChunked.get(m.id);
+        incomingChunked.delete(m.id);
+        handleRpcRequest({ id: entry.id, method: entry.method, headers: entry.headers, body: entry.chunks.join("") });
       }
     });
     ws.on("error", (e) => { lastError = sanitizeText(e.message, 180); logLine("error", "Relay network error: " + lastError); });
     ws.on("close", (code, reason) => {
-      clearTimers(); socket = null;
+      clearTimers(); incomingChunked.clear(); socket = null;
       logLine("warn", `🔌 Relay disconnected | code=${code} | session uptime=${connectedSince ? formatElapsed(Date.now() - connectedSince) : "not established"} | calls=${sessionCalls} | failures=${sessionFails}`);
       if (lastError) logLine("warn", "    ↳ Last network error: " + lastError);
       if (reason?.length) logLine("warn", "    ↳ Close reason: " + sanitizeText(reason.toString(), 100));
@@ -506,11 +604,13 @@ function summarizeTailscale(ts) {
 
 function baseDiagSnapshot() {
   const creds = saved();
+  const e2eeSaved = readSavedE2eeKey();
   return {
     creds,
     version: PKG_VERSION,
     runtime: { node: process.version, platform: process.platform, arch: process.arch },
-    turbo: { enabled: opts.turboEnabled, ripgrep: hasRipgrep() },
+    turbo: { enabled: opts.turboEnabled, ripgrep: hasRipgrep(), nativeRust: Boolean(findNativeBinary()) },
+    e2ee: { enabled: opts.e2ee, required: opts.e2eeRequired, configured: Boolean(e2eeSaved), publicKey: e2eeSaved?.publicKey || null },
     relay: opts.relay,
     paired: Boolean(creds?.deviceId),
     deviceId: creds?.deviceId ? String(creds.deviceId).slice(0, 8) + "…" : null,
@@ -590,13 +690,16 @@ async function runBench() {
   await new Promise((r) => srv.listen(0, "127.0.0.1", r));
   const baselineUrl = `http://127.0.0.1:${srv.address().port}/mcp`;
   const bp = createPolicy({ readonly: true, dlp: true });
-  const turboBridge = createLocalBridge({ localBaseUrl: baselineUrl, localGatewayToken: "", policy: bp, isGatewayHealthy: () => true, turboEngine: createTurboEngine({ policy: bp }), log: () => {} });
+  const benchIndex = createWorkspaceIndex({ rootDir: tmpDir, policy: bp, watch: false });
+  const benchEngine = createTurboEngine({ policy: bp, workspaceIndex: benchIndex });
+  const turboBridge = createLocalBridge({ localBaseUrl: baselineUrl, localGatewayToken: "", policy: bp, isGatewayHealthy: () => true, turboEngine: benchEngine, log: () => {} });
   const legacyBridge = createLocalBridge({ localBaseUrl: baselineUrl, localGatewayToken: "", policy: bp, isGatewayHealthy: () => true, turboEngine: null, log: () => {} });
   const callRead = (br, id, p) => br.forwardRequest({ body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "read_file", arguments: { path: p } } }) });
 
   try {
     await callRead(legacyBridge, 0, files[0]);
     await callRead(turboBridge, 0, files[0]);
+    await benchIndex.ensureReady();
     const t0 = performance.now();
     for (let i = 0; i < 24; i++) await callRead(legacyBridge, i + 1, files[i]);
     const legacySeqMs = performance.now() - t0;
@@ -618,11 +721,22 @@ async function runBench() {
     const turboSearchMs = performance.now() - t4;
 
     const t5 = performance.now();
-    await turboBridge.forwardRequest({ body: JSON.stringify({ jsonrpc: "2.0", id: 500, method: "tools/call", params: { name: "turbo_sysinfo", arguments: { include_disk: false } } }) });
-    const turboSysinfoMs = performance.now() - t5;
+    const locOut = await turboBridge.forwardRequest({ body: JSON.stringify({ jsonrpc: "2.0", id: 450, method: "tools/call", params: { name: "turbo_locate", arguments: { query: "sample-12" } } }) });
+    const turboLocateMs = performance.now() - t5;
 
+    const t6 = performance.now();
+    await turboBridge.forwardRequest({ body: JSON.stringify({ jsonrpc: "2.0", id: 500, method: "tools/call", params: { name: "turbo_sysinfo", arguments: { include_disk: false } } }) });
+    const turboSysinfoMs = performance.now() - t6;
+
+    const kpA = await generateE2eeKeyPair();
+    const t7 = performance.now();
+    const enc = await encryptEnvelope('{"jsonrpc":"2.0","id":1,"method":"ping"}', kpA.publicKey, { aad: "req" });
+    await decryptEnvelope(enc, kpA.privateKeyPkcs8, { aad: "req" });
+    const e2eeRoundTripMs = performance.now() - t7;
+
+    const locData = JSON.parse(locOut.body)?.result?.structuredContent || {};
     const summary = {
-      ok: true, version: PKG_VERSION, ripgrep: hasRipgrep(),
+      ok: true, version: PKG_VERSION, ripgrep: hasRipgrep(), nativeRust: Boolean(findNativeBinary()),
       benchmarks: {
         singleReadLegacyHttpMs: Number(legacySingleAvgMs.toFixed(3)),
         singleReadTurboMs: Number(turboSingleAvgMs.toFixed(3)),
@@ -632,18 +746,24 @@ async function runBench() {
         multiFile24Speedup: Number((legacySeqMs / Math.max(0.01, turboMultiReadMs)).toFixed(1)),
         turboSearchMs: Number(turboSearchMs.toFixed(2)),
         turboSearchEngine: JSON.parse(searchOut.body)?.result?.structuredContent?.engine || "unknown",
-        turboSysinfoMs: Number(turboSysinfoMs.toFixed(2))
+        turboLocateMs: Number(turboLocateMs.toFixed(3)),
+        turboLocateEngine: locData.engine || "unknown",
+        turboSysinfoMs: Number(turboSysinfoMs.toFixed(2)),
+        e2eeRoundTripMs: Number(e2eeRoundTripMs.toFixed(2))
       }
     };
     if (opts.json) console.log(JSON.stringify(summary, null, 2));
     else {
       const b = summary.benchmarks;
-      console.log(`Private Desktop MCP Turbo Benchmark (v${PKG_VERSION})\n${"─".repeat(58)}`);
+      console.log(`Private Desktop MCP Turbo Benchmark (v${PKG_VERSION})\n${"─".repeat(62)}`);
       console.log(`Single read_file:   ${b.singleReadTurboMs}ms (turbo) vs ${b.singleReadLegacyHttpMs}ms (HTTP hop)  → ${b.singleReadSpeedup}x faster`);
       console.log(`24-file batch read: ${b.multiFile24TurboParallelMs}ms (turbo) vs ${b.multiFile24LegacySequentialMs}ms (24x HTTP) → ${b.multiFile24Speedup}x faster`);
-      console.log(`turbo_search (${b.turboSearchEngine}): ${b.turboSearchMs}ms | turbo_sysinfo: ${b.turboSysinfoMs}ms`);
+      console.log(`turbo_locate (${b.turboLocateEngine}): ${b.turboLocateMs}ms | turbo_search (${b.turboSearchEngine}): ${b.turboSearchMs}ms`);
+      console.log(`turbo_sysinfo: ${b.turboSysinfoMs}ms | E2EE X25519+AES-256-GCM round-trip: ${b.e2eeRoundTripMs}ms`);
     }
   } finally {
+    benchIndex.close();
+    benchEngine.shutdown();
     await new Promise((r) => srv.close(() => r()));
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
@@ -710,7 +830,8 @@ async function startTailscaleTransport({ optional = false } = {}) {
   }
   const handle = await startTailscaleNodeServer({
     tsStatus, localBridge, deviceName: opts.deviceName, cliVersion: PKG_VERSION,
-    policyMode: policy.readonly ? "READONLY" : "FULL", machineContext: collectMachineContext(),
+    policyMode: policy.readonly ? "READONLY" : "FULL", machineContext: collectEnrichedContext(),
+    e2eePublicKey: e2eeKeyPair?.publicKey || "",
     isGatewayHealthy: () => gatewayHealthy || Boolean(turboEngine), preferDirect: opts.tsDirect,
     httpsPort: opts.tsHttpsPort, directPort: opts.tsDirectPort, allowedUsers: opts.allowTsUsers,
     allowedTags: opts.allowTsTags, sharedToken: opts.sharedToken
@@ -746,9 +867,16 @@ async function runNodeDaemon({ mode, autoTailscale = false }) {
   const isTs = mode === "tailscale" || mode === "hybrid";
   const title = opts.command === "up" ? "UNIFIED UP" : mode === "tailscale" ? "TAILSCALE NODE" : mode === "hybrid" ? "HYBRID" : "REMOTE";
   logLine("info", `╔══════════════ PCC ${title} v${PKG_VERSION} ══════════════╗`);
-  logLine("info", `Transport: ${mode.toUpperCase()} | Engine: ${turboEngine ? `TURBO (${hasRipgrep() ? "rg" : "native"})` : "GATEWAY"} | Policy: ${policy.readonly ? "READONLY" : "FULL"} | DLP: ${policy.dlp ? "ON" : "OFF"}${opts.bridgeTailnet ? " | Tailnet Bridge: ON" : ""}`);
+  logLine("info", `Transport: ${mode.toUpperCase()} | Engine: ${turboEngine ? `TURBO (${findNativeBinary() ? "rust-native" : hasRipgrep() ? "rg" : "node"})` : "GATEWAY"} | Policy: ${policy.readonly ? "READONLY" : "FULL"} | DLP: ${policy.dlp ? "ON" : "OFF"}${e2eeKeyPair ? ` | E2EE: ${opts.e2eeRequired ? "REQUIRED" : "ON"}` : ""}${opts.bridgeTailnet ? " | Tailnet Bridge: ON" : ""}`);
   if (trace) logLine("warn", "TRACE mode can display private user content in this terminal; do not share these logs.");
   logLine("info", "╚═══════════════════════════════════════════════════════════╝");
+
+  if (workspaceIndex) {
+    workspaceIndex.ensureReady().then((stats) => {
+      if (debug) logLine("debug", `⚡ Workspace index ready: ${stats.fileCount} files, ${stats.symbolCount} symbols (${stats.engine}, ${stats.lastBuildMs}ms)`);
+      if (socket?.readyState === WebSocket.OPEN) pushToolManifest(socket).catch(() => {});
+    }).catch(() => {});
+  }
 
   try {
     let credentials = null;
@@ -826,6 +954,98 @@ function stop() {
 process.on("SIGINT", stop);
 process.on("SIGTERM", stop);
 
+async function runKeygen() {
+  const kp = await loadOrCreateE2eeKeyPair();
+  if (opts.json) {
+    console.log(JSON.stringify({ ok: true, version: E2EE_VERSION, publicKey: kp.publicKey, keyPath: e2eeKeyPath, createdAt: kp.createdAt }, null, 2));
+  } else {
+    console.log(`E2EE X25519 Keypair Ready (${e2eeKeyPath}, mode 0600)\nPublic Key: ${kp.publicKey}\nStart desktop node with: pcc up --e2ee  (or --e2ee-required)`);
+  }
+}
+
+async function runE2eeProxy() {
+  if (!Number.isInteger(opts.e2eePort) || opts.e2eePort < 1024 || opts.e2eePort > 65535) {
+    throw new Error("Invalid --e2ee-port: " + opts.e2eePort);
+  }
+  let cachedPubKey = isValidPublicKey(opts.e2eePubKey) ? opts.e2eePubKey : "";
+  let pubKeyFetchedAt = cachedPubKey ? Date.now() : 0;
+
+  async function resolveRecipientPubKey(force = false) {
+    if (isValidPublicKey(opts.e2eePubKey)) return opts.e2eePubKey;
+    if (!force && cachedPubKey && Date.now() - pubKeyFetchedAt < 60000) return cachedPubKey;
+    const { dispatcher } = remoteTransport();
+    const res = await fetch(opts.relay + "/mcp", {
+      method: "POST",
+      headers: relayAuthHeaders({ "content-type": "application/json", accept: "application/json" }),
+      body: JSON.stringify({ jsonrpc: "2.0", id: "e2ee-discover", method: "tools/call", params: { name: "relay_list_devices", arguments: {} } }),
+      signal: AbortSignal.timeout(12000),
+      ...(dispatcher ? { dispatcher } : {})
+    });
+    const parsed = await res.json();
+    const devices = parsed?.result?.structuredContent?.devices || [];
+    const targetQ = String(opts.targetDevice || opts.defaultDevice || "").trim().toLowerCase();
+    const match = devices.find((d) => {
+      if (!d?.online || !isValidPublicKey(d.e2eePublicKey)) return false;
+      if (!targetQ) return Boolean(d.selected) || devices.filter((x) => x.online && isValidPublicKey(x.e2eePublicKey)).length === 1;
+      return String(d.id).toLowerCase() === targetQ || String(d.name || "").toLowerCase() === targetQ;
+    });
+    if (!match) throw new Error("No online E2EE-enabled device found on relay. Start desktop node with `--e2ee` or pass `--pub-key <pcc_pub_...>`.");
+    cachedPubKey = match.e2eePublicKey;
+    pubKeyFetchedAt = Date.now();
+    return cachedPubKey;
+  }
+
+  const proxyServer = http.createServer(async (req, res) => {
+    const host = String(req.headers.host || "").toLowerCase();
+    if (host && !/^(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/.test(host)) { sendJson(res, 403, { error: "Forbidden host" }); return; }
+    if (req.headers.origin) { sendJson(res, 403, { error: "Browser Origin rejected" }); return; }
+    const pathname = new URL(req.url || "/", "http://127.0.0.1").pathname;
+    if (pathname === "/healthz" && req.method === "GET") { sendJson(res, 200, { ok: true, mode: "e2ee-proxy", relay: opts.relay, version: PKG_VERSION }); return; }
+    if (pathname !== "/mcp" || !["POST", "DELETE"].includes(req.method || "")) { sendJson(res, 405, { error: "POST /mcp only" }); return; }
+    try {
+      const plaintext = req.method === "DELETE" ? "" : await readIncomingBody(req, 8 * 1024 * 1024);
+      const pubKey = await resolveRecipientPubKey();
+      const ephemeral = await generateE2eeKeyPair();
+      const encryptedBody = plaintext ? JSON.stringify(await encryptEnvelope(plaintext, pubKey, { aad: "req", replyPub: ephemeral.publicKey })) : "";
+      const { dispatcher } = remoteTransport();
+      const fwdHeaders = relayAuthHeaders({
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        [E2EE_HEADER]: E2EE_VERSION,
+        ...(opts.targetDevice ? { "x-target-device": opts.targetDevice } : {})
+      });
+      for (const k of ["mcp-session-id", "mcp-protocol-version"]) { if (req.headers[k]) fwdHeaders[k] = String(req.headers[k]); }
+      const upstream = await fetch(opts.relay + "/mcp", {
+        method: req.method, headers: fwdHeaders, ...(encryptedBody ? { body: encryptedBody } : {}),
+        signal: AbortSignal.timeout(75000), ...(dispatcher ? { dispatcher } : {})
+      });
+      const rawText = await upstream.text();
+      const outHeaders = { "cache-control": "no-store" };
+      for (const k of ["content-type", "mcp-session-id", "mcp-protocol-version"]) { if (upstream.headers.has(k)) outHeaders[k] = upstream.headers.get(k); }
+      if (upstream.headers.get(E2EE_HEADER) === E2EE_VERSION && rawText) {
+        const dec = await decryptEnvelope(JSON.parse(rawText), ephemeral.privateKeyPkcs8, { aad: "res" });
+        res.writeHead(upstream.status, { ...outHeaders, "content-type": "application/json" });
+        res.end(dec.plaintext);
+      } else {
+        res.writeHead(upstream.status, outHeaders);
+        res.end(rawText);
+      }
+    } catch (err) {
+      sendJson(res, 502, { error: "E2EE proxy error", message: sanitizeText(err?.message || String(err), 200) });
+    }
+  });
+
+  await new Promise((resolve, reject) => {
+    proxyServer.once("error", reject);
+    proxyServer.listen(opts.e2eePort, "127.0.0.1", () => { proxyServer.off("error", reject); resolve(); });
+  });
+  const endpointUrl = `http://127.0.0.1:${opts.e2eePort}/mcp`;
+  if (opts.json) console.log(JSON.stringify({ event: "e2ee_proxy_ready", endpointUrl, relay: opts.relay, pinnedPublicKey: Boolean(cachedPubKey) }));
+  else logLine("info", `🔐 E2EE Blind-Relay Proxy ready: ${endpointUrl} → ${opts.relay}/mcp (zero-knowledge X25519+AES-256-GCM)`);
+  await stopPromise;
+  await new Promise((r) => proxyServer.close(() => r()));
+}
+
 const HELP_TEXT = `Private Desktop MCP v${PKG_VERSION} (bin: pcc | private-desktop-mcp)
 Fastest start: run \`pcc\` (or \`npx @juexibobi/private-desktop-mcp\`) inside any folder!
 Subcommands:
@@ -833,12 +1053,15 @@ Subcommands:
   connect                      Pair & connect to Cloudflare relay (or --tailscale / --hybrid)
   serve                        Serve this desktop over Tailscale P2P (add --cloud for hybrid)
   hub                          Multi-device Tailnet Mesh Hub (auto-discovers Tailscale nodes)
+  keygen [--json]              Generate or inspect local X25519 E2EE keypair (zero-knowledge blind relay)
+  e2ee-proxy                   Local loopback E2EE proxy (127.0.0.1:8722/mcp) encrypting all traffic to Cloudflare relay
   bench [--json]               Live benchmark comparing Turbo Engine vs legacy HTTP hop
   status | doctor | report     Preflight checks & sanitized diagnostics (add --json)
   setup-client <client|all>    Configure MCP client (${SUPPORTED_CLIENTS.join(", ")})
   reset [--json]               Clear local device pairing credentials
 Key Options:
   --cloud | --cloud-only | --tailscale-only | --hybrid | --tailscale | --transport <mode>
+  --e2ee | --e2ee-required | --e2ee-port <n> | --pub-key <pcc_pub_...> | --device <name>
   --bridge-tailnet | --with-hub | --with-dc | --no-turbo | --fast-only | --with-local | --expose-tailscale
   --relay <url> | --port <n> | --hub-port <n> | --ts-https-port <n> | --ts-port <n> | --ts-direct
   --peer <[name=]url> | --peer-tag <tag> | --allow-ts-user <login> | --allow-ts-tag <tag>
@@ -849,6 +1072,10 @@ Default relay: ${DEFAULT_RELAY} | Approval: ${opts.relay}/admin/devices`;
 
 if (opts.command === "help") {
   console.log(HELP_TEXT);
+} else if (opts.command === "keygen") {
+  await runKeygen();
+} else if (opts.command === "e2ee-proxy") {
+  await runE2eeProxy();
 } else if (opts.command === "bench") {
   await runBench();
 } else if (opts.command === "status") {

@@ -50,13 +50,28 @@ export async function serveMcpEndpoint(req, res, { method, maxRequestBytes, hand
   res.on("close", onClose);
   try {
     const out = await handler({ body, signal: ac.signal });
-    if (!res.writableEnded) {
+    if (!out?.streamed && !res.writableEnded) {
       const outHeaders = { "cache-control": "no-store" };
       for (const [k, v] of Object.entries(out.headers || {})) if (v !== undefined) outHeaders[k] = v;
       const status = out.status || 502;
       res.writeHead(status, outHeaders);
-      if (status === 202 || status === 204) res.end();
-      else res.end(out.body || "");
+      if (out.bodyStream) {
+        const reader = out.bodyStream.getReader();
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done || res.writableEnded) break;
+            res.write(value);
+          }
+        } finally {
+          try { reader.releaseLock(); } catch {}
+          if (!res.writableEnded) res.end();
+        }
+      } else if (status === 202 || status === 204) {
+        res.end();
+      } else {
+        res.end(out.body || "");
+      }
     }
   } finally {
     res.off("close", onClose);
@@ -65,7 +80,7 @@ export async function serveMcpEndpoint(req, res, { method, maxRequestBytes, hand
 
 export async function startTailscaleNodeServer({
   tsStatus, localBridge, deviceName = "Desktop", nodeId = "", cliVersion = DEFAULT_HUB_VERSION,
-  policyMode = "FULL", machineContext = null, isGatewayHealthy = () => true,
+  policyMode = "FULL", machineContext = null, e2eePublicKey = "", isGatewayHealthy = () => true,
   preferDirect = false, httpsPort = DEFAULT_TAILSCALE_HTTPS_PORT, directPort = DEFAULT_TAILSCALE_DIRECT_PORT,
   proxyBindPort = 0, bindHostOverride = "", allowedUsers = [], allowedTags = [], sharedToken = "",
   maxRequestBytes = DEFAULT_MAX_REQUEST_BYTES, maxResponseBytes = DEFAULT_MAX_RESPONSE_BYTES,
@@ -108,6 +123,7 @@ export async function startTailscaleNodeServer({
           arch: sanitizeShort(process.arch, 16), cliVersion: sanitizeShort(cliVersion, 24),
           mode: sanitizeShort(policyMode, 24), gatewayReady: Boolean(isGatewayHealthy()),
           uptimeMs: Date.now() - startedAt, ...(machineContext ? { context: machineContext } : {}),
+          ...(e2eePublicKey ? { e2eePublicKey } : {}),
           tailscale: { mode, dnsName: tsStatus.self.dnsName || "", hostName: tsStatus.self.hostName || "", ipv4: tsStatus.self.ipv4 || "", endpointUrl: endpointBase ? `${endpointBase}/mcp` : "" }
         });
         return;
@@ -116,10 +132,19 @@ export async function startTailscaleNodeServer({
         await serveMcpEndpoint(req, res, {
           method, maxRequestBytes,
           handler: async ({ body, signal }) => {
-            const r = await localBridge.forwardRequest({ id: crypto.randomUUID(), method, headers: req.headers, body, signal, timeoutMs: requestTimeoutMs, maxBytes: maxResponseBytes, sourceLabel: `ts:${auth.actor}` });
+            const r = await localBridge.forwardRequest({
+              id: crypto.randomUUID(), method, headers: req.headers, body, signal,
+              timeoutMs: requestTimeoutMs, maxBytes: maxResponseBytes, sourceLabel: `ts:${auth.actor}`,
+              onStreamStart: ({ status, headers }) => {
+                if (!res.headersSent && !res.writableEnded) res.writeHead(status || 200, { "cache-control": "no-store", ...(headers || {}) });
+              },
+              onStreamChunk: (chunk) => { if (!res.writableEnded) res.write(chunk); },
+              onStreamEnd: () => { if (!res.writableEnded) res.end(); }
+            });
+            if (r.streamed) return { streamed: true };
             const headers = {};
-            for (const k of ["content-type", "mcp-session-id", "mcp-protocol-version"]) if (r.headers?.[k]) headers[k] = r.headers[k];
-            return { status: r.status || 502, headers, body: r.body || "" };
+            for (const k of ["content-type", "mcp-session-id", "mcp-protocol-version", "x-pcc-e2ee"]) if (r.headers?.[k]) headers[k] = r.headers[k];
+            return { status: r.status || 502, headers, body: r.body || "", ...(r.bodyStream ? { bodyStream: r.bodyStream } : {}) };
           }
         });
         return;

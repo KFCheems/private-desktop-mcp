@@ -1,4 +1,5 @@
 import { DEFAULT_HUB_VERSION, SUPPORTED_PROTOCOL_VERSIONS, transformRpcJsonOrSse } from "../core/mcp-hub.mjs";
+import { E2EE_VERSION, E2EE_HEADER, isEncryptedEnvelope, encryptEnvelope, decryptEnvelope, isValidPublicKey } from "../core/e2ee.mjs";
 import {
   callInfoFromRpc,
   requestBrief,
@@ -14,6 +15,7 @@ import { logLine } from "./logging.mjs";
 import {
   evaluateToolCall,
   filterToolsListBody,
+  redactSecretsInText,
   redactOutboundResponse,
   redactRpcResultObject,
   buildPolicyBlockedResponse
@@ -21,6 +23,15 @@ import {
 
 const FORWARDED_REQ_HEADERS = ["accept", "content-type", "mcp-session-id", "mcp-protocol-version", "last-event-id", "mcp-method", "mcp-name"];
 const FORWARDED_RES_HEADERS = ["content-type", "mcp-session-id", "mcp-protocol-version"];
+
+function headerVal(headers, key) {
+  if (!headers || typeof headers !== "object") return "";
+  const lower = key.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === lower) return String(v ?? "");
+  }
+  return "";
+}
 
 function mergeTurboToolsIntoListBody(bodyText, contentType, extraTools) {
   if (!Array.isArray(extraTools) || extraTools.length === 0) return bodyText;
@@ -54,7 +65,8 @@ function attachTimeoutAbort(reqId, signal, timeoutMs, label, inflightControllers
 export function createLocalBridge({
   localBaseUrl, localGatewayToken, policy, isGatewayHealthy, turboEngine = null,
   version = DEFAULT_HUB_VERSION, getExtraSecrets = () => [], defaultTimeoutMs = 70000,
-  maxResponseBytes = 8 * 1024 * 1024, debug = false, trace = false,
+  maxResponseBytes = 16 * 1024 * 1024, e2eeKeyPair = null, e2eeRequired = false,
+  debug = false, trace = false,
   log = logLine, fetcher = fetch, inflightControllers = new Map(), onStats = null
 } = {}) {
   if (!localBaseUrl) throw new Error("createLocalBridge requires localBaseUrl");
@@ -109,43 +121,125 @@ export function createLocalBridge({
 
   async function forwardRequest({
     id, method = "POST", headers: incomingHeaders = {}, body = "",
-    signal = null, timeoutMs = defaultTimeoutMs, maxBytes = maxResponseBytes, sourceLabel = ""
+    signal = null, timeoutMs = defaultTimeoutMs, maxBytes = maxResponseBytes, sourceLabel = "",
+    onStreamStart = null, onStreamChunk = null, onStreamEnd = null
   } = {}) {
     const reqId = id || `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
     const started = Date.now();
-    const bodyStr = typeof body === "string" ? body : String(body || "");
+    let bodyStr = typeof body === "string" ? body : String(body || "");
+    const prefix = sourceLabel ? `[${sourceLabel}] ` : "";
 
-    // Single JSON.parse for the entire local bridge lifecycle
+    // 0. Zero-Knowledge E2EE Envelope Unwrap (X25519 + HKDF-SHA256 + AES-256-GCM)
     let parsedRpc = null;
     if (bodyStr) { try { parsedRpc = JSON.parse(bodyStr); } catch {} }
+    const e2eeHeaderVal = headerVal(incomingHeaders, E2EE_HEADER).toLowerCase();
+    const isE2eeReq = e2eeHeaderVal === E2EE_VERSION || isEncryptedEnvelope(parsedRpc);
+    let e2eeReplyPub = "";
+
+    if (isE2eeReq) {
+      if (!e2eeKeyPair?.privateKeyPkcs8) {
+        const elapsedMs = Date.now() - started;
+        onStats?.({ failed: true, blocked: true, elapsedMs, redactedCount: 0 });
+        return { status: 501, headers: { "content-type": "application/json" }, body: '{"error":"E2EE is not enabled on this desktop node. Restart with --e2ee."}', failed: true, blocked: true, redactedCount: 0, elapsedMs };
+      }
+      if (!isEncryptedEnvelope(parsedRpc)) {
+        const elapsedMs = Date.now() - started;
+        onStats?.({ failed: true, blocked: true, elapsedMs, redactedCount: 0 });
+        return { status: 400, headers: { "content-type": "application/json" }, body: '{"error":"Malformed E2EE envelope."}', failed: true, blocked: true, redactedCount: 0, elapsedMs };
+      }
+      try {
+        const dec = await decryptEnvelope(parsedRpc, e2eeKeyPair.privateKeyPkcs8, { aad: "req" });
+        bodyStr = dec.plaintext;
+        e2eeReplyPub = isValidPublicKey(dec.replyPub) ? dec.replyPub : "";
+        parsedRpc = null;
+        if (bodyStr) { try { parsedRpc = JSON.parse(bodyStr); } catch {} }
+      } catch {
+        log("warn", `🔐 ${prefix}[${shortCallId(reqId)}] E2EE decryption failed (wrong key or tampered ciphertext)`);
+        const elapsedMs = Date.now() - started;
+        onStats?.({ failed: true, blocked: true, elapsedMs, redactedCount: 0 });
+        return { status: 400, headers: { "content-type": "application/json" }, body: '{"error":"E2EE decryption failed (wrong recipient key or tampered ciphertext)."}', failed: true, blocked: true, redactedCount: 0, elapsedMs };
+      }
+    } else if (e2eeRequired) {
+      const elapsedMs = Date.now() - started;
+      onStats?.({ failed: true, blocked: true, elapsedMs, redactedCount: 0 });
+      return { status: 426, headers: { "content-type": "application/json", [E2EE_HEADER]: E2EE_VERSION }, body: '{"error":"End-to-end encryption (X-PCC-E2EE: v1) is required by this desktop node."}', failed: true, blocked: true, redactedCount: 0, elapsedMs };
+    }
+
+    async function wrapE2ee(res) {
+      if (!e2eeReplyPub || res.streamed) return res;
+      if ((res.status === 202 || res.status === 204) && !res.body) {
+        return { ...res, headers: { ...(res.headers || {}), [E2EE_HEADER]: E2EE_VERSION } };
+      }
+      const env = await encryptEnvelope(res.body || "", e2eeReplyPub, { aad: "res" });
+      return {
+        ...res,
+        headers: { ...(res.headers || {}), "content-type": "application/json", [E2EE_HEADER]: E2EE_VERSION },
+        body: JSON.stringify(env),
+        e2ee: true
+      };
+    }
 
     const call = callInfoFromRpc(parsedRpc, reqId);
     const callId = shortCallId(call.requestId);
     const name = call.label;
-    const prefix = sourceLabel ? `[${sourceLabel}] ` : "";
-    const common = { callId, name, prefix, started, maxBytes };
+    const common = { callId, name, prefix: isE2eeReq ? `${prefix}🔐 ` : prefix, started, maxBytes };
 
-    log("info", `🔧 ${prefix}[${callId}] ${call.method === "tools/call" ? "Tool: " : "MCP: "}${name} | ${requestBrief(call)}`);
+    log("info", `🔧 ${common.prefix}[${callId}] ${call.method === "tools/call" ? "Tool: " : "MCP: "}${name} | ${requestBrief(call)}`);
     if (debug) log("debug", "    ↳ Metadata: " + requestDebug(call));
     if (trace) log("warn", "    ↳ Trace args (locally visible): " + safeTraceRequest(call));
 
-    // 1. Enforce local policy before ANY execution
+    // 1. Enforce local policy before ANY execution (runs identically after E2EE decryption)
     if (parsedRpc) {
       const verdict = evaluateToolCall(parsedRpc, policy);
       if (!verdict.allowed) {
-        log("warn", `🛡️ ${prefix}[${callId}] Policy blocked ${name}: ${verdict.reason}`);
+        log("warn", `🛡️ ${common.prefix}[${callId}] Policy blocked ${name}: ${verdict.reason}`);
         const elapsedMs = Date.now() - started;
         onStats?.({ failed: true, blocked: true, elapsedMs, redactedCount: 0 });
-        return { status: 200, headers: { "content-type": "application/json" }, body: buildPolicyBlockedResponse(parsedRpc.id, verdict.reason), failed: true, blocked: true, redactedCount: 0, elapsedMs };
+        return wrapE2ee({ status: 200, headers: { "content-type": "application/json" }, body: buildPolicyBlockedResponse(parsedRpc.id, verdict.reason), failed: true, blocked: true, redactedCount: 0, elapsedMs });
       }
     }
 
-    // 2. Zero-hop In-Process Turbo Fast-Path (1 parse, 0 re-parse, 1 serialize)
+    // 2. Zero-hop In-Process Turbo Fast-Path (with optional true progressive SSE streaming for turbo_exec)
     if (turboEngine && parsedRpc?.method === "tools/call" && typeof parsedRpc.params?.name === "string" && turboEngine.canHandleTool(parsedRpc.params.name, parsedRpc.params?.arguments || {})) {
       const { controller, cleanup } = attachTimeoutAbort(reqId, signal, timeoutMs, "Turbo tool", inflightControllers);
+      const wantsStream = !e2eeReplyPub
+        && parsedRpc.params.name === "turbo_exec"
+        && typeof onStreamStart === "function" && typeof onStreamChunk === "function" && typeof onStreamEnd === "function"
+        && (headerVal(incomingHeaders, "x-pcc-stream") === "1"
+          || (headerVal(incomingHeaders, "accept").toLowerCase().includes("text/event-stream") && parsedRpc.params?._meta?.progressToken !== undefined));
+
+      let streamStarted = false;
       try {
-        const toolResult = await turboEngine.executeTool(parsedRpc.params.name, parsedRpc.params?.arguments || {}, { signal: controller.signal });
-        return finalizeTurboRpcObject({ ...common, rpcObj: { jsonrpc: "2.0", id: parsedRpc.id ?? null, result: toolResult } });
+        let onChunk = null;
+        if (wantsStream) {
+          const progressToken = parsedRpc.params?._meta?.progressToken ?? reqId;
+          const extraSecrets = [localGatewayToken || "", ...(getExtraSecrets() || [])].filter(Boolean);
+          let seq = 0;
+          streamStarted = true;
+          onStreamStart({ status: 200, headers: { "content-type": "text/event-stream", "cache-control": "no-store" }, stream: true });
+          onChunk = ({ stream, chunk }) => {
+            const safe = policy.dlp ? redactSecretsInText(chunk, extraSecrets).text : String(chunk ?? "");
+            if (!safe) return;
+            const note = { jsonrpc: "2.0", method: "notifications/progress", params: { progressToken, progress: ++seq, message: `[${stream}] ${safe}` } };
+            try { onStreamChunk(`data: ${JSON.stringify(note)}\n\n`); } catch {}
+          };
+        }
+        const toolResult = await turboEngine.executeTool(parsedRpc.params.name, parsedRpc.params?.arguments || {}, { signal: controller.signal, onChunk });
+        const final = finalizeTurboRpcObject({ ...common, rpcObj: { jsonrpc: "2.0", id: parsedRpc.id ?? null, result: toolResult } });
+        if (streamStarted) {
+          try { onStreamChunk(`data: ${final.body}\n\n`); } catch {}
+          try { onStreamEnd(); } catch {}
+          return { ...final, headers: { "content-type": "text/event-stream", "cache-control": "no-store" }, streamed: true };
+        }
+        return wrapE2ee(final);
+      } catch (err) {
+        if (streamStarted) {
+          const errRpc = { jsonrpc: "2.0", id: parsedRpc.id ?? null, error: { code: -32603, message: String(err?.message || "Turbo execution failed") } };
+          try { onStreamChunk(`data: ${JSON.stringify(errRpc)}\n\n`); } catch {}
+          try { onStreamEnd(); } catch {}
+          return { status: 200, headers: { "content-type": "text/event-stream", "cache-control": "no-store" }, body: "", failed: true, blocked: false, redactedCount: 0, elapsedMs: Date.now() - started, streamed: true };
+        }
+        throw err;
       } finally {
         cleanup();
       }
@@ -158,31 +252,31 @@ export function createLocalBridge({
       if (m === "initialize" || m === "server/discover") {
         const reqVer = parsedRpc.params?.protocolVersion;
         const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(reqVer) ? reqVer : SUPPORTED_PROTOCOL_VERSIONS[0];
-        return finalizeTurboRpcObject({
+        return wrapE2ee(finalizeTurboRpcObject({
           ...common,
           headers: { "content-type": "application/json", "mcp-protocol-version": protocolVersion },
           rpcObj: { jsonrpc: "2.0", id: parsedRpc.id ?? null, result: { protocolVersion, capabilities: { tools: { listChanged: true }, resources: {}, prompts: {} }, serverInfo: { name: "private-desktop-mcp-turbo", version } } }
-        });
+        }));
       }
       if (m === "notifications/initialized") {
         const elapsedMs = Date.now() - started;
         onStats?.({ failed: false, blocked: false, elapsedMs, redactedCount: 0, turbo: true });
-        return { status: 202, headers: {}, body: "", failed: false, blocked: false, redactedCount: 0, elapsedMs, turbo: true };
+        return wrapE2ee({ status: 202, headers: {}, body: "", failed: false, blocked: false, redactedCount: 0, elapsedMs, turbo: true });
       }
-      if (m === "ping") return finalizeTurboRpcObject({ ...common, rpcObj: { jsonrpc: "2.0", id: parsedRpc.id ?? null, result: {} } });
-      if (m === "resources/list") return finalizeTurboRpcObject({ ...common, rpcObj: { jsonrpc: "2.0", id: parsedRpc.id ?? null, result: { resources: [] } } });
-      if (m === "prompts/list") return finalizeTurboRpcObject({ ...common, rpcObj: { jsonrpc: "2.0", id: parsedRpc.id ?? null, result: { prompts: [] } } });
+      if (m === "ping") return wrapE2ee(finalizeTurboRpcObject({ ...common, rpcObj: { jsonrpc: "2.0", id: parsedRpc.id ?? null, result: {} } }));
+      if (m === "resources/list") return wrapE2ee(finalizeTurboRpcObject({ ...common, rpcObj: { jsonrpc: "2.0", id: parsedRpc.id ?? null, result: { resources: [] } } }));
+      if (m === "prompts/list") return wrapE2ee(finalizeTurboRpcObject({ ...common, rpcObj: { jsonrpc: "2.0", id: parsedRpc.id ?? null, result: { prompts: [] } } }));
       if (m === "tools/list") {
         const filtered = filterToolsListBody(JSON.stringify({ jsonrpc: "2.0", id: parsedRpc.id ?? null, result: { tools: turboEngine.getAdvertisedTools({ gatewayReady: false }) } }), "application/json", policy);
-        return finalizeTextResponse({ ...common, status: 200, headers: { "content-type": "application/json" }, body: filtered, isTurbo: true });
+        return wrapE2ee(finalizeTextResponse({ ...common, status: 200, headers: { "content-type": "application/json" }, body: filtered, isTurbo: true }));
       }
     }
 
     if (!gwReady) {
-      log("error", `❌ ${prefix}[${callId}] ${name} | Local gateway unavailable`);
+      log("error", `❌ ${common.prefix}[${callId}] ${name} | Local gateway unavailable`);
       const elapsedMs = Date.now() - started;
       onStats?.({ failed: true, blocked: false, elapsedMs, redactedCount: 0 });
-      return { status: 503, headers: { "content-type": "application/json" }, body: '{"error":"Local MCP gateway is currently restarting; retry shortly."}', failed: true, blocked: false, redactedCount: 0, elapsedMs };
+      return wrapE2ee({ status: 503, headers: { "content-type": "application/json" }, body: '{"error":"Local MCP gateway is currently restarting; retry shortly."}', failed: true, blocked: false, redactedCount: 0, elapsedMs });
     }
 
     // 4. Forward non-turbo upstream tools to loopback gateway.mjs
@@ -220,7 +314,7 @@ export function createLocalBridge({
       cleanup();
     }
 
-    return finalizeTextResponse({ ...common, status, headers: forwardHeaders, body: respBody, isTurbo: false });
+    return wrapE2ee(finalizeTextResponse({ ...common, status, headers: forwardHeaders, body: respBody, isTurbo: false }));
   }
 
   async function getToolManifest({ refreshFromGateway = false } = {}) {

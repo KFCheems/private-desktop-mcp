@@ -5,7 +5,7 @@ import { WebSocketServer, WebSocket } from "ws";
 import { Agent as UndiciDirectAgent } from "undici";
 import {
   HUB_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS, DEFAULT_HUB_VERSION,
-  escHtml as esc, constantTimeEqual, sanitizeLabel, sanitizeShort, sanitizeDeviceId, sanitizeContext,
+  escHtml as esc, constantTimeEqual, sanitizeLabel, sanitizeShort, sanitizeDeviceId, sanitizeContext, sanitizePublicKey,
   normalizeAuditEntry, runPool, resolveDeviceFromList, createWsRpcChannel, createMcpHubCore, renderAdminDashboard
 } from "../core/mcp-hub.mjs";
 import { isTailscaleIp, isTailscaleTarget } from "./proxy.mjs";
@@ -79,14 +79,15 @@ export class TailnetMeshHub {
     this.selectedDeviceId = "";
     this.policyOverrides = new Map(); this.pairedDevices = new Map(); this.pendingPairs = new Map();
     this.wsConnections = new Map(); this.discoveredDevices = new Map(); this.upstreamSessions = new Map();
-    this.sessionInitPromises = new Map(); this.toolManifests = new Map(); this.deviceContexts = new Map();
+    this.sessionInitPromises = new Map(); this.toolManifests = new Map(); this.deviceContexts = new Map(); this.devicePublicKeys = new Map();
     this.lastDiscoveryAt = 0; this.discoveryPromise = null; this.lastTailscaleStatus = null; this.audits = [];
 
     this.wsChannel = createWsRpcChannel({
       defaultTimeoutMs: upstreamTimeoutMs,
-      onManifest: (_ws, deviceId, tools, machineCtx) => {
+      onManifest: (_ws, deviceId, tools, machineCtx, e2eePublicKey) => {
         this.toolManifests.set(deviceId, { tools, expiresAt: Date.now() + 300000 });
         if (machineCtx) this.deviceContexts.set(deviceId, machineCtx);
+        if (e2eePublicKey) this.devicePublicKeys.set(deviceId, e2eePublicKey);
       }
     });
     this.wsInflight = this.wsChannel.inflight;
@@ -185,12 +186,13 @@ export class TailnetMeshHub {
       const next = new Map();
       const mkRec = (id, name, extra, info, probe, source) => {
         const ctx = sanitizeContext(info?.context);
+        const pubKey = sanitizePublicKey(info?.e2eePublicKey);
         return {
           id, name, ...extra, platform: sanitizeShort(info?.platform || extra.platform || "unknown", 24),
           arch: sanitizeShort(info?.arch || "", 16), cliVersion: sanitizeShort(info?.cliVersion || "", 24),
           clientMode: sanitizeShort(info?.mode || "FULL", 24), gatewayReady: Boolean(info?.gatewayReady),
           uptimeMs: Number(info?.uptimeMs) || 0, transport: probe.transport, endpointBase: probe.baseUrl, mcpUrl: probe.mcpUrl,
-          online: true, lastSeen: new Date().toISOString(), ...(ctx ? { context: ctx } : {}), source
+          online: true, lastSeen: new Date().toISOString(), ...(ctx ? { context: ctx } : {}), ...(pubKey ? { e2eePublicKey: pubKey } : {}), source
         };
       };
       if (this.discoverTailscale) {
@@ -241,8 +243,8 @@ export class TailnetMeshHub {
     }
     for (const dev of this.discoveredDevices.values()) push({ ...dev, readOnly: false });
     for (const d of this.pairedDevices.values()) {
-      const conn = this.wsConnections.get(d.id), online = Boolean(conn && conn.ws.readyState === WebSocket.OPEN), context = online ? this.deviceContexts.get(d.id) || null : null;
-      push({ id: d.id, name: d.name, approvedAt: d.approvedAt, lastSeen: online ? new Date().toISOString() : d.lastSeen || d.approvedAt, platform: conn?.meta?.platform || d.platform || "unknown", arch: conn?.meta?.arch || d.arch || "", cliVersion: conn?.meta?.cliVersion || d.cliVersion || "", clientMode: conn?.meta?.clientMode || d.clientMode || "FULL", readOnly: Boolean(d.readOnly), transport: "relay-ws", online, ...(context ? { context } : {}), source: "ws-relay" });
+      const conn = this.wsConnections.get(d.id), online = Boolean(conn && conn.ws.readyState === WebSocket.OPEN), context = online ? this.deviceContexts.get(d.id) || null : null, pubKey = online ? this.devicePublicKeys.get(d.id) || "" : "";
+      push({ id: d.id, name: d.name, approvedAt: d.approvedAt, lastSeen: online ? new Date().toISOString() : d.lastSeen || d.approvedAt, platform: conn?.meta?.platform || d.platform || "unknown", arch: conn?.meta?.arch || d.arch || "", cliVersion: conn?.meta?.cliVersion || d.cliVersion || "", clientMode: conn?.meta?.clientMode || d.clientMode || "FULL", readOnly: Boolean(d.readOnly), transport: "relay-ws", online, ...(context ? { context } : {}), ...(pubKey ? { e2eePublicKey: pubKey } : {}), source: "ws-relay" });
     }
     if (!this.selectedDeviceId && this.defaultDevice) {
       const r = resolveDeviceFromList(out, this.defaultDevice);
@@ -285,13 +287,15 @@ export class TailnetMeshHub {
       if (sessionId) outHeaders["mcp-session-id"] = sessionId;
       if (protocolVersion || headers["mcp-protocol-version"]) outHeaders["mcp-protocol-version"] = protocolVersion || headers["mcp-protocol-version"];
       if (headers["last-event-id"]) outHeaders["last-event-id"] = headers["last-event-id"];
+      if (headers["x-pcc-e2ee"]) outHeaders["x-pcc-e2ee"] = headers["x-pcc-e2ee"];
+      if (headers["x-pcc-stream"]) outHeaders["x-pcc-stream"] = headers["x-pcc-stream"];
       const ac = new AbortController(), timer = setTimeout(() => ac.abort(new Error("Upstream peer timeout")), this.upstreamTimeoutMs);
       const onAbort = () => ac.abort(new Error("Client aborted"));
       if (signal) { if (signal.aborted) { clearTimeout(timer); onAbort(); } else signal.addEventListener("abort", onAbort, { once: true }); }
       try {
         const r = await this.fetcher(device.mcpUrl, { method, headers: outHeaders, signal: ac.signal, ...(!["DELETE", "GET", "HEAD"].includes(method) ? { body } : {}) });
         const text = [202, 204].includes(r.status) ? "" : await r.text(), resHeaders = {};
-        for (const k of ["content-type", "mcp-session-id", "mcp-protocol-version"]) if (r.headers.has(k)) resHeaders[k] = r.headers.get(k);
+        for (const k of ["content-type", "mcp-session-id", "mcp-protocol-version", "x-pcc-e2ee"]) if (r.headers.has(k)) resHeaders[k] = r.headers.get(k);
         return { status: r.status, headers: resHeaders, body: text };
       } catch (err) {
         const reason = ac.signal.reason?.message || err?.message || "Peer unreachable";
@@ -318,14 +322,14 @@ export class TailnetMeshHub {
     return res;
   }
 
-  routeToDevice(device, { method, headers, body, mcpMethod, signal }) {
+  routeToDevice(device, { method, headers, body, mcpMethod, signal, allowStream = false }) {
     if (device.source === "local" && this.localDevice?.localBridge) {
       return this.localDevice.localBridge.forwardRequest({ id: crypto.randomUUID(), method, headers, body, signal, timeoutMs: this.upstreamTimeoutMs, sourceLabel: "hub-local" });
     }
     if (device.mcpUrl) return this.forwardToHttpPeer(device, { method, headers, body, mcpMethod, signal });
     const conn = this.wsConnections.get(device.id);
     return conn && conn.ws.readyState === WebSocket.OPEN
-      ? this.wsChannel.request(conn.ws, { method, headers, body, signal, timeoutMs: this.upstreamTimeoutMs })
+      ? this.wsChannel.request(conn.ws, { method, headers, body, signal, timeoutMs: this.upstreamTimeoutMs, allowStream })
       : Promise.resolve({ status: 503, headers: { "content-type": "application/json" }, body: '{"error":"Device offline"}' });
   }
 
@@ -394,7 +398,7 @@ export class TailnetMeshHub {
     this.wsConnections.set(device.id, { ws, meta });
     ws.on("message", (raw) => { this.wsChannel.handleMessage(ws, raw, device.id); });
     const onDisconnect = () => {
-      if (this.wsConnections.get(device.id)?.ws === ws) { this.wsConnections.delete(device.id); this.toolManifests.delete(device.id); this.deviceContexts.delete(device.id); }
+      if (this.wsConnections.get(device.id)?.ws === ws) { this.wsConnections.delete(device.id); this.toolManifests.delete(device.id); this.deviceContexts.delete(device.id); this.devicePublicKeys.delete(device.id); }
       this.wsChannel.handleDisconnect(ws);
     };
     ws.on("close", onDisconnect); ws.on("error", onDisconnect);

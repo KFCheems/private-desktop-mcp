@@ -263,10 +263,12 @@ test("TurboEngine supports turbo_write_file, turbo_fs, auto-async turbo_exec pro
   const engine = createTurboEngine({ policy, defaultYieldAfterMs: 150 });
 
   try {
-    // 1. Lean default schema advertises only the 10 orthogonal Turbo tools (no legacy bloat)
+    // 1. Lean default schema advertises only the 12 orthogonal Turbo tools (no legacy bloat)
     const advertised = engine.getAdvertisedTools({ gatewayReady: false });
-    assert.equal(advertised.length, 10);
+    assert.equal(advertised.length, 12);
     assert.ok(advertised.some((t) => t.name === "turbo_write_file"));
+    assert.ok(advertised.some((t) => t.name === "turbo_locate"));
+    assert.ok(advertised.some((t) => t.name === "turbo_symbol"));
     assert.ok(advertised.some((t) => t.name === "turbo_fs"));
     assert.ok(advertised.some((t) => t.name === "turbo_job"));
     assert.ok(!advertised.some((t) => t.name === "read_file"));

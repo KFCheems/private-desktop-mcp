@@ -60,9 +60,21 @@ Run Google's web-only Gemini models directly against your local Windows / macOS 
    ```bash
    pcc
    ```
-   - Starts in **<30ms** (~35MB RAM, **0 external child processes**) with 10 razor-sharp native Turbo tools (`turbo_batch`, `turbo_read_files`, `turbo_write_file`, `turbo_edit`, `turbo_fs`, `turbo_search`, `turbo_tree`, `turbo_exec` with auto-async background promotion, `turbo_job`, `turbo_sysinfo`).
-   - Automatically pushes your live `cwd`, `username`, `shell`, `os`, and `git` branch to Gemini Web on Turn 0 (saving 2–3 discovery round-trips on every chat!) and serves `tools/list` from the Cloudflare Edge in `<2ms`.
-   - Connects **Cloudflare Relay** (for Gemini Web) AND auto-enables **Tailscale P2P** when Tailscale is running. *(Pass `--with-dc` if you also want legacy Desktop Commander tools, or `--bridge-tailnet` so Gemini Web can control all other Tailscale computers in your tailnet through this machine!)*
+   - Starts in **<30ms** (~35MB RAM, **0 external child processes**) with 12 razor-sharp native Turbo tools (`turbo_batch`, `turbo_locate`, `turbo_symbol`, `turbo_read_files`, `turbo_write_file`, `turbo_edit`, `turbo_fs`, `turbo_search`, `turbo_tree`, `turbo_exec` with progressive SSE & auto-async background promotion, `turbo_job`, `turbo_sysinfo`).
+   - Automatically pushes your live `cwd`, `username`, `shell`, `os`, `git` branch, and workspace file/symbol index counts to Gemini Web on Turn 0 (saving 2–3 discovery round-trips on every chat!) and serves `tools/list` from the Cloudflare Edge in `<2ms`.
+   - Connects **Cloudflare Relay** (for Gemini Web) AND auto-enables **Tailscale P2P** when Tailscale is running. *(Pass `--e2ee` / `--e2ee-required` for zero-knowledge blind relay, `--with-dc` for legacy Desktop Commander tools, or `--bridge-tailnet` so Gemini Web can control all other Tailscale computers in your tailnet!)*
+
+## What's new in v1.0.0 (The Three Ceilings: Native Rust Accelerator, Streaming WS/SSE v4 & Zero-Knowledge E2EE)
+
+- **Ceiling 1 — Native Rust Accelerator (`native/pcc-native/`) + Live Incremental Workspace & Symbol Index (`bin/workspace-index.mjs`)**:
+  - Zero-dependency multi-threaded Rust binary (`npm run build:native`, 406 KB) indexes entire repositories + extracts functions/classes/structs/traits/exports in **~2–4ms**, with automatic parallel Node.js async fallback on machines without Rust.
+  - Real-time `fs.watch` + instant write/edit hooks keep the in-memory index hot so two new sub-millisecond tools — **`turbo_locate`** (~0.2ms fuzzy file finder) and **`turbo_symbol`** (~0.5ms codebase symbol search) — answer in microseconds without disk walks or spawning subprocesses.
+- **Ceiling 2 — Streaming WebSocket Frame Chunking + True Progressive SSE Passthrough (Protocol v4)**:
+  - Breaks Cloudflare Workers' 1 MiB single WebSocket frame ceiling by automatically chunking payloads >256 KiB into `request_start`/`request_chunk`/`request_end` and `response_start`/`response_chunk`/`response_end` frames (up to **8 MiB** request / **16 MiB** response across the Worker!).
+  - Adds live **`ReadableStream`** progressive SSE streaming (`x-pcc-stream: 1` or MCP `_meta.progressToken` + `Accept: text/event-stream`) for `turbo_exec`, pushing DLP-redacted `notifications/progress` events in real time as stdout/stderr arrives over both Cloudflare WebSocket and Tailscale HTTP.
+- **Ceiling 3 — End-to-End Zero-Knowledge Blind Relay (`core/e2ee.mjs`, `pcc keygen`, `pcc e2ee-proxy`)**:
+  - Pure WebCrypto **ephemeral X25519 ECDH + HKDF-SHA256 + AES-256-GCM** with AAD binding (`X-PCC-E2EE: v1`, ~2ms round-trip).
+  - Run desktop nodes with `pcc up --e2ee` (or `--e2ee-required` to enforce 426 rejection of plaintext) and connect any local MCP client via `pcc e2ee-proxy` (`http://127.0.0.1:8722/mcp`): the Cloudflare Worker / Mesh Hub blind-relays opaque ciphertext without ever seeing tool names, file contents, or command output, while local `--readonly`, `--allow-dir`, and DLP guardrails execute identically after local decryption.
 
 ## What's new in v0.9.0 (Principal-Engineer Overhaul: -51% Code, Hibernation-Safe Edge Cache & 14 Bug Fixes)
 
