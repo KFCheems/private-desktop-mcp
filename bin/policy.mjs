@@ -158,7 +158,7 @@ export function evaluateToolCall(rpc, policy, { platform = process.platform } = 
     }
     if (typeof args.command === "string") {
       const cmdLower = args.command.toLowerCase();
-      if (cmdLower.includes("privatedesktopmcp") && cmdLower.includes("device.json")) {
+      if (cmdLower.includes("privatedesktopmcp") && /(device|hub-state)\.json/.test(cmdLower)) {
         return {
           allowed: false,
           reason: "Blocked locally: reading or modifying connector device credentials via shell is forbidden."

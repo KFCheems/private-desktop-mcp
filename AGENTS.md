@@ -30,25 +30,39 @@ Follow the preview-before-confirm contract in [docs/agent-install.md](docs/agent
    Supported `<client>` values: `claude-code`, `claude-desktop`, `cursor`, `vscode`, `codex`, `gemini`, `windsurf`, `all`.
 2. Show the user the target file path and preview, wait for confirmation, then apply without `--dry-run`.
 
-### 3. Starting & Pairing a Device Connector
+### 3. Starting & Pairing a Device Connector (Cloudflare, Tailscale P2P, or Hybrid)
 
-- **Default full mode**:
+- **Cloudflare Relay (default full mode)**:
   ```bash
   npx --yes --prefer-online --package=@juexibobi/private-desktop-mcp@latest -- private-desktop-mcp connect --json
   ```
+- **Tailscale P2P Node (zero Cloudflare, zero pairing)**:
+  ```bash
+  npx --yes --prefer-online --package=@juexibobi/private-desktop-mcp@latest -- private-desktop-mcp serve --json
+  ```
+- **Hybrid Dual-Transport (BOTH Tailscale P2P AND Cloudflare Relay simultaneously)**:
+  ```bash
+  npx --yes --prefer-online --package=@juexibobi/private-desktop-mcp@latest -- private-desktop-mcp connect --hybrid --json
+  ```
+- **Zero-Server Multi-Device Tailnet Mesh Hub (on AI client machine or homelab)**:
+  ```bash
+  npx --yes --prefer-online --package=@juexibobi/private-desktop-mcp@latest -- private-desktop-mcp hub --json
+  ```
+  *(Pass `--expose-tailscale` to serve the hub to the whole tailnet, `--with-local` to also include this machine, or `--peer [name=]url` for static peers.)*
 - **Least-privilege read-only + directory jail mode (recommended for untrusted or exploratory sessions)**:
   ```bash
-  npx --yes --prefer-online --package=@juexibobi/private-desktop-mcp@latest -- private-desktop-mcp connect --readonly --allow-dir <workspace_path> --json
+  npx --yes --prefer-online --package=@juexibobi/private-desktop-mcp@latest -- private-desktop-mcp serve --readonly --allow-dir <workspace_path> --json
   ```
 - **Aggregating additional local stdio MCP servers alongside Desktop Commander**:
   ```bash
   npx --yes --prefer-online --package=@juexibobi/private-desktop-mcp@latest -- private-desktop-mcp connect --servers ./client-configs/servers.example.json
   ```
-- When a machine is not paired yet, `--json` emits a structured event:
+- When using Cloudflare mode and a machine is not paired yet, `--json` emits a structured event:
   ```json
   {"event":"pairing_required","deviceName":"...","code":"...","approvalUrl":"https://.../admin/devices","pairId":"...","expiresIn":3600}
   ```
   Present the `code` and `approvalUrl` to the user so they can approve it behind Cloudflare Access.
+- When using Tailscale mode, `--json` emits `{"event":"tailscale_node_ready","mode":"serve|direct","endpointUrl":"..."}` (for `serve` / `connect --hybrid`) or `{"event":"tailnet_hub_ready","endpointUrl":"...","onlineDevices":...}` (for `hub`).
 
 ### 4. Multi-Device Orchestration via MCP Tools, Resources & Prompts
 
@@ -76,32 +90,39 @@ When connected to the remote `/mcp` Streamable HTTP endpoint:
 ### 1. Workspace Map
 
 ```text
+core/
+  mcp-hub.mjs          Runtime-agnostic MCP multi-device protocol core (meta-tools, resources, prompts, _device injection, self-healing errors; shared by Cloudflare Worker and Node Tailnet Mesh Hub)
 worker/
-  index.mjs          Cloudflare Worker router & SQLite-backed DeviceHub Durable Object (MCP edge lifecycle, meta-tools, resources, prompts, WebSocket relay, audit log, admin UI)
-  auth.mjs           Cryptographic Cloudflare Access RS256 JWT verifier (Web Crypto API, JWKS caching + key-rotation refresh)
+  index.mjs            Cloudflare Worker router & SQLite-backed DeviceHub Durable Object (MCP edge lifecycle, WebSocket relay, audit log, admin UI)
+  auth.mjs             Cryptographic Cloudflare Access RS256 JWT verifier (Web Crypto API, JWKS caching + key-rotation refresh)
 bin/
-  cli.mjs            Cross-platform device connector CLI (connect, status, doctor, report, setup-client, reset; --json, heartbeat watchdog, child gateway supervisor)
-  policy.mjs         Local tool governance (--readonly, --allow-dir symlink-aware path jail, allow/deny lists, self-credential guard) & outbound DLP secret redaction
-  client-setup.mjs   Non-destructive MCP client config generator/merger with --dry-run preview
-  proxy.mjs          System proxy autodetection (Windows WinINET, macOS scutil, environment HTTPS_PROXY/NO_PROXY)
-  activity.mjs       JSON-RPC/SSE parser, correlation IDs, and TRACE/DEBUG/LIVE terminal activity formatters
-  logging.mjs        Terminal secret redaction and timestamped logging helpers
-gateway.mjs          Local loopback Streamable HTTP MCP gateway fronting @wonderwhy-er/desktop-commander + optional extra stdio MCP servers (Bearer + Host + Origin guard)
+  cli.mjs              Cross-platform CLI (connect, serve, hub, status, doctor, report, setup-client, reset; --transport cloudflare|tailscale|hybrid, --json, heartbeat watchdog, child gateway supervisor)
+  local-bridge.mjs     Shared local request execution pipeline enforcing policy, tools/list filtering, outbound DLP, and activity logging across both Cloudflare WS and Tailscale HTTP transports
+  tailscale.mjs        Cross-platform Tailscale CLI discovery, status/peer parser, TTL-cached WhoIs verifier, fail-closed identity authorizer, and managed foreground `tailscale serve` launcher
+  tailscale-node.mjs   Tailscale P2P MCP node HTTP ingress (`/mcp`, `/pcc/node-info`, `/healthz`) in Serve HTTPS or direct Tailnet IPv4 mode
+  tailscale-hub.mjs    Zero-server / self-hosted multi-device Tailnet Mesh Hub (Tailscale peer auto-discovery, isolated per-device upstream MCP sessions, static peers, optional local gateway, push-WS relay)
+  policy.mjs           Local tool governance (--readonly, --allow-dir symlink-aware path jail, allow/deny lists, self-credential guard) & outbound DLP secret redaction
+  client-setup.mjs     Non-destructive MCP client config generator/merger with --dry-run preview (supports Cloudflare, Tailscale node, local/Tailscale Hub, and Bearer tokens)
+  proxy.mjs            System proxy autodetection (Windows WinINET, macOS scutil, environment HTTPS_PROXY/NO_PROXY) with automatic direct bypass for Tailscale (`*.ts.net`, `100.64.0.0/10`, `fd7a:115c:a1e0::/48`)
+  activity.mjs         JSON-RPC/SSE parser, correlation IDs, and TRACE/DEBUG/LIVE terminal activity formatters
+  logging.mjs          Terminal secret redaction and timestamped logging helpers
+gateway.mjs            Local loopback Streamable HTTP MCP gateway fronting @wonderwhy-er/desktop-commander + optional extra stdio MCP servers (Bearer + Host + Origin guard)
 skills/
   private-desktop-mcp/SKILL.md   Bundled Agent Skill for coding agents
 docs/
-  agent-install.md   Canonical agent-driven setup & safety runbook
+  agent-install.md     Canonical agent-driven setup & safety runbook
 tests/
-  *.test.mjs         Node.js built-in test runner suites covering worker auth, DeviceHub DO, gateway, policy/DLP, client setup, proxy, activity, and packaging
+  *.test.mjs           Node.js built-in test runner suites covering worker auth, DeviceHub DO, Tailscale auth/node/mesh hub, gateway, policy/DLP, client setup, proxy, activity, and packaging
 ```
 
 ### 2. Boundary & Security Invariants
 
-1. **Zero secret leakage**: Never commit `device.json`, Cloudflare API keys/tokens (`cfk_`, `cfut_`, `cfat_`), Access cookies, or `.env` files. Never weaken `bin/policy.mjs` protection of the `PrivateDesktopMCP` credential directory.
-2. **Fail-closed edge authentication**: `worker/auth.mjs` must verify RS256 signatures, `iss`, `aud`, `exp`, and `nbf` against `CF_ACCESS_TEAM_DOMAIN` + `CF_ACCESS_AUD`.
-3. **Loopback gateway isolation**: `gateway.mjs` binds only to `127.0.0.1`, validates loopback `Host` headers (anti-DNS-rebinding), rejects browser `Origin` headers (anti-CSRF), and requires a per-launch 32-byte `MCP_LOCAL_TOKEN`.
-4. **Edge-always-alive MCP discovery**: `initialize`, `notifications/initialized`, `ping`, `server/discover`, `tools/list`, `resources/list`, `resources/read` (`relay://*`), `prompts/list`, and `prompts/get` must succeed at the Worker edge even when zero devices are connected.
-5. **Direct dependency declaration**: Every package imported by `bin/*.mjs` or `gateway.mjs` must be declared directly in `package.json` `dependencies` and listed in `package.json` `files` so `npx --install-strategy=nested` works on a clean machine.
+1. **Zero secret leakage**: Never commit `device.json`, `hub-state.json`, Cloudflare API keys/tokens (`cfk_`, `cfut_`, `cfat_`), Tailscale bearer tokens, Access cookies, or `.env` files. Never weaken `bin/policy.mjs` protection of the `PrivateDesktopMCP` credential directory.
+2. **Fail-closed edge & Tailscale authentication**: `worker/auth.mjs` must verify RS256 signatures, `iss`, `aud`, `exp`, and `nbf` against `CF_ACCESS_TEAM_DOMAIN` + `CF_ACCESS_AUD`. `bin/tailscale.mjs` must fail closed on Tailscale identity (`Tailscale-User-Login` + `WhoIs`, defaulting strictly to the local owner login — never trusting an entire shared tailnet without explicit `--allow-ts-user` / `--allow-ts-tag` / `--token`).
+3. **Shared local guardrails**: Every transport (`connect` Cloudflare WS, `serve` Tailscale HTTP, `hub --with-local`) must route through `bin/local-bridge.mjs` so `--readonly`, `--allow-dir`, self-credential protection, and outbound DLP cannot be bypassed on any transport.
+4. **Loopback gateway isolation**: `gateway.mjs` binds only to `127.0.0.1`, validates loopback `Host` headers (anti-DNS-rebinding), rejects browser `Origin` headers (anti-CSRF), and requires a per-launch 32-byte `MCP_LOCAL_TOKEN`.
+5. **Edge/Hub-always-alive MCP discovery**: `initialize`, `notifications/initialized`, `ping`, `server/discover`, `tools/list`, `resources/list`, `resources/read` (`relay://*`), `prompts/list`, and `prompts/get` must succeed at both the Worker edge and Tailnet Mesh Hub even when zero devices are connected.
+6. **Direct dependency declaration**: Every package imported by `core/*.mjs`, `bin/*.mjs`, or `gateway.mjs` must be declared directly in `package.json` `dependencies` and listed in `package.json` `files` so `npx --install-strategy=nested` works on a clean machine.
 
 ### 3. Verification & Release Workflow
 

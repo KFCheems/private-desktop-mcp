@@ -1,6 +1,47 @@
 import { spawnSync } from "node:child_process";
 import { getProxyForUrl } from "proxy-from-env";
 
+export function normalizeIpHost(rawHost) {
+  let host = String(rawHost || "").trim().toLowerCase();
+  if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
+  if (host.startsWith("::ffff:")) host = host.slice(7);
+  return host;
+}
+
+export function isTailscaleIp(rawHost) {
+  const host = normalizeIpHost(rawHost);
+  if (!host) return false;
+  // IPv4 CGNAT range 100.64.0.0/10 (100.64.0.0 - 100.127.255.255)
+  const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const [a, b, c, d] = ipv4Match.slice(1).map(Number);
+    if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+    return a === 100 && b >= 64 && b <= 127;
+  }
+  // Tailscale IPv6 ULA prefix fd7a:115c:a1e0::/48
+  if (host.startsWith("fd7a:115c:a1e0:") && /^[0-9a-f:]+$/.test(host)) {
+    return true;
+  }
+  return false;
+}
+
+export function isTailscaleTarget(urlOrHost) {
+  const raw = String(urlOrHost || "").trim();
+  if (!raw) return false;
+  let host = raw;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
+    try {
+      host = new URL(raw).hostname;
+    } catch {
+      return false;
+    }
+  }
+  const normalized = normalizeIpHost(host).replace(/\.$/, "");
+  if (!normalized) return false;
+  if (normalized === "ts.net" || normalized.endsWith(".ts.net")) return true;
+  return isTailscaleIp(normalized);
+}
+
 const proxyEnvironmentKeys = [
   "https_proxy",
   "http_proxy",
@@ -171,6 +212,9 @@ export function resolveProxyForUrl(
     macosLookup = queryMacOsProxy
   } = {}
 ) {
+  if (isTailscaleTarget(url)) {
+    return { mode: "direct", source: "tailscale-bypass" };
+  }
   if (hasEnvironmentProxy(env)) {
     const chosen = envLookup(url);
     return chosen ? normalizeProxy(chosen, "environment") : { mode: "direct", source: "environment-bypass" };
