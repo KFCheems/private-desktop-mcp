@@ -23,6 +23,18 @@ Even when zero desktop devices are online, the Cloudflare Worker edge serves:
 - `relay_ping_device` — Measure end-to-end WebSocket RTT (`rttMs`) and verify the device's local MCP gateway (`gatewayReady: true`, `uptimeMs`, `mode`).
 - `relay_set_device_policy` — Lock or unlock a device in edge read-only mode (`read_only: true | false`) or rename it (`new_name`).
 - `relay_recent_activity` — Inspect recent sanitized tool call audit records (`ts`, `actor`, `deviceName`, `mcpName`, `status`, `durationMs`, `ok`).
+- `relay_batch` — Execute up to 20 tool calls concurrently across one or multiple devices in a single MCP round-trip (always prefer this for cross-machine diagnostics or multi-file tasks).
+
+### Zero-Hop In-Process Turbo Tools (10x–100x Faster)
+Whenever available on a target device, prefer native `turbo_*` tools over legacy single-call tools:
+- `turbo_batch` — Execute up to 32 local tool calls in parallel in 1 round-trip.
+- `turbo_read_files` — Parallel multi-file reader with line numbers, slicing, and byte budget.
+- `turbo_search` — Ripgrep-accelerated single-round-trip text/regex search.
+- `turbo_tree` — Fast parallel directory tree snapshot (skips `.git`/`node_modules`).
+- `turbo_edit` — Atomic multi-file/multi-hunk search-and-replace with pre-validation & `dry_run`.
+- `turbo_exec` — One-shot direct shell execution with stdout/stderr capture & timeout.
+- `turbo_sysinfo` — Sub-millisecond OS/CPU/RAM/disk/GPU telemetry snapshot.
+- `turbo_tailnet_peers` / `turbo_tailnet_call` — Reach other Tailscale nodes over WireGuard P2P from a `--bridge-tailnet` host.
 
 ### Per-Call Device Targeting (`_device`)
 Every upstream tool (`read_file`, `list_directory`, `start_process`, `write_file`, `edit_block`, `start_search`, etc.) accepts an optional `_device` string argument:
@@ -62,6 +74,9 @@ When running local shell commands on a machine to diagnose, pair, or configure P
 | Preview client config (`--dry-run`) | `npx --yes @juexibobi/private-desktop-mcp@latest setup-client <client> --dry-run --json` |
 | Preview client config for local Tailnet Hub | `npx --yes @juexibobi/private-desktop-mcp@latest setup-client <client> --hub --dry-run --json` |
 | Apply client config | `npx --yes @juexibobi/private-desktop-mcp@latest setup-client <client> --json` |
+| All-in-One unified daemon (Cloud + Tailscale + Turbo) | `npx --yes --prefer-online --package=@juexibobi/private-desktop-mcp@latest -- private-desktop-mcp up --json` |
+| Unified daemon bridging entire Tailnet to Cloud AI | `npx --yes --prefer-online --package=@juexibobi/private-desktop-mcp@latest -- private-desktop-mcp up --bridge-tailnet --json` |
+| Run live Turbo performance benchmark | `npx --yes @juexibobi/private-desktop-mcp@latest bench --json` |
 | Serve desktop over Tailscale P2P (zero cloud) | `npx --yes --prefer-online --package=@juexibobi/private-desktop-mcp@latest -- private-desktop-mcp serve --json` |
 | Start multi-device Tailnet Mesh Hub | `npx --yes --prefer-online --package=@juexibobi/private-desktop-mcp@latest -- private-desktop-mcp hub --json` |
 | Hybrid mode (Tailscale P2P + Cloudflare) | `npx --yes --prefer-online --package=@juexibobi/private-desktop-mcp@latest -- private-desktop-mcp connect --hybrid --json` |

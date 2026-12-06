@@ -1,0 +1,258 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { createPolicy, evaluateToolCall } from "../bin/policy.mjs";
+import { createTurboEngine } from "../bin/turbo-engine.mjs";
+import { createLocalBridge } from "../bin/local-bridge.mjs";
+
+test("TurboEngine executes parallel reads, search, tree, atomic edit, exec, sysinfo, and batch in-process", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pcc-turbo-"));
+  const subDir = path.join(tmpDir, "src");
+  const nodeMods = path.join(tmpDir, "node_modules");
+  fs.mkdirSync(subDir, { recursive: true });
+  fs.mkdirSync(nodeMods, { recursive: true });
+
+  const fileA = path.join(subDir, "alpha.js");
+  const fileB = path.join(subDir, "beta.js");
+  const secretFile = path.join(subDir, "secrets.env");
+  const ignoredFile = path.join(nodeMods, "dep.js");
+  fs.writeFileSync(fileA, "line1\nexport const ALPHA = 42;\nline3\n");
+  fs.writeFileSync(fileB, "export const BETA = 'hello';\n// FIND_ME_TOKEN\n");
+  fs.writeFileSync(secretFile, "TOKEN=ghp_1234567890abcdefghijklmnopqrstuvwxyz1234\n");
+  fs.writeFileSync(ignoredFile, "// FIND_ME_TOKEN should be skipped\n");
+
+  const policy = createPolicy({ allowDirs: [tmpDir], dlp: true });
+  const engine = createTurboEngine({ policy });
+
+  try {
+    // 1. turbo_read_files with slicing and line numbers
+    const readRes = await engine.executeTool("turbo_read_files", {
+      paths: [{ path: fileA, start_line: 2, end_line: 2 }, fileB],
+      line_numbers: true
+    });
+    assert.equal(readRes.isError, false);
+    assert.equal(readRes.structuredContent.count, 2);
+    assert.match(readRes.structuredContent.files[0].content, /^2: export const ALPHA = 42;$/);
+    assert.match(readRes.structuredContent.files[1].content, /FIND_ME_TOKEN/);
+
+    // 2. turbo_search finds matches in src/ and skips node_modules/
+    const searchRes = await engine.executeTool("turbo_search", {
+      path: tmpDir,
+      query: "FIND_ME_TOKEN"
+    });
+    assert.equal(searchRes.isError, false);
+    assert.equal(searchRes.structuredContent.matchCount, 1);
+    assert.equal(path.basename(searchRes.structuredContent.matches[0].file), "beta.js");
+
+    // 3. turbo_tree builds tree skipping node_modules
+    const treeRes = await engine.executeTool("turbo_tree", { path: tmpDir, max_depth: 3 });
+    assert.equal(treeRes.isError, false);
+    const paths = treeRes.structuredContent.entries.map((e) => e.path);
+    assert.ok(paths.includes("src/"));
+    assert.ok(paths.includes("src/alpha.js"));
+    assert.ok(!paths.some((p) => p.includes("node_modules")));
+
+    // 4. turbo_edit atomic failure leaves ALL files untouched when second hunk fails
+    const failedEdit = await engine.executeTool("turbo_edit", {
+      edits: [
+        { path: fileA, old_text: "ALPHA = 42", new_text: "ALPHA = 99" },
+        { path: fileB, old_text: "DOES_NOT_EXIST", new_text: "X" }
+      ]
+    });
+    assert.equal(failedEdit.isError, true);
+    assert.match(fs.readFileSync(fileA, "utf8"), /ALPHA = 42/); // untouched!
+
+    // 5. turbo_edit dry_run then real atomic apply across multiple files
+    const dryEdit = await engine.executeTool("turbo_edit", {
+      dry_run: true,
+      edits: [{ path: fileA, old_text: "ALPHA = 42", new_text: "ALPHA = 100" }]
+    });
+    assert.equal(dryEdit.isError, false);
+    assert.equal(dryEdit.structuredContent.dryRun, true);
+    assert.match(fs.readFileSync(fileA, "utf8"), /ALPHA = 42/);
+
+    const applied = await engine.executeTool("turbo_edit", {
+      edits: [
+        { path: fileA, old_text: "ALPHA = 42", new_text: "ALPHA = 100" },
+        { path: fileB, old_text: "BETA = 'hello'", new_text: "BETA = 'turbo'" }
+      ]
+    });
+    assert.equal(applied.isError, false);
+    assert.match(fs.readFileSync(fileA, "utf8"), /ALPHA = 100/);
+    assert.match(fs.readFileSync(fileB, "utf8"), /BETA = 'turbo'/);
+
+    // 6. turbo_exec runs one-shot command and captures stdout + exitCode
+    const execRes = await engine.executeTool("turbo_exec", {
+      command: "echo turbo-ok",
+      cwd: tmpDir
+    });
+    assert.equal(execRes.isError, false);
+    assert.equal(execRes.structuredContent.exitCode, 0);
+    assert.match(execRes.structuredContent.stdout, /turbo-ok/);
+
+    // 7. turbo_sysinfo returns instant telemetry
+    const sysRes = await engine.executeTool("turbo_sysinfo", { include_disk: false });
+    assert.equal(sysRes.isError, false);
+    assert.ok(sysRes.structuredContent.cpuCount >= 1);
+    assert.ok(sysRes.structuredContent.memoryMB.total > 0);
+
+    // 8. turbo_batch runs mixed calls in parallel in 1 round-trip
+    const batchRes = await engine.executeTool("turbo_batch", {
+      calls: [
+        { tool: "read_file", arguments: { path: fileA } },
+        { tool: "list_directory", arguments: { path: subDir } },
+        { tool: "get_file_info", arguments: { path: fileB } },
+        { tool: "turbo_sysinfo", arguments: { include_disk: false } }
+      ]
+    });
+    assert.equal(batchRes.isError, false);
+    assert.equal(batchRes.structuredContent.count, 4);
+    assert.equal(batchRes.structuredContent.okCount, 4);
+    assert.match(batchRes.structuredContent.results[0].text, /ALPHA = 100/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("LocalBridge with TurboEngine serves instant-ready calls with offline gateway and enforces readonly + DLP + allow-dir", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pcc-turbo-sec-"));
+  const allowedFile = path.join(tmpDir, "ok.txt");
+  const secretFile = path.join(tmpDir, "leak.txt");
+  const outsideFile = path.join(os.tmpdir(), `outside-${Date.now()}.txt`);
+  fs.writeFileSync(allowedFile, "hello from turbo");
+  fs.writeFileSync(secretFile, "aws=AKIAIOSFODNN7EXAMPLE\n");
+  fs.writeFileSync(outsideFile, "forbidden");
+
+  const policy = createPolicy({ readonly: true, allowDirs: [tmpDir], dlp: true });
+  const turboEngine = createTurboEngine({ policy });
+  let gatewayFetchCount = 0;
+
+  const bridge = createLocalBridge({
+    localBaseUrl: "http://127.0.0.1:1/mcp",
+    localGatewayToken: "tok".repeat(22),
+    policy,
+    isGatewayHealthy: () => false, // gateway offline / warming up!
+    turboEngine,
+    log: () => {},
+    fetcher: async () => {
+      gatewayFetchCount++;
+      throw new Error("Should not hit offline gateway");
+    }
+  });
+
+  try {
+    // 1. Instant-ready initialize & tools/list succeed while gateway is offline
+    const initRes = await bridge.forwardRequest({
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } })
+    });
+    assert.equal(initRes.status, 200);
+    assert.equal(initRes.turbo, true);
+
+    const listRes = await bridge.forwardRequest({
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" })
+    });
+    const toolNames = JSON.parse(listRes.body).result.tools.map((t) => t.name);
+    assert.ok(toolNames.includes("turbo_read_files"));
+    assert.ok(toolNames.includes("turbo_batch"));
+    assert.ok(!toolNames.includes("turbo_exec")); // hidden in --readonly!
+    assert.ok(!toolNames.includes("turbo_edit")); // hidden in --readonly!
+
+    // 2. Zero-hop read_file works with offline gateway
+    const readRes = await bridge.forwardRequest({
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "read_file", arguments: { path: allowedFile } } })
+    });
+    assert.equal(readRes.status, 200);
+    assert.equal(readRes.turbo, true);
+    assert.equal(JSON.parse(readRes.body).result.content[0].text, "hello from turbo");
+
+    // 3. Outbound DLP redacts secrets from turbo_read_files (both text & structuredContent!)
+    const dlpRes = await bridge.forwardRequest({
+      body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "turbo_read_files", arguments: { paths: [secretFile] } } })
+    });
+    assert.ok(dlpRes.redactedCount >= 1);
+    assert.doesNotMatch(dlpRes.body, /AKIAIOSFODNN7EXAMPLE/);
+    assert.match(dlpRes.body, /\[REDACTED_BY_PCC_DLP\]/);
+
+    // 4. --allow-dir blocks reading outsideFile via turbo_read_files object syntax
+    const escapedRes = await bridge.forwardRequest({
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: { name: "turbo_read_files", arguments: { paths: [{ path: outsideFile, start_line: 1 }] } }
+      })
+    });
+    assert.equal(escapedRes.blocked, true);
+
+    // 5. turbo_batch CANNOT bypass --readonly by smuggling turbo_exec or write_file
+    const smuggled = await bridge.forwardRequest({
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 6,
+        method: "tools/call",
+        params: {
+          name: "turbo_batch",
+          arguments: {
+            calls: [
+              { tool: "read_file", arguments: { path: allowedFile } },
+              { tool: "turbo_exec", arguments: { command: "echo pwned" } }
+            ]
+          }
+        }
+      })
+    });
+    assert.equal(smuggled.blocked, true);
+    assert.match(JSON.parse(smuggled.body).result.content[0].text, /turbo_batch\[1\]/);
+
+    // 6. Nested turbo_batch is rejected by policy
+    const nested = evaluateToolCall(
+      {
+        method: "tools/call",
+        params: {
+          name: "turbo_batch",
+          arguments: { calls: [{ tool: "turbo_batch", arguments: { calls: [] } }] }
+        }
+      },
+      policy
+    );
+    assert.equal(nested.allowed, false);
+
+    // 7. Read-only turbo_batch IS permitted in --readonly mode
+    const roBatch = await bridge.forwardRequest({
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 7,
+        method: "tools/call",
+        params: {
+          name: "turbo_batch",
+          arguments: {
+            calls: [
+              { tool: "read_file", arguments: { path: allowedFile } },
+              { tool: "turbo_sysinfo", arguments: { include_disk: false } }
+            ]
+          }
+        }
+      })
+    });
+    assert.equal(roBatch.blocked, false);
+    assert.equal(JSON.parse(roBatch.body).result.structuredContent.okCount, 2);
+    assert.equal(gatewayFetchCount, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    try {
+      fs.unlinkSync(outsideFile);
+    } catch {}
+  }
+});
+
+test("CLI bench --json emits structured Turbo benchmark metrics", () => {
+  const res = spawnSync(process.execPath, ["bin/cli.mjs", "bench", "--json"], { encoding: "utf8" });
+  assert.equal(res.status, 0, res.stderr);
+  const parsed = JSON.parse(res.stdout);
+  assert.equal(parsed.ok, true);
+  assert.ok(parsed.benchmarks.singleReadSpeedup > 1);
+  assert.ok(parsed.benchmarks.multiFile24Speedup > 1);
+});

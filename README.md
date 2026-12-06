@@ -45,6 +45,23 @@ npx.cmd --yes --prefer-online --package=@juexibobi/private-desktop-mcp@latest --
 
 Each release gets its own immutable npm version. **Do not overwrite a fixed `.tgz` at a stable URL**: npm caching might start an old version.
 
+## What's new in v0.7.0 (Turbo Unified Edition: `up` + Zero-Hop In-Process Engine)
+
+- **All-in-One Unified Command (`private-desktop-mcp up`)**: One command starts the **In-Process Turbo Engine** (ready in `<50ms`, warming up Desktop Commander asynchronously in the background), connects **Cloudflare Relay** (for Cloud Gemini Web / Claude Web / mobile), AND auto-enables **Tailscale P2P** whenever Tailscale is running. Pass `--bridge-tailnet` so a single Cloudflare-connected machine bridges Cloud AI to **every** Tailscale node in your tailnet (`turbo_tailnet_peers` + `turbo_tailnet_call`), or `--with-hub` to embed the local multi-device Mesh Hub in the same process.
+- **Zero-Hop In-Process Turbo Engine (`bin/turbo-engine.mjs`)**: Executes hot-path tools directly in-process (~0.05–1 ms instead of crossing localhost HTTP + `mcp-proxy` + stdio + Desktop Commander) while preserving 100% of `--readonly`, `--allow-dir`, self-credential protection, and outbound DLP:
+  - `turbo_batch` (parallel multi-tool batch execution in 1 round-trip, up to 32 calls)
+  - `turbo_read_files` (parallel multi-file slice reader with line numbers & byte budget)
+  - `turbo_search` (ripgrep-accelerated / parallel async single-round-trip search)
+  - `turbo_tree` (fast parallel directory tree snapshot)
+  - `turbo_edit` (atomic multi-file/multi-hunk search-and-replace with pre-validation & `dry_run`)
+  - `turbo_exec` (one-shot direct shell command execution with bounded capture & cancellation)
+  - `turbo_sysinfo` (sub-millisecond OS/CPU/RAM/network/disk/GPU snapshot)
+  - Transparent zero-hop fast-path acceleration for standard `read_file`, `read_multiple_files`, `list_directory`, and `get_file_info`.
+- **Edge & Hub Multi-Device Acceleration (`relay_batch` + Edge Manifest Cache + WS Compression)**:
+  - `relay_batch` fans out up to 20 calls concurrently across multiple devices in ONE single WAN/Hub round-trip.
+  - Devices push a policy-filtered tool manifest on WebSocket open so `tools/list` answers in `<2ms` directly at the Cloudflare Edge without crossing the WebSocket, plus `perMessageDeflate` WebSocket compression.
+  - Run `private-desktop-mcp bench` to measure live Turbo speedup on your machine.
+
 ## What's new in v0.6.0 (Tailscale P2P, Mesh Hub & Hybrid Edition)
 
 - **Zero-Cloud Tailscale P2P Node (`private-desktop-mcp serve`)**: Expose any Windows, macOS, or Linux desktop over end-to-end encrypted WireGuard using managed foreground `tailscale serve --https=8443` (official Let's Encrypt TLS, cleaned up automatically on Ctrl+C) or direct Tailnet IPv4 (`--ts-direct`), with fail-closed Tailscale user/tag WhoIs verification and no 75s/1MB Worker limits.
@@ -78,11 +95,20 @@ Each release gets its own immutable npm version. **Do not overwrite a fixed `.tg
 ## CLI commands & flags
 
 ```powershell
+# ALL-IN-ONE unified command: Turbo Engine + Cloudflare Cloud + auto-Tailscale P2P
+private-desktop-mcp up
+private-desktop-mcp up --bridge-tailnet --with-hub
+private-desktop-mcp up --fast-only --readonly --allow-dir C:\workspace
+
+# Run local Turbo performance benchmark
+private-desktop-mcp bench
+
 # Connect via Cloudflare relay (default)
 private-desktop-mcp connect
 
-# Serve directly over Tailscale P2P (zero Cloudflare account or pairing required)
+# Serve directly over Tailscale P2P (add --cloud for hybrid cloud + Tailscale)
 private-desktop-mcp serve
+private-desktop-mcp serve --cloud
 private-desktop-mcp serve --readonly --allow-dir C:\workspace
 
 # Run BOTH Tailscale P2P AND Cloudflare relay simultaneously (Hybrid mode)

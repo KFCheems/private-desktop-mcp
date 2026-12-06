@@ -16,7 +16,13 @@ export const READONLY_TOOLS = new Set([
   "get_config",
   "get_usage_stats",
   "get_recent_tool_calls",
-  "get_prompts"
+  "get_prompts",
+  "turbo_read_files",
+  "turbo_search",
+  "turbo_sysinfo",
+  "turbo_tree",
+  "turbo_tailnet_peers",
+  "turbo_batch"
 ]);
 
 const PATH_ARG_KEYS = [
@@ -92,7 +98,16 @@ function extractPathArgs(args) {
       for (const item of val) {
         if (typeof item === "string" && item.trim()) {
           paths.push({ key, value: item.trim() });
+        } else if (item && typeof item === "object" && typeof item.path === "string" && item.path.trim()) {
+          paths.push({ key: `${key}[].path`, value: item.path.trim() });
         }
+      }
+    }
+  }
+  if (Array.isArray(args.edits)) {
+    for (const edit of args.edits) {
+      if (edit && typeof edit === "object" && typeof edit.path === "string" && edit.path.trim()) {
+        paths.push({ key: "edits[].path", value: edit.path.trim() });
       }
     }
   }
@@ -131,7 +146,7 @@ export function isToolAllowedByName(toolName, policy, annotations = null) {
   return true;
 }
 
-export function evaluateToolCall(rpc, policy, { platform = process.platform } = {}) {
+export function evaluateToolCall(rpc, policy, { platform = process.platform, _depth = 0 } = {}) {
   if (!rpc || rpc.method !== "tools/call") return { allowed: true };
   const toolName = typeof rpc.params?.name === "string" ? rpc.params.name : "";
   const args = rpc.params?.arguments && typeof rpc.params.arguments === "object" ? rpc.params.arguments : {};
@@ -142,6 +157,45 @@ export function evaluateToolCall(rpc, policy, { platform = process.platform } = 
   if (!isToolAllowedByName(toolName, policy, annotations)) {
     const modeReason = policy.readonly ? "connector is running in --readonly mode" : "tool is disallowed by local policy";
     return { allowed: false, reason: `Blocked locally: "${toolName}" is not permitted (${modeReason}).` };
+  }
+
+  // Enforce every sub-call inside turbo_batch against the exact same policy (no bypass via batching!)
+  if (toolName === "turbo_batch") {
+    if (_depth > 0) {
+      return { allowed: false, reason: "Blocked locally: nested turbo_batch calls are forbidden." };
+    }
+    if (Array.isArray(args.calls)) {
+      if (args.calls.length > 32) {
+        return { allowed: false, reason: "Blocked locally: turbo_batch exceeds maximum of 32 sub-calls." };
+      }
+      for (let i = 0; i < args.calls.length; i++) {
+        const sub = args.calls[i];
+        const subTool = typeof sub?.tool === "string" ? sub.tool : typeof sub?.name === "string" ? sub.name : "";
+        const subArgs = sub?.arguments && typeof sub.arguments === "object" ? sub.arguments : {};
+        const subVerdict = evaluateToolCall(
+          { method: "tools/call", params: { name: subTool, arguments: subArgs } },
+          policy,
+          { platform, _depth: _depth + 1 }
+        );
+        if (!subVerdict.allowed) {
+          return {
+            allowed: false,
+            reason: `Blocked locally in turbo_batch[${i}] (${subTool || "unknown"}): ${subVerdict.reason}`
+          };
+        }
+      }
+    }
+  }
+
+  // Enforce bridged Tailnet call target tool against local readonly policy too
+  if (toolName === "turbo_tailnet_call") {
+    const targetTool = typeof args.tool === "string" ? args.tool : "";
+    if (policy.readonly && !READONLY_TOOLS.has(targetTool)) {
+      return {
+        allowed: false,
+        reason: `Blocked locally: bridged call "${targetTool}" is not permitted in --readonly mode.`
+      };
+    }
   }
 
   const candidatePaths = extractPathArgs(args);

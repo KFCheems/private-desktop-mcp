@@ -32,7 +32,12 @@ Follow the preview-before-confirm contract in [docs/agent-install.md](docs/agent
 
 ### 3. Starting & Pairing a Device Connector (Cloudflare, Tailscale P2P, or Hybrid)
 
-- **Cloudflare Relay (default full mode)**:
+- **All-in-One Unified Mode (`up` — recommended default: Turbo Engine + Cloudflare + auto-Tailscale P2P)**:
+  ```bash
+  npx --yes --prefer-online --package=@juexibobi/private-desktop-mcp@latest -- private-desktop-mcp up --json
+  ```
+  *(Add `--bridge-tailnet` so Cloud AI can also call other Tailscale nodes via `turbo_tailnet_peers` / `turbo_tailnet_call`, `--with-hub` to embed the local Mesh Hub, or `--fast-only` for <30ms Turbo-only mode without Desktop Commander.)*
+- **Cloudflare Relay (legacy connect mode)**:
   ```bash
   npx --yes --prefer-online --package=@juexibobi/private-desktop-mcp@latest -- private-desktop-mcp connect --json
   ```
@@ -78,6 +83,9 @@ When connected to the remote `/mcp` Streamable HTTP endpoint:
   - `relay_ping_device`: Measure WebSocket RTT and verify local `gateway.mjs` health.
   - `relay_set_device_policy`: Lock/unlock a device to read-only mode at the Cloudflare edge (`read_only: true|false`) or rename it (`new_name`).
   - `relay_recent_activity`: Inspect sanitized audit entries (timestamps, actor, device, tool name, HTTP status, duration).
+  - `relay_batch`: Fan out up to 20 tool calls concurrently across one or multiple connected devices in a single MCP round-trip.
+- **Zero-Hop In-Process Turbo Tools** (prefer these over legacy single-call tools for 10x–100x faster execution):
+  - `turbo_batch`, `turbo_read_files`, `turbo_search`, `turbo_tree`, `turbo_edit`, `turbo_exec`, `turbo_sysinfo`, plus opt-in `--bridge-tailnet` tools `turbo_tailnet_peers` and `turbo_tailnet_call`.
 - **Per-Call Device Targeting (`_device`)**:
   - Every upstream tool schema includes an optional `_device` string property. Pass `_device: "<device_name_or_id>"` on any tool call (e.g., `read_file`, `list_directory`, `start_process`) to route that single call to a specific machine without changing the global selection.
 - **Self-Healing Tool Errors**:
@@ -96,8 +104,9 @@ worker/
   index.mjs            Cloudflare Worker router & SQLite-backed DeviceHub Durable Object (MCP edge lifecycle, WebSocket relay, audit log, admin UI)
   auth.mjs             Cryptographic Cloudflare Access RS256 JWT verifier (Web Crypto API, JWKS caching + key-rotation refresh)
 bin/
-  cli.mjs              Cross-platform CLI (connect, serve, hub, status, doctor, report, setup-client, reset; --transport cloudflare|tailscale|hybrid, --json, heartbeat watchdog, child gateway supervisor)
-  local-bridge.mjs     Shared local request execution pipeline enforcing policy, tools/list filtering, outbound DLP, and activity logging across both Cloudflare WS and Tailscale HTTP transports
+  cli.mjs              Cross-platform CLI (up, connect, serve, hub, bench, status, doctor, report, setup-client, reset; --transport cloudflare|tailscale|hybrid, --bridge-tailnet, --with-hub, --fast-only, --json)
+  turbo-engine.mjs     Zero-hop in-process native MCP engine (`turbo_batch`, `turbo_read_files`, `turbo_search`, `turbo_tree`, `turbo_edit`, `turbo_exec`, `turbo_sysinfo`, fast-path `read_file`/`list_directory`/`get_file_info`, optional Cloud-to-Tailnet bridge)
+  local-bridge.mjs     Shared local request execution pipeline enforcing policy, Turbo fast-path, instant-ready lifecycle, tools/list filtering, edge manifest generation, outbound DLP, and activity logging across all transports
   tailscale.mjs        Cross-platform Tailscale CLI discovery, status/peer parser, TTL-cached WhoIs verifier, fail-closed identity authorizer, and managed foreground `tailscale serve` launcher
   tailscale-node.mjs   Tailscale P2P MCP node HTTP ingress (`/mcp`, `/pcc/node-info`, `/healthz`) in Serve HTTPS or direct Tailnet IPv4 mode
   tailscale-hub.mjs    Zero-server / self-hosted multi-device Tailnet Mesh Hub (Tailscale peer auto-discovery, isolated per-device upstream MCP sessions, static peers, optional local gateway, push-WS relay)

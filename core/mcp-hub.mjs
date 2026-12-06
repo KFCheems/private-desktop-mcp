@@ -16,8 +16,34 @@ export const READONLY_UPSTREAM_TOOLS = new Set([
   "get_config",
   "get_usage_stats",
   "get_recent_tool_calls",
-  "get_prompts"
+  "get_prompts",
+  "turbo_read_files",
+  "turbo_search",
+  "turbo_sysinfo",
+  "turbo_tree",
+  "turbo_tailnet_peers",
+  "turbo_batch"
 ]);
+
+export function isCallPermittedUnderReadOnlyLock(mcpName, args = {}, depth = 0) {
+  if (!mcpName) return false;
+  if (mcpName === "turbo_batch") {
+    if (depth > 0) return false;
+    const calls = Array.isArray(args?.calls) ? args.calls : null;
+    if (!calls || calls.length === 0 || calls.length > 32) return false;
+    return calls.every((sub) => {
+      const subTool = typeof sub?.tool === "string" ? sub.tool : typeof sub?.name === "string" ? sub.name : "";
+      if (!subTool || subTool === "turbo_batch") return false;
+      return isCallPermittedUnderReadOnlyLock(subTool, sub?.arguments || {}, depth + 1);
+    });
+  }
+  if (mcpName === "turbo_tailnet_call") {
+    if (depth > 0) return false;
+    const targetTool = typeof args?.tool === "string" ? args.tool : "";
+    return isCallPermittedUnderReadOnlyLock(targetTool, args?.arguments || {}, depth + 1);
+  }
+  return READONLY_UPSTREAM_TOOLS.has(mcpName);
+}
 
 export const RELAY_META_TOOLS = [
   {
@@ -83,6 +109,33 @@ export const RELAY_META_TOOLS = [
       additionalProperties: false
     },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+  },
+  {
+    name: "relay_batch",
+    description:
+      "Execute up to 20 tool calls concurrently across one or multiple connected desktop devices in ONE single MCP round-trip (eliminates sequential WAN latency for multi-file and cross-machine tasks).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        calls: {
+          type: "array",
+          minItems: 1,
+          maxItems: 20,
+          items: {
+            type: "object",
+            properties: {
+              tool: { type: "string", description: "Tool name to execute" },
+              arguments: { type: "object", description: "Arguments object for the tool" },
+              device: { type: "string", description: "Optional target device ID or name (overrides selected device)" }
+            },
+            required: ["tool"]
+          }
+        }
+      },
+      required: ["calls"],
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }
   }
 ];
 
@@ -184,7 +237,7 @@ export function jsonRpcResult(id, payload, isError = false) {
 
 export function buildRelayInstructions(
   devices = [],
-  { version = "0.6.0", hubLabel = "Private Desktop MCP Relay", extraHint = "" } = {}
+  { version = "0.7.0", hubLabel = "Private Desktop MCP Relay", extraHint = "" } = {}
 ) {
   const online = devices.filter((d) => d.online);
   const selected = devices.find((d) => d.selected);
@@ -203,7 +256,7 @@ export function buildRelayInstructions(
     `[${hubLabel} v${version}] ` +
     `Devices (${online.length}/${devices.length} online): ${deviceSummary}. ` +
     (selected ? `Active target: ${selected.name} (${selected.id}). ` : "") +
-    "Multi-device controls: call `relay_list_devices` to inspect machines, `relay_select_device` to switch active target, `relay_ping_device` to test latency, `relay_set_device_policy` to toggle read-only locks, or pass `_device: \"<device_name_or_id>\"` on any tool call to target a specific machine without changing global selection. " +
+    "Multi-device controls: call `relay_list_devices` to inspect machines, `relay_select_device` to switch active target, `relay_ping_device` to test latency, `relay_set_device_policy` to toggle read-only locks, `relay_batch` to fan out parallel calls across devices in 1 round-trip, or pass `_device: \"<device_name_or_id>\"` on any tool call. Prefer `turbo_*` tools (`turbo_batch`, `turbo_read_files`, `turbo_search`, `turbo_tree`, `turbo_edit`, `turbo_exec`, `turbo_sysinfo`) when available for 10x-100x faster execution. " +
     "Resources `relay://devices`, `relay://status`, and `relay://audit` are always available." +
     (extraHint ? ` ${extraHint}` : "")
   );
@@ -354,7 +407,7 @@ export function resolveDeviceFromList(devices = [], query = "") {
 export function buildEdgeInitializePayload(
   rpc,
   devices = [],
-  { serverName = "private-desktop-mcp-relay", version = "0.6.0", hubLabel = "Private Desktop MCP Relay", extraHint = "" } = {}
+  { serverName = "private-desktop-mcp-relay", version = "0.7.0", hubLabel = "Private Desktop MCP Relay", extraHint = "" } = {}
 ) {
   const requestedVersion = rpc?.params?.protocolVersion;
   const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVersion)

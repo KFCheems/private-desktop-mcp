@@ -116,7 +116,7 @@ export async function startTailscaleNodeServer({
   localBridge,
   deviceName = "Desktop",
   nodeId = "",
-  cliVersion = "0.6.0",
+  cliVersion = "0.7.0",
   policyMode = "FULL",
   isGatewayHealthy = () => true,
   preferDirect = false,

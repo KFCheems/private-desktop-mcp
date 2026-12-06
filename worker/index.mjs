@@ -3,6 +3,7 @@ import {
   HUB_PROTOCOL_VERSION,
   SUPPORTED_PROTOCOL_VERSIONS,
   READONLY_UPSTREAM_TOOLS,
+  isCallPermittedUnderReadOnlyLock,
   RELAY_META_TOOLS,
   RELAY_META_NAMES,
   RELAY_RESOURCES,
@@ -24,7 +25,7 @@ import {
   buildSelfHealingDeviceErrorPayload
 } from "../core/mcp-hub.mjs";
 
-export const WORKER_VERSION = "0.6.0";
+export const WORKER_VERSION = "0.7.0";
 export { SUPPORTED_PROTOCOL_VERSIONS, RELAY_META_TOOLS, RELAY_RESOURCES, RELAY_PROMPTS };
 
 const DEFAULT_SHARED_HOSTS = ["private-desktop-device-relay.ljx2043979076.workers.dev"];
@@ -151,6 +152,7 @@ export class DeviceHub {
     this.env = env;
     this.inflight = new Map();
     this.pings = new Map();
+    this.toolManifests = new Map();
     this.auditInitialized = false;
     this.auditFallback = [];
 
@@ -313,7 +315,9 @@ export class DeviceHub {
             "agent-native-discovery",
             "mcp-resources",
             "mcp-prompts",
-            "self-healing-errors"
+            "self-healing-errors",
+            "relay-batch",
+            "edge-tool-cache"
           ]
         });
       }
@@ -673,7 +677,7 @@ export class DeviceHub {
     });
   }
 
-  async handleMetaToolCall(rpc, actor) {
+  async handleMetaToolCall(rpc, actor, req = null) {
     const started = Date.now();
     const name = rpc.params?.name;
     const args = rpc.params?.arguments && typeof rpc.params.arguments === "object" ? rpc.params.arguments : {};
@@ -785,6 +789,87 @@ export class DeviceHub {
       const entries = this.listAudit(args.limit ?? 20);
       this.recordAudit({ actor, mcpMethod: "tools/call", mcpName: name, status: 200, durationMs: Date.now() - started, ok: true });
       return jsonRpcResult(rpc.id, { count: entries.length, entries });
+    }
+
+    if (name === "relay_batch") {
+      const calls = Array.isArray(args.calls) ? args.calls : [];
+      if (calls.length === 0 || calls.length > 20) {
+        return jsonRpcResult(rpc.id, { error: "relay_batch requires 1 to 20 calls" }, true);
+      }
+      const baseOrigin = req ? new URL(req.url).origin : "https://private-desktop-device-relay.ljx2043979076.workers.dev";
+      const results = await Promise.all(
+        calls.map(async (sub, index) => {
+          const subStart = Date.now();
+          const subTool = String(sub?.tool || "").trim();
+          const subDevice = typeof sub?.device === "string" ? sub.device.trim() : "";
+          const subArgs = sub?.arguments && typeof sub.arguments === "object" ? { ...sub.arguments } : {};
+          if (!subTool || subTool === "relay_batch") {
+            return { index, tool: subTool, device: subDevice || null, ok: false, error: "Invalid or nested relay_batch tool", elapsedMs: Date.now() - subStart };
+          }
+          if (subDevice && !Object.hasOwn(subArgs, "_device")) subArgs._device = subDevice;
+          const subHeaders = new Headers({
+            "content-type": "application/json",
+            accept: "application/json",
+            "x-pcc-actor": actor,
+            "x-pcc-verified": req?.headers?.get("x-pcc-verified") || "0"
+          });
+          if (req?.headers?.get("mcp-session-id")) subHeaders.set("mcp-session-id", req.headers.get("mcp-session-id"));
+          if (req?.headers?.get("mcp-protocol-version")) subHeaders.set("mcp-protocol-version", req.headers.get("mcp-protocol-version"));
+          const subReq = new Request(`${baseOrigin}/mcp`, {
+            method: "POST",
+            headers: subHeaders,
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: `batch-${index}-${crypto.randomUUID()}`,
+              method: "tools/call",
+              params: { name: subTool, arguments: subArgs }
+            }),
+            ...(req?.signal ? { signal: req.signal } : {})
+          });
+          try {
+            const subRes = await this.proxy(subReq);
+            const rawText = await subRes.text();
+            let parsed = null;
+            try {
+              parsed = JSON.parse(rawText);
+            } catch {}
+            const isErr = !subRes.ok || Boolean(parsed?.error) || Boolean(parsed?.result?.isError);
+            return {
+              index,
+              tool: subTool,
+              device: subDevice || null,
+              ok: !isErr,
+              status: subRes.status,
+              elapsedMs: Date.now() - subStart,
+              ...(parsed?.result?.structuredContent !== undefined
+                ? { structuredContent: parsed.result.structuredContent }
+                : { text: parsed?.result?.content?.[0]?.text || parsed?.error?.message || rawText.slice(0, 4000) })
+            };
+          } catch (err) {
+            return { index, tool: subTool, device: subDevice || null, ok: false, error: String(err?.message || err), elapsedMs: Date.now() - subStart };
+          }
+        })
+      );
+      const okCount = results.filter((r) => r.ok).length;
+      this.recordAudit({
+        actor,
+        mcpMethod: "tools/call",
+        mcpName: name,
+        status: 200,
+        durationMs: Date.now() - started,
+        ok: okCount > 0 || results.length === 0
+      });
+      return jsonRpcResult(
+        rpc.id,
+        {
+          count: results.length,
+          okCount,
+          errorCount: results.length - okCount,
+          elapsedMs: Date.now() - started,
+          results
+        },
+        okCount === 0 && results.length > 0
+      );
     }
 
     return jsonRpcResult(rpc.id, { error: "Unknown relay tool" }, true);
@@ -902,7 +987,7 @@ export class DeviceHub {
 
     // 1. Handle built-in relay management meta-tools, relay:// resources, and relay prompts directly at the edge
     if (mcpMethod === "tools/call" && RELAY_META_NAMES.has(mcpName)) {
-      return this.handleMetaToolCall(rpc, actor);
+      return this.handleMetaToolCall(rpc, actor, req);
     }
     if (mcpMethod === "resources/read" && String(rpc?.params?.uri || "").startsWith("relay://")) {
       const res = await this.handleRelayResourceRead(rpc, actor, verified);
@@ -1007,10 +1092,26 @@ export class DeviceHub {
     const deviceName = storedDevice?.name || online.get(id)?.meta?.name || "";
 
     // 4. Edge read-only lock check before crossing WebSocket
-    if (storedDevice?.readOnly && mcpMethod === "tools/call" && !READONLY_UPSTREAM_TOOLS.has(mcpName)) {
+    const callArgs = rpc?.params?.arguments && typeof rpc.params.arguments === "object" ? rpc.params.arguments : {};
+    if (storedDevice?.readOnly && mcpMethod === "tools/call" && !isCallPermittedUnderReadOnlyLock(mcpName, callArgs)) {
       const msg = `Blocked by relay: device "${deviceName || id}" is locked in read-only mode (call relay_set_device_policy or toggle at /admin/devices).`;
       this.recordAudit({ actor, deviceId: id, deviceName, mcpMethod, mcpName, status: 403, durationMs: Date.now() - started, ok: false, error: "Device read-only lock" });
       return jsonRpcResult(rpc?.id ?? null, msg, true);
+    }
+
+    // 4b. Edge-cached tools/list fast path (<2ms without crossing WebSocket when device pushed manifest)
+    if (mcpMethod === "tools/list" && this.toolManifests.has(id) && req.headers.get("x-no-cache") !== "1") {
+      const cachedTools = this.toolManifests.get(id).tools;
+      const filteredTools = storedDevice?.readOnly
+        ? cachedTools.filter((t) => READONLY_UPSTREAM_TOOLS.has(t?.name))
+        : cachedTools;
+      const rawBody = JSON.stringify({ jsonrpc: "2.0", id: rpc?.id ?? null, result: { tools: filteredTools } });
+      const mergedBody = injectMetaToolsIntoBody(rawBody, "application/json");
+      this.recordAudit({ actor, deviceId: id, deviceName, mcpMethod, mcpName: "tools/list(cached)", status: 200, durationMs: Date.now() - started, ok: true });
+      return new Response(mergedBody, {
+        status: 200,
+        headers: { "content-type": "application/json", "cache-control": "no-store", "x-pcc-edge-cache": "HIT" }
+      });
     }
 
     const ws = online.get(id).ws;
@@ -1128,6 +1229,16 @@ export class DeviceHub {
       } catch {}
       return;
     }
+    if (d?.kind === "manifest" && Array.isArray(d.tools)) {
+      const meta = ws.deserializeAttachment?.();
+      if (meta?.deviceId) {
+        const sanitizedTools = d.tools
+          .filter((t) => t && typeof t === "object" && typeof t.name === "string" && t.name.length > 0 && t.name.length <= 128)
+          .slice(0, 250);
+        this.toolManifests.set(meta.deviceId, { tools: sanitizedTools, updatedAt: Date.now() });
+      }
+      return;
+    }
     if (d?.kind === "pong" && d.id && this.pings.has(d.id)) {
       const slot = this.pings.get(d.id);
       if (slot.ws === ws) {
@@ -1155,6 +1266,7 @@ export class DeviceHub {
   async webSocketClose(ws) {
     const meta = ws.deserializeAttachment?.();
     if (meta?.deviceId) {
+      this.toolManifests.delete(meta.deviceId);
       try {
         const stored = await this.ctx.storage.get("device:" + meta.deviceId);
         if (stored) {

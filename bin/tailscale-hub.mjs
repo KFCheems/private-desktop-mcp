@@ -8,6 +8,7 @@ import {
   HUB_PROTOCOL_VERSION,
   SUPPORTED_PROTOCOL_VERSIONS,
   READONLY_UPSTREAM_TOOLS,
+  isCallPermittedUnderReadOnlyLock,
   RELAY_META_TOOLS,
   RELAY_META_NAMES,
   RELAY_RESOURCES,
@@ -161,7 +162,7 @@ async function runWithConcurrency(items, limit, worker) {
  */
 export class TailnetMeshHub {
   constructor({
-    version = "0.6.0",
+    version = "0.7.0",
     statePath = "",
     staticPeers = [],
     localDevice = null,
@@ -219,6 +220,7 @@ export class TailnetMeshHub {
     // Live discovered HTTP mesh devices & per-device upstream MCP sessions
     this.discoveredDevices = new Map(); // deviceId -> device record with endpointBase/mcpUrl/nodeInfoUrl
     this.upstreamSessions = new Map(); // deviceId -> { sessionId, protocolVersion }
+    this.toolManifests = new Map(); // deviceId -> { tools, expiresAt }
     this.lastDiscoveryAt = 0;
     this.discoveryPromise = null;
     this.lastTailscaleStatus = null;
@@ -847,7 +849,7 @@ export class TailnetMeshHub {
     });
   }
 
-  async handleMetaToolCall(rpc, actor) {
+  async handleMetaToolCall(rpc, actor, signal = null) {
     const started = Date.now();
     const name = rpc.params?.name;
     const args = rpc.params?.arguments && typeof rpc.params.arguments === "object" ? rpc.params.arguments : {};
@@ -979,6 +981,77 @@ export class TailnetMeshHub {
       return jsonRpcPayload(rpc.id, { count: entries.length, entries });
     }
 
+    if (name === "relay_batch") {
+      const calls = Array.isArray(args.calls) ? args.calls : [];
+      if (calls.length === 0 || calls.length > 20) {
+        return jsonRpcPayload(rpc.id, { error: "relay_batch requires 1 to 20 calls" }, true);
+      }
+      const results = await Promise.all(
+        calls.map(async (sub, index) => {
+          const subStart = Date.now();
+          const subTool = String(sub?.tool || "").trim();
+          const subDevice = typeof sub?.device === "string" ? sub.device.trim() : "";
+          const subArgs = sub?.arguments && typeof sub.arguments === "object" ? { ...sub.arguments } : {};
+          if (!subTool || subTool === "relay_batch") {
+            return { index, tool: subTool, device: subDevice || null, ok: false, error: "Invalid or nested relay_batch tool", elapsedMs: Date.now() - subStart };
+          }
+          if (subDevice && !Object.hasOwn(subArgs, "_device")) subArgs._device = subDevice;
+          try {
+            const subRes = await this.handleMcpRequest({
+              method: "POST",
+              headers: { "content-type": "application/json", accept: "application/json" },
+              body: JSON.stringify({
+                jsonrpc: "2.0",
+                id: `hub-batch-${index}-${crypto.randomUUID()}`,
+                method: "tools/call",
+                params: { name: subTool, arguments: subArgs }
+              }),
+              actor,
+              signal
+            });
+            let parsed = null;
+            try {
+              parsed = JSON.parse(subRes.body || "{}");
+            } catch {}
+            const isErr = (subRes.status || 500) >= 400 || Boolean(parsed?.error) || Boolean(parsed?.result?.isError);
+            return {
+              index,
+              tool: subTool,
+              device: subDevice || null,
+              ok: !isErr,
+              status: subRes.status || 200,
+              elapsedMs: Date.now() - subStart,
+              ...(parsed?.result?.structuredContent !== undefined
+                ? { structuredContent: parsed.result.structuredContent }
+                : { text: parsed?.result?.content?.[0]?.text || parsed?.error?.message || String(subRes.body || "").slice(0, 4000) })
+            };
+          } catch (err) {
+            return { index, tool: subTool, device: subDevice || null, ok: false, error: String(err?.message || err), elapsedMs: Date.now() - subStart };
+          }
+        })
+      );
+      const okCount = results.filter((r) => r.ok).length;
+      this.recordAudit({
+        actor,
+        mcpMethod: "tools/call",
+        mcpName: name,
+        status: 200,
+        durationMs: Date.now() - started,
+        ok: okCount > 0 || results.length === 0
+      });
+      return jsonRpcPayload(
+        rpc.id,
+        {
+          count: results.length,
+          okCount,
+          errorCount: results.length - okCount,
+          elapsedMs: Date.now() - started,
+          results
+        },
+        okCount === 0 && results.length > 0
+      );
+    }
+
     return jsonRpcPayload(rpc.id, { error: "Unknown relay tool" }, true);
   }
 
@@ -1074,7 +1147,7 @@ export class TailnetMeshHub {
 
     // 1. Built-in Hub meta-tools, resources, prompts
     if (mcpMethod === "tools/call" && RELAY_META_NAMES.has(mcpName)) {
-      const payload = await this.handleMetaToolCall(rpc, actor);
+      const payload = await this.handleMetaToolCall(rpc, actor, signal);
       return { status: 200, headers: { "content-type": "application/json" }, body: JSON.stringify(payload) };
     }
     if (mcpMethod === "resources/read" && String(rpc?.params?.uri || "").startsWith("relay://")) {
@@ -1226,10 +1299,27 @@ export class TailnetMeshHub {
     }
 
     // 4. Hub-level read-only lock check before crossing the network
-    if (targetDevice.readOnly && mcpMethod === "tools/call" && !READONLY_UPSTREAM_TOOLS.has(mcpName)) {
+    const callArgs = rpc?.params?.arguments && typeof rpc.params.arguments === "object" ? rpc.params.arguments : {};
+    if (targetDevice.readOnly && mcpMethod === "tools/call" && !isCallPermittedUnderReadOnlyLock(mcpName, callArgs)) {
       const msg = `Blocked by Tailnet Hub: device "${targetDevice.name}" is locked in read-only mode (call relay_set_device_policy to unlock).`;
       this.recordAudit({ actor, deviceId: targetDevice.id, deviceName: targetDevice.name, mcpMethod, mcpName, status: 403, durationMs: Date.now() - started, ok: false, error: "Device read-only lock" });
       return { status: 200, headers: { "content-type": "application/json" }, body: JSON.stringify(jsonRpcPayload(rpc?.id ?? null, msg, true)) };
+    }
+
+    // 4b. Cached tools/list fast path (<1ms without probing peer over network)
+    if (mcpMethod === "tools/list" && headers["x-no-cache"] !== "1") {
+      const cached = this.toolManifests.get(targetDevice.id);
+      if (cached && cached.expiresAt > Date.now()) {
+        const filtered = targetDevice.readOnly
+          ? cached.tools.filter((t) => READONLY_UPSTREAM_TOOLS.has(t?.name))
+          : cached.tools;
+        const merged = injectMetaToolsIntoBody(
+          JSON.stringify({ jsonrpc: "2.0", id: rpc?.id ?? null, result: { tools: filtered } }),
+          "application/json"
+        );
+        this.recordAudit({ actor, deviceId: targetDevice.id, deviceName: targetDevice.name, mcpMethod, mcpName: "tools/list(cached)", status: 200, durationMs: Date.now() - started, ok: true });
+        return { status: 200, headers: { "content-type": "application/json", "x-pcc-hub-cache": "HIT" }, body: merged };
+      }
     }
 
     // 5. Route to the target device via its active transport (local, Tailscale HTTP, or WS relay)
@@ -1265,6 +1355,15 @@ export class TailnetMeshHub {
     const resContentType = res.headers?.["content-type"] || "";
     if (responseBody && res.status >= 200 && res.status < 300) {
       if (mcpMethod === "tools/list") {
+        try {
+          const parsedTools = JSON.parse(responseBody);
+          if (Array.isArray(parsedTools?.result?.tools)) {
+            this.toolManifests.set(targetDevice.id, {
+              tools: parsedTools.result.tools.slice(0, 250),
+              expiresAt: Date.now() + 60000
+            });
+          }
+        } catch {}
         responseBody = injectMetaToolsIntoBody(responseBody, resContentType);
       } else if (mcpMethod === "initialize" || mcpMethod === "server/discover") {
         responseBody = enrichInitializeBody(responseBody, resContentType, devices, hubMeta);
@@ -1400,6 +1499,13 @@ export class TailnetMeshHub {
         } catch {}
         return;
       }
+      if (d?.kind === "manifest" && Array.isArray(d.tools)) {
+        const sanitizedTools = d.tools
+          .filter((t) => t && typeof t === "object" && typeof t.name === "string" && t.name.length > 0 && t.name.length <= 128)
+          .slice(0, 250);
+        this.toolManifests.set(device.id, { tools: sanitizedTools, expiresAt: Date.now() + 300000 });
+        return;
+      }
       if (d?.kind === "pong" && d.id && this.wsPings.has(d.id)) {
         const slot = this.wsPings.get(d.id);
         if (slot.ws === ws) {
@@ -1425,6 +1531,7 @@ export class TailnetMeshHub {
     });
 
     const onDisconnect = () => {
+      this.toolManifests.delete(device.id);
       const current = this.wsConnections.get(device.id);
       if (current?.ws === ws) this.wsConnections.delete(device.id);
       for (const [reqId, p] of this.wsInflight) {

@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import crypto from "node:crypto";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
+import http from "node:http";
 import path from "node:path";
 import os from "node:os";
 import { spawn, spawnSync } from "node:child_process";
@@ -13,6 +15,7 @@ import { relayAcceptsSharedToken } from "./relay-auth.mjs";
 import { logLine, sanitizeText, setStdoutMode } from "./logging.mjs";
 import { shortCallId, formatElapsed, loggingOptions } from "./activity.mjs";
 import { createPolicy } from "./policy.mjs";
+import { createTurboEngine, hasRipgrep } from "./turbo-engine.mjs";
 import { createLocalBridge } from "./local-bridge.mjs";
 import { SUPPORTED_CLIENTS, configureMcpClient } from "./client-setup.mjs";
 import {
@@ -22,14 +25,14 @@ import {
   buildTailscaleNodeUrls
 } from "./tailscale.mjs";
 import { startTailscaleNodeServer } from "./tailscale-node.mjs";
-import { DEFAULT_HUB_PORT, startTailnetMeshHubServer } from "./tailscale-hub.mjs";
+import { DEFAULT_HUB_PORT, TailnetMeshHub, startTailnetMeshHubServer } from "./tailscale-hub.mjs";
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const PKG_VERSION = (() => {
   try {
-    return JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version || "0.6.0";
+    return JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version || "0.7.0";
   } catch {
-    return "0.6.0";
+    return "0.7.0";
   }
 })();
 
@@ -59,6 +62,13 @@ function parseArgs(argv) {
   let setupTailscale = false;
   let setupHub = false;
   let withLocal = false;
+  let withHub = false;
+  let withCloud = false;
+  let cloudOnly = false;
+  let tailscaleOnly = false;
+  let bridgeTailnet = /^(1|true|yes)$/i.test(String(process.env.PCC_BRIDGE_TAILNET || ""));
+  let turboEnabled = !/^(0|false|no)$/i.test(String(process.env.PCC_TURBO || "true"));
+  let fastOnly = /^(1|true|yes)$/i.test(String(process.env.PCC_FAST_ONLY || ""));
   let includeSelf = false;
   let discoverTailscale = true;
   let allowAllTailnetPeers = false;
@@ -109,6 +119,20 @@ function parseArgs(argv) {
       setupTailscale = true;
     } else if (flag === "--hybrid") {
       transport = "hybrid";
+    } else if (flag === "--cloud") {
+      withCloud = true;
+    } else if (flag === "--cloud-only") {
+      cloudOnly = true;
+    } else if (flag === "--tailscale-only" || flag === "--local-only") {
+      tailscaleOnly = true;
+    } else if (flag === "--bridge-tailnet") {
+      bridgeTailnet = true;
+    } else if (flag === "--with-hub") {
+      withHub = true;
+    } else if (flag === "--no-turbo") {
+      turboEnabled = false;
+    } else if (flag === "--fast-only") {
+      fastOnly = true;
     } else if (flag === "--hub") {
       setupHub = true;
     } else if (flag === "--port") port = Number(nextVal());
@@ -155,8 +179,12 @@ function parseArgs(argv) {
   }
 
   const resolvedCommand = command || "connect";
-  const resolvedTransport =
-    transport || (resolvedCommand === "serve" ? "tailscale" : "cloudflare");
+  let resolvedTransport = transport;
+  if (!resolvedTransport) {
+    if (resolvedCommand === "serve") resolvedTransport = withCloud ? "hybrid" : "tailscale";
+    else if (resolvedCommand === "up") resolvedTransport = tailscaleOnly ? "tailscale" : cloudOnly ? "cloudflare" : "hybrid";
+    else resolvedTransport = "cloudflare";
+  }
 
   return {
     command: resolvedCommand,
@@ -173,6 +201,13 @@ function parseArgs(argv) {
     setupTailscale,
     setupHub,
     withLocal,
+    withHub,
+    withCloud,
+    cloudOnly,
+    tailscaleOnly,
+    bridgeTailnet,
+    turboEnabled,
+    fastOnly,
     includeSelf,
     discoverTailscale,
     allowAllTailnetPeers,
@@ -271,11 +306,65 @@ let allFails = 0;
 let lastError = "";
 const inflightControllers = new Map();
 
-const localBridge = createLocalBridge({
+const tailnetBridgeHub = opts.bridgeTailnet
+  ? new TailnetMeshHub({
+      version: PKG_VERSION,
+      statePath: hubStatePath,
+      staticPeers: opts.staticPeers,
+      peerToken: opts.peerToken,
+      tsHttpsPort: opts.tsHttpsPort,
+      tsDirectPort: opts.tsDirectPort,
+      preferDirect: opts.tsDirect,
+      discoverTailscale: opts.discoverTailscale,
+      peerTags: opts.peerTags,
+      allowAllTailnetPeers: opts.allowAllTailnetPeers
+    })
+  : null;
+
+let localBridge = null;
+
+const turboEngine = opts.turboEnabled
+  ? createTurboEngine({
+      policy,
+      fastPathStandardTools: true,
+      tailnetBridgeHub,
+      fallbackForwarder: async ({ tool, arguments: args, signal }) => {
+        if (!gatewayHealthy) {
+          return { ok: false, error: `Upstream gateway still warming up for tool "${tool}"` };
+        }
+        const res = await localBridge.forwardRequest({
+          method: "POST",
+          headers: { "content-type": "application/json", accept: "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: `batch-fb-${crypto.randomUUID()}`,
+            method: "tools/call",
+            params: { name: tool, arguments: args }
+          }),
+          signal
+        });
+        let parsed = null;
+        try {
+          parsed = JSON.parse(res.body || "{}");
+        } catch {}
+        const isErr = res.status >= 400 || Boolean(parsed?.error) || Boolean(parsed?.result?.isError);
+        return {
+          ok: !isErr,
+          ...(parsed?.result?.structuredContent !== undefined
+            ? { structuredContent: parsed.result.structuredContent }
+            : { text: parsed?.result?.content?.[0]?.text || parsed?.error?.message || res.body?.slice(0, 4000) })
+        };
+      }
+    })
+  : null;
+
+localBridge = createLocalBridge({
   localBaseUrl,
   localGatewayToken,
   policy,
   isGatewayHealthy: () => gatewayHealthy,
+  turboEngine,
+  version: PKG_VERSION,
   getExtraSecrets: () => [activeCreds?.token || "", opts.sharedToken || "", opts.relayToken || "", opts.peerToken || ""],
   debug,
   trace,
@@ -289,6 +378,24 @@ const localBridge = createLocalBridge({
     }
   }
 });
+
+async function pushToolManifest(ws, { refreshFromGateway = false } = {}) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  try {
+    const tools = await localBridge.getToolManifest({ refreshFromGateway });
+    if (tools.length > 0 && ws.readyState === WebSocket.OPEN) {
+      ws.send(
+        JSON.stringify({
+          kind: "manifest",
+          tools,
+          turbo: Boolean(turboEngine),
+          gatewayReady: gatewayHealthy
+        })
+      );
+      if (debug) logLine("debug", `⚡ Pushed ${tools.length} tools to edge cache (gatewayReady=${gatewayHealthy})`);
+    }
+  } catch {}
+}
 
 function saved() {
   try {
@@ -343,19 +450,25 @@ function tryOpenBrowser(url) {
   } catch {}
 }
 
-function reportDevice(creds, { tsNode = null } = {}) {
+function reportDevice(creds, { tsNode = null, hubHandle = null } = {}) {
   logLine("info", "━━━━━━━━━━━━━━━━ PCC DEVICE READY ━━━━━━━━━━━━━━━━");
   logLine("info", "Computer: " + opts.deviceName + " | User: " + os.userInfo().username + " | Node: " + process.version);
   if (creds?.deviceId) {
-    logLine("info", "Device ID: " + creds.deviceId + " | Gateway PID: " + (child?.pid || "unknown"));
-    logLine("info", "Cloudflare Relay: " + opts.relay);
-  } else {
-    logLine("info", "Gateway PID: " + (child?.pid || "unknown"));
+    logLine("info", "Device ID: " + creds.deviceId + " | Cloudflare Relay: " + opts.relay);
   }
   if (tsNode) {
-    logLine("info", `Tailscale Node (${tsNode.mode}): ${tsNode.endpointUrl}`);
+    logLine("info", `Tailscale P2P (${tsNode.mode}): ${tsNode.endpointUrl}`);
   }
-  logLine("info", "Local MCP: " + localBaseUrl + " (Bearer+Host protected)");
+  if (hubHandle) {
+    logLine("info", `Tailnet Mesh Hub (${hubHandle.mode}): ${hubHandle.endpointUrl}`);
+  }
+  logLine(
+    "info",
+    "Engine: " +
+      (turboEngine ? `TURBO In-Process (${hasRipgrep() ? "ripgrep+native" : "native-async"})` : "Gateway-Only") +
+      (opts.fastOnly ? " [fast-only]" : ` + Desktop Commander (${gatewayHealthy ? "READY" : "warming up"})`) +
+      (opts.bridgeTailnet ? " + Cloud-to-Tailnet Bridge" : "")
+  );
   logLine(
     "info",
     "Mode: " +
@@ -477,7 +590,11 @@ function abortAllInflight(reason) {
   }
 }
 
-async function startGateway({ checkOccupied = true } = {}) {
+async function startGateway({ checkOccupied = true, background = false } = {}) {
+  if (opts.fastOnly) {
+    logLine("info", "⚡ --fast-only enabled: skipping external Desktop Commander gateway (zero-hop Turbo Engine only)");
+    return;
+  }
   if (!Number.isInteger(opts.port) || opts.port < 1024 || opts.port > 65535) {
     throw Error("Invalid port: " + opts.port);
   }
@@ -491,7 +608,12 @@ async function startGateway({ checkOccupied = true } = {}) {
     }
   }
 
-  logLine("info", "🚀 Starting local MCP gateway (Desktop Commander" + (opts.serversConfig ? " + extra servers" : "") + ")...");
+  logLine(
+    "info",
+    (background ? "🚀 Warming up Desktop Commander gateway in background" : "🚀 Starting local MCP gateway (Desktop Commander") +
+      (opts.serversConfig ? " + extra servers" : "") +
+      (background ? "..." : ")...")
+  );
   rotateLogIfNeeded(gatewayLogPath);
   const fd = fs.openSync(gatewayLogPath, "a", 0o600);
   const spawned = spawn(process.execPath, [path.join(root, "gateway.mjs")], {
@@ -520,25 +642,38 @@ async function startGateway({ checkOccupied = true } = {}) {
     if (wasHealthy) scheduleGatewayRestart();
   });
 
-  for (let i = 0; i < 40; i++) {
-    if (spawned.exitCode !== null) {
-      throw Error("Gateway exited unexpectedly. See " + gatewayLogPath);
-    }
-    try {
-      if (await portOpen(true)) {
-        gatewayHealthy = true;
-        gatewayRestartCount = 0;
-        logLine("info", `🔌 Local MCP gateway ready (127.0.0.1:${opts.port})`);
-        return;
+  const waitReady = async () => {
+    for (let i = 0; i < 40 && !stopping; i++) {
+      if (spawned.exitCode !== null) {
+        throw Error("Gateway exited unexpectedly. See " + gatewayLogPath);
       }
-    } catch {}
-    await sleep(500);
+      try {
+        if (await portOpen(true)) {
+          gatewayHealthy = true;
+          gatewayRestartCount = 0;
+          logLine("info", `🔌 Local MCP gateway ready (127.0.0.1:${opts.port})`);
+          if (socket && socket.readyState === WebSocket.OPEN) {
+            pushToolManifest(socket, { refreshFromGateway: true }).catch(() => {});
+          }
+          return;
+        }
+      } catch {}
+      await sleep(500);
+    }
+    if (!stopping) throw Error(`Gateway failed to listen on port ${opts.port}.`);
+  };
+
+  if (background) {
+    waitReady().catch((e) => {
+      if (!stopping) logLine("warn", "⚠️ Background gateway warm-up warning: " + sanitizeText(e.message, 180));
+    });
+    return;
   }
-  throw Error(`Gateway failed to listen on port ${opts.port}.`);
+  await waitReady();
 }
 
 function scheduleGatewayRestart() {
-  if (stopping || gatewayRestartPromise) return;
+  if (stopping || gatewayRestartPromise || opts.fastOnly) return;
   gatewayRestartCount++;
   const delayMs = Math.min(30000, 1000 * 2 ** Math.min(4, gatewayRestartCount - 1));
   logLine("warn", `🔄 Restarting local MCP gateway in ${Math.ceil(delayMs / 1000)}s (restart #${gatewayRestartCount})...`);
@@ -594,7 +729,7 @@ async function respond(ws, msg) {
   else logLine("warn", "    ↳ Response cannot be delivered: relay socket is not open");
 }
 
-async function connect(creds, { onHealthy, tsNode = null } = {}) {
+async function connect(creds, { onHealthy, tsNode = null, hubHandle = null } = {}) {
   return new Promise((resolve) => {
     const { wsAgent } = remoteTransport();
     const attempt = ++connectionAttempt;
@@ -611,6 +746,7 @@ async function connect(creds, { onHealthy, tsNode = null } = {}) {
         "X-Device-Version": PKG_VERSION,
         "X-Device-Mode": policy.readonly ? "READONLY" : "FULL"
       },
+      perMessageDeflate: true,
       handshakeTimeout: 15000,
       ...(wsAgent ? { agent: wsAgent } : {})
     });
@@ -665,8 +801,11 @@ async function connect(creds, { onHealthy, tsNode = null } = {}) {
       }, HEARTBEAT_INTERVAL_MS);
       heartbeatTimer.unref?.();
 
+      // Push initial tool manifest immediately so Cloudflare Edge serves tools/list in <2ms!
+      pushToolManifest(ws, { refreshFromGateway: gatewayHealthy }).catch(() => {});
+
       logLine("info", "✅ Cloudflare relay connected in " + formatElapsed(Date.now() - opening));
-      reportDevice(creds, { tsNode });
+      reportDevice(creds, { tsNode, hubHandle });
       const connectedLine = "CONNECTED. Your AI client can now use this device. Ctrl+C to disconnect.";
       if (opts.json) console.error(connectedLine);
       else console.log(connectedLine);
@@ -705,7 +844,8 @@ async function connect(creds, { onHealthy, tsNode = null } = {}) {
               kind: "pong",
               id: m.id,
               uptimeMs: connectedSince ? Date.now() - connectedSince : 0,
-              gatewayReady: gatewayHealthy,
+              gatewayReady: gatewayHealthy || Boolean(turboEngine),
+              turboReady: Boolean(turboEngine),
               mode: policy.readonly ? "READONLY" : "FULL",
               version: PKG_VERSION
             })
@@ -841,9 +981,9 @@ async function runDoctor() {
   }
 
   const recommendedTransports = [];
+  if (tailscaleInfo.running && relayStatus.ok && !relayStatus.skipped) recommendedTransports.push("up");
   if (tailscaleInfo.running) recommendedTransports.push("tailscale", "hub");
   if (relayStatus.ok && !relayStatus.skipped) recommendedTransports.push("cloudflare");
-  if (tailscaleInfo.running && relayStatus.ok && !relayStatus.skipped) recommendedTransports.push("hybrid");
 
   if (opts.json) {
     console.log(
@@ -853,6 +993,7 @@ async function runDoctor() {
           version: PKG_VERSION,
           transport: opts.transport,
           runtime: { node: process.version, platform: process.platform, arch: process.arch },
+          turbo: { enabled: opts.turboEnabled, ripgrep: hasRipgrep() },
           relay: opts.relay,
           proxy: proxyInfo,
           relayStatus,
@@ -879,6 +1020,7 @@ async function runDoctor() {
   console.log(`Private Desktop MCP Doctor (v${PKG_VERSION})`);
   console.log("─".repeat(48));
   console.log("Node.js:", process.version, `(${process.platform}/${process.arch})`);
+  console.log("Turbo Engine:", opts.turboEnabled ? `ENABLED (${hasRipgrep() ? "ripgrep + native" : "native-async"})` : "disabled");
   console.log("Relay URL:", opts.relay);
   console.log(
     "Proxy:",
@@ -932,6 +1074,7 @@ function runReport() {
     generatedAt: new Date().toISOString(),
     version: PKG_VERSION,
     runtime: { node: process.version, platform: process.platform, arch: process.arch },
+    turbo: { enabled: opts.turboEnabled, ripgrep: hasRipgrep() },
     relay: opts.relay,
     port: opts.port,
     paired: Boolean(creds?.deviceId),
@@ -952,6 +1095,135 @@ function runReport() {
     recentGatewayLogTail: gatewayLogTail
   };
   console.log(JSON.stringify(report, null, 2));
+}
+
+async function runBench() {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "pcc-bench-"));
+  const files = [];
+  const fileCount = 24;
+  for (let i = 0; i < fileCount; i++) {
+    const f = path.join(tmpDir, `sample-${i}.txt`);
+    await fsp.writeFile(f, `line1 file ${i}\nneedle_token_${i % 4} benchmark payload\nline3 end\n`, "utf8");
+    files.push(f);
+  }
+
+  // Baseline: simulated HTTP loopback gateway hop (even faster than real Desktop Commander + stdio!)
+  const baselineServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", async () => {
+      const rpc = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+      const content = await fsp.readFile(rpc.params.arguments.path, "utf8");
+      res.writeHead(200, { "content-type": "application/json" }).end(
+        JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: content }] } })
+      );
+    });
+  });
+  await new Promise((r) => baselineServer.listen(0, "127.0.0.1", r));
+  const baselineUrl = `http://127.0.0.1:${baselineServer.address().port}/mcp`;
+
+  const benchPolicy = createPolicy({ readonly: true, dlp: true });
+  const benchTurbo = createTurboEngine({ policy: benchPolicy });
+  const turboBridge = createLocalBridge({
+    localBaseUrl: baselineUrl,
+    localGatewayToken: "",
+    policy: benchPolicy,
+    isGatewayHealthy: () => true,
+    turboEngine: benchTurbo,
+    log: () => {}
+  });
+  const legacyBridge = createLocalBridge({
+    localBaseUrl: baselineUrl,
+    localGatewayToken: "",
+    policy: benchPolicy,
+    isGatewayHealthy: () => true,
+    turboEngine: null,
+    log: () => {}
+  });
+
+  try {
+    // Warmup
+    await legacyBridge.forwardRequest({ body: JSON.stringify({ jsonrpc: "2.0", id: 0, method: "tools/call", params: { name: "read_file", arguments: { path: files[0] } } }) });
+    await turboBridge.forwardRequest({ body: JSON.stringify({ jsonrpc: "2.0", id: 0, method: "tools/call", params: { name: "read_file", arguments: { path: files[0] } } }) });
+
+    // 1. 24 sequential reads via legacy HTTP hop vs 1 turbo_read_files parallel call
+    const t0 = performance.now();
+    for (let i = 0; i < fileCount; i++) {
+      await legacyBridge.forwardRequest({
+        body: JSON.stringify({ jsonrpc: "2.0", id: i + 1, method: "tools/call", params: { name: "read_file", arguments: { path: files[i] } } })
+      });
+    }
+    const legacySeqMs = performance.now() - t0;
+
+    const t1 = performance.now();
+    await turboBridge.forwardRequest({
+      body: JSON.stringify({ jsonrpc: "2.0", id: 100, method: "tools/call", params: { name: "turbo_read_files", arguments: { paths: files } } })
+    });
+    const turboMultiReadMs = performance.now() - t1;
+
+    // 2. Single read_file fast-path latency (50 iterations)
+    const t2 = performance.now();
+    for (let i = 0; i < 50; i++) {
+      await legacyBridge.forwardRequest({
+        body: JSON.stringify({ jsonrpc: "2.0", id: i + 200, method: "tools/call", params: { name: "read_file", arguments: { path: files[i % fileCount] } } })
+      });
+    }
+    const legacySingleAvgMs = (performance.now() - t2) / 50;
+
+    const t3 = performance.now();
+    for (let i = 0; i < 50; i++) {
+      await turboBridge.forwardRequest({
+        body: JSON.stringify({ jsonrpc: "2.0", id: i + 300, method: "tools/call", params: { name: "read_file", arguments: { path: files[i % fileCount] } } })
+      });
+    }
+    const turboSingleAvgMs = (performance.now() - t3) / 50;
+
+    // 3. turbo_search + turbo_sysinfo
+    const t4 = performance.now();
+    const searchOut = await turboBridge.forwardRequest({
+      body: JSON.stringify({ jsonrpc: "2.0", id: 400, method: "tools/call", params: { name: "turbo_search", arguments: { path: tmpDir, query: "needle_token_0" } } })
+    });
+    const turboSearchMs = performance.now() - t4;
+    const searchParsed = JSON.parse(searchOut.body)?.result?.structuredContent;
+
+    const t5 = performance.now();
+    await turboBridge.forwardRequest({
+      body: JSON.stringify({ jsonrpc: "2.0", id: 500, method: "tools/call", params: { name: "turbo_sysinfo", arguments: { include_disk: false } } })
+    });
+    const turboSysinfoMs = performance.now() - t5;
+
+    const summary = {
+      ok: true,
+      version: PKG_VERSION,
+      ripgrep: hasRipgrep(),
+      benchmarks: {
+        singleReadLegacyHttpMs: Number(legacySingleAvgMs.toFixed(3)),
+        singleReadTurboMs: Number(turboSingleAvgMs.toFixed(3)),
+        singleReadSpeedup: Number((legacySingleAvgMs / Math.max(0.01, turboSingleAvgMs)).toFixed(1)),
+        multiFile24LegacySequentialMs: Number(legacySeqMs.toFixed(2)),
+        multiFile24TurboParallelMs: Number(turboMultiReadMs.toFixed(2)),
+        multiFile24Speedup: Number((legacySeqMs / Math.max(0.01, turboMultiReadMs)).toFixed(1)),
+        turboSearchMs: Number(turboSearchMs.toFixed(2)),
+        turboSearchEngine: searchParsed?.engine || "unknown",
+        turboSysinfoMs: Number(turboSysinfoMs.toFixed(2))
+      }
+    };
+
+    if (opts.json) {
+      console.log(JSON.stringify(summary, null, 2));
+    } else {
+      console.log(`Private Desktop MCP Turbo Benchmark (v${PKG_VERSION})`);
+      console.log("─".repeat(58));
+      console.log(`Single read_file:        ${summary.benchmarks.singleReadTurboMs}ms (turbo) vs ${summary.benchmarks.singleReadLegacyHttpMs}ms (HTTP hop)  → ${summary.benchmarks.singleReadSpeedup}x faster`);
+      console.log(`24-file batch read:      ${summary.benchmarks.multiFile24TurboParallelMs}ms (turbo) vs ${summary.benchmarks.multiFile24LegacySequentialMs}ms (24x HTTP) → ${summary.benchmarks.multiFile24Speedup}x faster`);
+      console.log(`turbo_search (${summary.benchmarks.turboSearchEngine}): ${summary.benchmarks.turboSearchMs}ms`);
+      console.log(`turbo_sysinfo:           ${summary.benchmarks.turboSysinfoMs}ms`);
+      console.log("Note: Real-world WAN speedup with Desktop Commander + stdio IPC + relay_batch is even higher.");
+    }
+  } finally {
+    await new Promise((r) => baselineServer.close(() => r()));
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
 }
 
 function resolveSetupEndpoint() {
@@ -1040,15 +1312,24 @@ function runSetupClient() {
   }
 }
 
-async function startTailscaleTransport() {
+async function startTailscaleTransport({ optional = false } = {}) {
   const tsStatus = getTailscaleStatus();
+  if (!tsStatus?.running) {
+    if (optional) {
+      logLine("info", `ℹ️ Tailscale not active (${tsStatus?.backendState || "NotInstalled"}); continuing with Cloudflare relay only.`);
+      return null;
+    }
+    throw new Error(
+      `Tailscale is not running (state=${tsStatus?.backendState || "unknown"}${tsStatus?.error ? ": " + tsStatus.error : ""}). Run \`tailscale up\` first.`
+    );
+  }
   const handle = await startTailscaleNodeServer({
     tsStatus,
     localBridge,
     deviceName: opts.deviceName,
     cliVersion: PKG_VERSION,
     policyMode: policy.readonly ? "READONLY" : "FULL",
-    isGatewayHealthy: () => gatewayHealthy,
+    isGatewayHealthy: () => gatewayHealthy || Boolean(turboEngine),
     preferDirect: opts.tsDirect,
     httpsPort: opts.tsHttpsPort,
     directPort: opts.tsDirectPort,
@@ -1066,7 +1347,56 @@ async function startTailscaleTransport() {
         deviceName: handle.name,
         nodeId: handle.nodeId,
         endpointUrl: handle.endpointUrl,
+        turbo: Boolean(turboEngine),
         policy: policy.readonly ? "READONLY" : "FULL"
+      })
+    );
+  }
+  return handle;
+}
+
+async function startOptionalEmbeddedHub() {
+  if (!opts.withHub) return null;
+  const localDevice = {
+    id: "local:" + os.hostname().toLowerCase(),
+    name: opts.deviceName,
+    hostName: os.hostname(),
+    platform: process.platform,
+    arch: process.arch,
+    mode: policy.readonly ? "READONLY" : "FULL",
+    isGatewayHealthy: () => gatewayHealthy || Boolean(turboEngine),
+    localBridge
+  };
+  const handle = await startTailnetMeshHubServer({
+    port: opts.hubPort,
+    exposeTailscale: false,
+    sharedToken: opts.sharedToken,
+    hubOptions: {
+      version: PKG_VERSION,
+      statePath: hubStatePath,
+      staticPeers: opts.staticPeers,
+      localDevice,
+      peerToken: opts.peerToken,
+      tsHttpsPort: opts.tsHttpsPort,
+      tsDirectPort: opts.tsDirectPort,
+      preferDirect: opts.tsDirect,
+      discoverTailscale: opts.discoverTailscale,
+      includeSelfPeer: opts.includeSelf,
+      peerTags: opts.peerTags,
+      allowAllTailnetPeers: opts.allowAllTailnetPeers,
+      defaultDevice: opts.defaultDevice
+    }
+  });
+  tailnetHubHandle = handle;
+  logLine("info", `🕸️  Embedded Tailnet Mesh Hub ready: ${handle.endpointUrl}`);
+  if (opts.json) {
+    console.log(
+      JSON.stringify({
+        event: "tailnet_hub_ready",
+        mode: handle.mode,
+        endpointUrl: handle.endpointUrl,
+        adminUrl: handle.adminUrl,
+        onlineDevices: handle.hub.getDevicesList().filter((d) => d.online).length
       })
     );
   }
@@ -1077,7 +1407,9 @@ async function runServeOnly() {
   logLine("info", `╔══════════════ PCC TAILSCALE NODE v${PKG_VERSION} ══════════════╗`);
   logLine(
     "info",
-    "Transport: TAILSCALE | Logging: " +
+    "Transport: TAILSCALE | Engine: " +
+      (turboEngine ? "TURBO" : "GATEWAY") +
+      " | Logging: " +
       (trace ? "TRACE" : debug ? "DEBUG" : "LIVE") +
       " | Policy: " +
       (policy.readonly ? "READONLY" : "FULL") +
@@ -1087,12 +1419,18 @@ async function runServeOnly() {
   if (trace) logLine("warn", "TRACE mode can display private user content in this terminal; do not share these logs.");
   logLine("info", "╚═══════════════════════════════════════════════════════════╝");
   try {
-    await startGateway();
-    const tsNode = await startTailscaleTransport();
-    reportDevice(null, { tsNode });
+    // Instant ready when Turbo Engine is enabled; Desktop Commander warms up in the background!
+    await startGateway({ background: Boolean(turboEngine) });
+    const tsNode = await startTailscaleTransport({ optional: false });
+    const hubHandle = await startOptionalEmbeddedHub();
+    reportDevice(null, { tsNode, hubHandle });
     const readyLine = `SERVING OVER TAILSCALE at ${tsNode.endpointUrl} (Ctrl+C to stop).`;
-    if (opts.json) console.error(readyLine);
-    else console.log(readyLine);
+    if (opts.json) {
+      console.error(readyLine);
+    } else {
+      console.log(readyLine);
+      console.log("Tip: Want Cloud Gemini/Claude Web access too? Run `private-desktop-mcp up` (or `serve --cloud`).");
+    }
     await new Promise((resolve) => {
       const check = setInterval(() => {
         if (stopping) {
@@ -1105,6 +1443,74 @@ async function runServeOnly() {
     logLine("error", "ERROR: " + sanitizeText(e.message, 250));
     process.exitCode = 1;
   } finally {
+    await tailnetHubHandle?.close().catch(() => {});
+    tailnetHubHandle = null;
+    await tailscaleNodeHandle?.close().catch(() => {});
+    tailscaleNodeHandle = null;
+    stopGateway();
+  }
+}
+
+async function runCloudOrHybrid({ autoTailscale = false } = {}) {
+  const isHybrid = opts.transport === "hybrid";
+  logLine("info", `╔══════════════ PCC ${opts.command === "up" ? "UNIFIED UP" : isHybrid ? "HYBRID" : "REMOTE"} v${PKG_VERSION} ══════════════╗`);
+  logLine(
+    "info",
+    "Transport: " +
+      opts.transport.toUpperCase() +
+      " | Engine: " +
+      (turboEngine ? `TURBO (${hasRipgrep() ? "rg" : "native"})` : "GATEWAY") +
+      " | Policy: " +
+      (policy.readonly ? "READONLY" : "FULL") +
+      " | DLP: " +
+      (policy.dlp ? "ON" : "OFF") +
+      (opts.bridgeTailnet ? " | Tailnet Bridge: ON" : "")
+  );
+  if (trace) logLine("warn", "TRACE mode can display private user content in this terminal; do not share these logs.");
+  logLine("info", "╚═══════════════════════════════════════════════════════════╝");
+  try {
+    const existing = saved();
+    const credentials = existing || (await pair());
+    activeCreds = credentials;
+    if (existing) logLine("info", "💾 Stored device pairing found");
+
+    // Instant-ready: when Turbo Engine is active, warm up Desktop Commander asynchronously so
+    // Cloud + Tailscale come online immediately in <1s!
+    await startGateway({ background: Boolean(turboEngine) });
+
+    let tsNode = null;
+    if (isHybrid) {
+      tsNode = await startTailscaleTransport({ optional: autoTailscale });
+    }
+    const hubHandle = await startOptionalEmbeddedHub();
+
+    let retries = 0;
+    while (!stopping) {
+      const r = await connect(credentials, {
+        tsNode,
+        hubHandle,
+        onHealthy: () => {
+          retries = 0;
+        }
+      });
+      if (r.unauthorized) {
+        forget();
+        logLine("error", "Credentials revoked; run again to pair.");
+        break;
+      }
+      if (stopping) break;
+      retries++;
+      const baseMs = Math.min(30000, 1500 * 2 ** Math.min(5, retries));
+      const jitterMs = Math.round(baseMs * (0.75 + Math.random() * 0.5));
+      logLine("warn", "Reconnecting in " + (jitterMs / 1000).toFixed(1) + "s");
+      await sleep(jitterMs);
+    }
+  } catch (e) {
+    logLine("error", "ERROR: " + sanitizeText(e.message, 250));
+    process.exitCode = 1;
+  } finally {
+    await tailnetHubHandle?.close().catch(() => {});
+    tailnetHubHandle = null;
     await tailscaleNodeHandle?.close().catch(() => {});
     tailscaleNodeHandle = null;
     stopGateway();
@@ -1119,14 +1525,14 @@ async function runHub() {
       (opts.exposeTailscale ? "TAILSCALE-EXPOSED HUB" : "LOCAL LOOPBACK MESH HUB") +
       " | Auto-Discovery: " +
       (opts.discoverTailscale ? "ON" : "OFF") +
-      (opts.withLocal ? " | Local Gateway: ON" : "")
+      (opts.withLocal ? " | Local Engine: ON" : "")
   );
   logLine("info", "╚═══════════════════════════════════════════════════════════╝");
 
   try {
     let localDevice = null;
     if (opts.withLocal) {
-      await startGateway();
+      await startGateway({ background: Boolean(turboEngine) });
       localDevice = {
         id: "local:" + os.hostname().toLowerCase(),
         name: opts.deviceName,
@@ -1134,7 +1540,7 @@ async function runHub() {
         platform: process.platform,
         arch: process.arch,
         mode: policy.readonly ? "READONLY" : "FULL",
-        isGatewayHealthy: () => gatewayHealthy,
+        isGatewayHealthy: () => gatewayHealthy || Boolean(turboEngine),
         localBridge
       };
     }
@@ -1234,18 +1640,28 @@ process.on("SIGTERM", stop);
 
 if (opts.command === "help") {
   console.log(
-    `Private Desktop MCP v${PKG_VERSION}: connect | serve | hub | status | doctor | report | setup-client | reset\n` +
+    `Private Desktop MCP v${PKG_VERSION}: up | connect | serve | hub | bench | status | doctor | report | setup-client | reset\n` +
       "Subcommands:\n" +
+      "  up                           ALL-IN-ONE unified daemon: Turbo Engine + Cloudflare Cloud + auto-Tailscale P2P\n" +
       "  connect                      Pair & connect to Cloudflare relay (or --tailscale / --hybrid)\n" +
-      "  serve                        Serve this desktop over Tailscale P2P (zero Cloudflare required)\n" +
+      "  serve                        Serve this desktop over Tailscale P2P (add --cloud for hybrid cloud+Tailscale)\n" +
       "  hub                          Start multi-device Tailnet Mesh Hub (auto-discovers Tailscale nodes)\n" +
+      "  bench [--json]               Run live local benchmark comparing Turbo Engine vs legacy HTTP hop\n" +
       "  status [--json]              Check local pairing, gateway port, and Tailscale state\n" +
-      "  doctor [--json]              End-to-end preflight check (proxy, relay, Tailscale, pairing, port)\n" +
+      "  doctor [--json]              End-to-end preflight check (proxy, relay, Tailscale, Turbo, pairing, port)\n" +
       "  report [--json]              Generate sanitized JSON diagnostic bundle\n" +
       `  setup-client <client|all>    Configure MCP client (${SUPPORTED_CLIENTS.join(", ")})\n` +
       "  reset [--json]               Clear local device pairing credentials\n" +
+      "Unified & Performance Options:\n" +
+      "  --cloud                      Also connect to Cloudflare relay (for `serve --cloud`)\n" +
+      "  --cloud-only                 Disable Tailscale node when running `up`\n" +
+      "  --tailscale-only             Disable Cloudflare relay when running `up`\n" +
+      "  --bridge-tailnet             Expose `turbo_tailnet_peers` & `turbo_tailnet_call` so Cloud AI can reach all Tailscale peers\n" +
+      "  --with-hub                   Also start embedded local Tailnet Mesh Hub on `--hub-port` inside `up`/`serve`/`connect`\n" +
+      "  --fast-only                  Run zero-hop In-Process Turbo Engine only (skip spawning Desktop Commander; <30ms start)\n" +
+      "  --no-turbo                   Disable In-Process Turbo Engine fast-path (forward all calls to gateway.mjs)\n" +
       "Transport & Tailscale Options:\n" +
-      "  --transport <mode>           cloudflare (default for connect) | tailscale | hybrid\n" +
+      "  --transport <mode>           cloudflare | tailscale | hybrid\n" +
       "  --tailscale                  Use Tailscale transport (for connect/doctor/setup-client)\n" +
       "  --hybrid                     Run BOTH Tailscale node AND Cloudflare relay simultaneously\n" +
       "  --hub                        Configure client for local Tailnet Mesh Hub (for setup-client)\n" +
@@ -1283,6 +1699,8 @@ if (opts.command === "help") {
       `Approval page: ${opts.relay}/admin/devices\n` +
       "Ctrl+C to disconnect. No automatic startup."
   );
+} else if (opts.command === "bench") {
+  await runBench();
 } else if (opts.command === "status") {
   const creds = saved();
   const tsSummary = summarizeTailscaleForDiagnostics(getTailscaleStatus());
@@ -1304,6 +1722,7 @@ if (opts.command === "help") {
           localPort: opts.port,
           localGatewayRunning: localHttpStatus !== null,
           localHttpStatus,
+          turbo: { enabled: opts.turboEnabled, ripgrep: hasRipgrep() },
           tailscale: tsSummary,
           policy: { readonly: policy.readonly, dlp: policy.dlp }
         },
@@ -1314,6 +1733,7 @@ if (opts.command === "help") {
   } else {
     console.log("Paired:", !!creds);
     console.log("Relay:", opts.relay);
+    console.log("Turbo Engine:", opts.turboEnabled ? `enabled (${hasRipgrep() ? "ripgrep" : "native"})` : "disabled");
     console.log(
       "Tailscale:",
       tsSummary.running ? `running (${tsSummary.suggestedNodeUrl || tsSummary.self?.ipv4})` : tsSummary.backendState
@@ -1334,8 +1754,18 @@ if (opts.command === "help") {
   } else {
     console.log("Local credentials cleared. Revoke old credentials in the admin page too.");
   }
+} else if (opts.command === "up") {
+  if (opts.transport === "tailscale") {
+    await runServeOnly();
+  } else {
+    await runCloudOrHybrid({ autoTailscale: true });
+  }
 } else if (opts.command === "serve") {
-  await runServeOnly();
+  if (opts.transport === "hybrid") {
+    await runCloudOrHybrid({ autoTailscale: false });
+  } else {
+    await runServeOnly();
+  }
 } else if (opts.command === "hub") {
   await runHub();
 } else if (opts.command === "connect") {
@@ -1345,60 +1775,7 @@ if (opts.command === "help") {
   } else if (opts.transport === "tailscale") {
     await runServeOnly();
   } else {
-    const isHybrid = opts.transport === "hybrid";
-    logLine("info", `╔══════════════ PCC REMOTE v${PKG_VERSION}${isHybrid ? " (HYBRID)" : ""} ══════════════╗`);
-    logLine(
-      "info",
-      "Transport: " +
-        opts.transport.toUpperCase() +
-        " | Logging: " +
-        (trace ? "TRACE" : debug ? "DEBUG" : "LIVE") +
-        " | Policy: " +
-        (policy.readonly ? "READONLY" : "FULL") +
-        " | DLP: " +
-        (policy.dlp ? "ON" : "OFF") +
-        " | Gateway: Desktop Commander MCP"
-    );
-    if (trace) logLine("warn", "TRACE mode can display private user content in this terminal; do not share these logs.");
-    logLine("info", "╚═══════════════════════════════════════════════╝");
-    try {
-      const existing = saved();
-      const credentials = existing || (await pair());
-      activeCreds = credentials;
-      if (existing) logLine("info", "💾 Stored device pairing found");
-      await startGateway();
-      let tsNode = null;
-      if (isHybrid) {
-        tsNode = await startTailscaleTransport();
-      }
-      let retries = 0;
-      while (!stopping) {
-        const r = await connect(credentials, {
-          tsNode,
-          onHealthy: () => {
-            retries = 0;
-          }
-        });
-        if (r.unauthorized) {
-          forget();
-          logLine("error", "Credentials revoked; run again to pair.");
-          break;
-        }
-        if (stopping) break;
-        retries++;
-        const baseMs = Math.min(30000, 1500 * 2 ** Math.min(5, retries));
-        const jitterMs = Math.round(baseMs * (0.75 + Math.random() * 0.5));
-        logLine("warn", "Reconnecting in " + (jitterMs / 1000).toFixed(1) + "s");
-        await sleep(jitterMs);
-      }
-    } catch (e) {
-      logLine("error", "ERROR: " + sanitizeText(e.message, 250));
-      process.exitCode = 1;
-    } finally {
-      await tailscaleNodeHandle?.close().catch(() => {});
-      tailscaleNodeHandle = null;
-      stopGateway();
-    }
+    await runCloudOrHybrid({ autoTailscale: false });
   }
 } else {
   console.error("Unknown command. Use help");

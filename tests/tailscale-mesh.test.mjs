@@ -7,6 +7,7 @@ import path from "node:path";
 import WebSocket from "ws";
 import { createPolicy } from "../bin/policy.mjs";
 import { createLocalBridge } from "../bin/local-bridge.mjs";
+import { createTurboEngine } from "../bin/turbo-engine.mjs";
 import { startTailscaleNodeServer } from "../bin/tailscale-node.mjs";
 import { startTailnetMeshHubServer, parseStaticPeerSpec, TailnetMeshHub } from "../bin/tailscale-hub.mjs";
 import { RELAY_META_TOOLS } from "../core/mcp-hub.mjs";
@@ -270,7 +271,7 @@ test("TailnetMeshHub orchestrates multiple Tailscale peers with isolated upstrea
     port: 0,
     exposeTailscale: false,
     hubOptions: {
-      version: "0.6.0",
+      version: "0.7.0",
       statePath,
       discoverTailscale: false,
       staticPeers: [
@@ -456,7 +457,7 @@ test("TailnetMeshHub orchestrates multiple Tailscale peers with isolated upstrea
         "X-Device-ID": creds.deviceId,
         "X-Device-Platform": "win32",
         "X-Device-Arch": "x64",
-        "X-Device-Version": "0.6.0",
+        "X-Device-Version": "0.7.0",
         "X-Device-Mode": "FULL"
       }
     });
@@ -467,7 +468,7 @@ test("TailnetMeshHub orchestrates multiple Tailscale peers with isolated upstrea
     wsClient.on("message", (raw) => {
       const m = JSON.parse(String(raw));
       if (m.kind === "ping") {
-        wsClient.send(JSON.stringify({ kind: "pong", id: m.id, uptimeMs: 500, gatewayReady: true, mode: "FULL", version: "0.6.0" }));
+        wsClient.send(JSON.stringify({ kind: "pong", id: m.id, uptimeMs: 500, gatewayReady: true, mode: "FULL", version: "0.7.0" }));
       } else if (m.kind === "request") {
         const rpc = JSON.parse(m.body || "{}");
         wsClient.send(
@@ -498,6 +499,39 @@ test("TailnetMeshHub orchestrates multiple Tailscale peers with isolated upstrea
     });
     assert.equal(pingWs.json.result.structuredContent.ok, true);
     assert.equal(pingWs.json.result.structuredContent.transport, "relay-ws");
+
+    // 11b. Hub relay_batch executes across LinuxGPU (Tailscale HTTP) and RemoteWinPC (WS relay) in parallel!
+    const hubBatch = await mcpCall({
+      jsonrpc: "2.0",
+      id: 15,
+      method: "tools/call",
+      params: {
+        name: "relay_batch",
+        arguments: {
+          calls: [
+            { device: "LinuxGPU", tool: "read_file", arguments: { path: "gpu.log" } },
+            { device: "RemoteWinPC", tool: "read_file", arguments: { path: "win.log" } }
+          ]
+        }
+      }
+    });
+    assert.equal(hubBatch.json.result.structuredContent.okCount, 2);
+    assert.match(hubBatch.json.result.structuredContent.results[0].text, /^from-LinuxGPU:read_file:/);
+    assert.equal(hubBatch.json.result.structuredContent.results[1].text, "from-WS-RemoteWinPC");
+
+    // 11c. Cloud-to-Tailnet Bridge via TurboEngine reaches Tailscale peer LinuxGPU transparently
+    const bridgeTurbo = createTurboEngine({
+      policy: createPolicy({ readonly: false, dlp: true }),
+      tailnetBridgeHub: hubSrv.hub
+    });
+    const peersOut = await bridgeTurbo.executeTool("turbo_tailnet_peers", {});
+    assert.ok(peersOut.structuredContent.peers.some((p) => p.name === "LinuxGPU"));
+    const bridgedCall = await bridgeTurbo.executeTool("turbo_tailnet_call", {
+      peer: "LinuxGPU",
+      tool: "read_file",
+      arguments: { path: "bridged.txt" }
+    });
+    assert.match(bridgedCall.content[0].text, /^from-LinuxGPU:read_file:/);
 
     // 12. Verify persisted hub-state.json exists with readOnly override and paired device
     const persisted = JSON.parse(fs.readFileSync(statePath, "utf8"));
@@ -596,7 +630,7 @@ test("TailnetMeshHub auto-discovers only eligible same-user or allowed-tag onlin
             name: "AliceWin",
             platform: "win32",
             arch: "x64",
-            cliVersion: "0.6.0",
+            cliVersion: "0.7.0",
             mode: "FULL",
             gatewayReady: true
           }),
@@ -612,7 +646,7 @@ test("TailnetMeshHub auto-discovers only eligible same-user or allowed-tag onlin
             name: "GpuBox",
             platform: "linux",
             arch: "x64",
-            cliVersion: "0.6.0",
+            cliVersion: "0.7.0",
             mode: "READONLY",
             gatewayReady: true
           }),

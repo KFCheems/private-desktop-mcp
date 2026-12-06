@@ -16,10 +16,13 @@ test("package entrypoints and canonical remote URL",()=>{
  const result=spawnSync(process.execPath,["bin/cli.mjs","help"],{encoding:"utf8"});
  assert.equal(result.status,0,result.stderr);
  assert.match(result.stdout,/connect/);
+ assert.match(result.stdout,/up/);
  assert.match(result.stdout,/serve/);
  assert.match(result.stdout,/hub/);
+ assert.match(result.stdout,/bench/);
  assert.match(result.stdout,/--tailscale/);
  assert.match(result.stdout,/--hybrid/);
+ assert.match(result.stdout,/--bridge-tailnet/);
 });
 test("server description advertises canonical endpoint",()=>{
  const json=JSON.parse(fs.readFileSync("server.json","utf8"));
@@ -32,11 +35,13 @@ test("gateway and CLI imports are declared as direct dependencies and files are 
  const serverJson=JSON.parse(fs.readFileSync("server.json","utf8"));
  assert.equal(serverJson.version,pkg.version);
  assert.ok(pkg.files.includes("bin/policy.mjs"));
+ assert.ok(pkg.files.includes("bin/turbo-engine.mjs"));
  assert.ok(pkg.files.includes("bin/local-bridge.mjs"));
  assert.ok(pkg.files.includes("bin/tailscale.mjs"));
  assert.ok(pkg.files.includes("bin/tailscale-node.mjs"));
  assert.ok(pkg.files.includes("bin/tailscale-hub.mjs"));
  assert.ok(pkg.files.includes("bin/client-setup.mjs"));
+ assert.ok(pkg.files.includes("bin/relay-auth.mjs"));
  assert.ok(pkg.files.includes("core/mcp-hub.mjs"));
  assert.ok(pkg.files.includes("skills/private-desktop-mcp/SKILL.md"));
  assert.ok(pkg.files.includes("AGENTS.md"));
@@ -45,12 +50,14 @@ test("gateway and CLI imports are declared as direct dependencies and files are 
   "gateway.mjs",
   "core/mcp-hub.mjs",
   "bin/cli.mjs",
+  "bin/turbo-engine.mjs",
   "bin/local-bridge.mjs",
   "bin/tailscale.mjs",
   "bin/tailscale-node.mjs",
   "bin/tailscale-hub.mjs",
   "bin/policy.mjs",
   "bin/client-setup.mjs",
+  "bin/relay-auth.mjs",
   "bin/proxy.mjs"
  ]){
   const source=fs.readFileSync(file,"utf8");

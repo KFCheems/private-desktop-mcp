@@ -726,3 +726,126 @@ test("DeviceHub provides agent-native edge initialize, resources, prompts, _devi
     restore();
   }
 });
+
+test("DeviceHub supports relay_batch multi-device parallel fan-out, edge manifest cache, and blocks mutating turbo_batch when read-only locked", async () => {
+  const { hub, restore } = createHubEnv();
+  const base = "https://private-desktop-device-relay.ljx2043979076.workers.dev";
+  try {
+    let listCallsToA = 0;
+    const devA = await pairAndConnect(hub, "WorkPC", (raw, ws) => {
+      const msg = JSON.parse(raw);
+      if (msg.kind === "request") {
+        const rpc = JSON.parse(msg.body || "{}");
+        if (rpc.method === "tools/list") listCallsToA++;
+        const reply = { jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: "A:" + rpc.params?.name }] } };
+        hub.webSocketMessage(ws, JSON.stringify({ kind: "response", id: msg.id, status: 200, headers: { "content-type": "application/json" }, body: JSON.stringify(reply) }));
+      }
+    });
+    const devB = await pairAndConnect(hub, "LinuxGPU", (raw, ws) => {
+      const msg = JSON.parse(raw);
+      if (msg.kind === "request") {
+        const rpc = JSON.parse(msg.body || "{}");
+        const reply = { jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: "B:" + rpc.params?.name }] } };
+        hub.webSocketMessage(ws, JSON.stringify({ kind: "response", id: msg.id, status: 200, headers: { "content-type": "application/json" }, body: JSON.stringify(reply) }));
+      }
+    });
+
+    // Select WorkPC
+    await hub.fetch(
+      new Request(`${base}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-pcc-actor": "owner@example.com" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "relay_select_device", arguments: { device_id: devA.creds.deviceId } } })
+      })
+    );
+
+    // 1. Device pushes tool manifest -> tools/list served from Edge Cache without crossing WS!
+    await hub.webSocketMessage(
+      devA.serverWs,
+      JSON.stringify({
+        kind: "manifest",
+        tools: [
+          { name: "turbo_read_files", inputSchema: { type: "object", properties: {} } },
+          { name: "turbo_exec", inputSchema: { type: "object", properties: {} } }
+        ]
+      })
+    );
+    const cachedToolsRes = await hub.fetch(
+      new Request(`${base}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-pcc-actor": "owner@example.com" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" })
+      })
+    );
+    assert.equal(cachedToolsRes.headers.get("x-pcc-edge-cache"), "HIT");
+    assert.equal(listCallsToA, 0);
+    const cachedToolNames = (await cachedToolsRes.json()).result.tools.map((t) => t.name);
+    assert.ok(cachedToolNames.includes("turbo_read_files"));
+    assert.ok(cachedToolNames.includes("relay_batch"));
+
+    // 2. relay_batch fans out to WorkPC and LinuxGPU in parallel in 1 round-trip
+    const batchRes = await (
+      await hub.fetch(
+        new Request(`${base}/mcp`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-pcc-actor": "owner@example.com" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 3,
+            method: "tools/call",
+            params: {
+              name: "relay_batch",
+              arguments: {
+                calls: [
+                  { device: "WorkPC", tool: "turbo_sysinfo", arguments: {} },
+                  { device: "LinuxGPU", tool: "turbo_search", arguments: { path: "/repo", query: "x" } }
+                ]
+              }
+            }
+          })
+        })
+      )
+    ).json();
+    assert.equal(batchRes.result.structuredContent.okCount, 2);
+    assert.equal(batchRes.result.structuredContent.results[0].text, "A:turbo_sysinfo");
+    assert.equal(batchRes.result.structuredContent.results[1].text, "B:turbo_search");
+
+    // 3. Edge read-only lock blocks mutating turbo_batch while allowing read-only turbo_batch
+    await hub.fetch(
+      new Request(`${base}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-pcc-actor": "owner@example.com" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 4,
+          method: "tools/call",
+          params: { name: "relay_set_device_policy", arguments: { device_id: devB.creds.deviceId, read_only: true } }
+        })
+      })
+    );
+    const blockedBatch = await (
+      await hub.fetch(
+        new Request(`${base}/mcp`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-pcc-actor": "owner@example.com" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 5,
+            method: "tools/call",
+            params: {
+              name: "turbo_batch",
+              arguments: {
+                _device: "LinuxGPU",
+                calls: [{ tool: "turbo_exec", arguments: { command: "rm -rf /" } }]
+              }
+            }
+          })
+        })
+      )
+    ).json();
+    assert.equal(blockedBatch.result.isError, true);
+    assert.match(blockedBatch.result.content[0].text, /read-only/i);
+  } finally {
+    restore();
+  }
+});
