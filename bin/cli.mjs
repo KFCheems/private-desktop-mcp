@@ -366,11 +366,18 @@ function reportDevice(creds, { tsNode = null } = {}) {
   logLine("info", "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
 }
 
+function relayAuthHeaders(extra = {}) {
+  const headers = { ...extra };
+  const token = String(opts.sharedToken || "").trim();
+  if (token) headers.authorization = "Bearer " + token;
+  return headers;
+}
+
 async function post(route, data) {
   const { dispatcher } = remoteTransport();
   const r = await fetch(opts.relay + route, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: relayAuthHeaders({ "content-type": "application/json" }),
     body: JSON.stringify(data),
     signal: AbortSignal.timeout(12000),
     ...(dispatcher ? { dispatcher } : {})
@@ -776,6 +783,7 @@ async function runDoctor() {
     try {
       const t0 = Date.now();
       const res = await fetch(opts.relay + "/relay/status", {
+        headers: relayAuthHeaders(),
         signal: AbortSignal.timeout(8000),
         ...transport
       });

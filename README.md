@@ -143,11 +143,12 @@ https://private-desktop-device-relay.ljx2043979076.workers.dev/mcp
 ## Pairing devices
 
 1. On a machine with Node.js 20.18.1+ run `private-desktop-mcp connect`.
-2. The first run prints an expiring pairing code and opens (or prints) the Access-protected approval URL.
-3. Sign into Cloudflare Access and approve the **matching code** in `/admin/devices`.
-4. The device saves its scoped credential in `PrivateDesktopMCP/device.json` and connects via WebSocket. Never commit or share that credential.
-5. Leave the terminal open while using tools. Press **Ctrl+C** to disconnect. No startup tasks or system services are installed.
-6. With multiple devices online, switch devices directly in chat via `relay_list_devices` / `relay_select_device`, pass `_device: "<name>"` on a tool call, or select one at `/admin/devices`.
+2. If the hub runs with `--token`, pass the same `--token` to `connect` so pairing requests carry the Bearer token; relay pairing also enforces the hub's Tailscale identity allowlist (`--allow-ts-user` / `--allow-ts-tag`).
+3. The first run prints an expiring pairing code and opens (or prints) the Access-protected approval URL.
+4. Sign into Cloudflare Access and approve the **matching code** in `/admin/devices`.
+5. The device saves its scoped credential in `PrivateDesktopMCP/device.json` and connects via WebSocket. Never commit or share that credential.
+6. Leave the terminal open while using tools. Press **Ctrl+C** to disconnect. No startup tasks or system services are installed.
+7. With multiple devices online, switch devices directly in chat via `relay_list_devices` / `relay_select_device`, pass `_device: "<name>"` on a tool call, or select one at `/admin/devices`.
 
 ## Cloudflare deployment & self-hosting
 
