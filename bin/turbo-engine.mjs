@@ -3,14 +3,15 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { runPool, isCallPermittedUnderReadOnlyLock } from "../core/mcp-hub.mjs";
-import { isPathInside } from "./policy.mjs";
+import { isPathInside, isProtectedException } from "./policy.mjs";
 import { createWorkspaceIndex, searchWithNativeRust } from "./workspace-index.mjs";
 
 const SKIP_DIRS = new Set([".git", "node_modules", ".next", ".nuxt", ".venv", "__pycache__", "target", ".cache"]);
 const BINARY_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".pdf", ".zip", ".gz", ".tar", ".7z", ".rar", ".exe", ".dll", ".so", ".dylib", ".wasm", ".bin", ".mp3", ".mp4", ".mov", ".avi", ".woff", ".woff2", ".ttf", ".xlsx", ".xls", ".docx", ".pptx", ".sqlite", ".db"]);
-const MAX_WRITE_BYTES = 8 * 1024 * 1024, MAX_ACTIVE_JOBS = 16, MAX_JOB_BUFFER_BYTES = 512 * 1024, JOB_RETENTION_MS = 1800000, DEFAULT_YIELD_AFTER_MS = 25000, CONTEXT_CACHE_TTL_MS = 5000;
+const IMAGE_MIME_TYPES = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif" };
+const MAX_WRITE_BYTES = 8 * 1024 * 1024, MAX_IMAGE_BYTES = 4 * 1024 * 1024, MAX_ACTIVE_JOBS = 16, MAX_JOB_BUFFER_BYTES = 512 * 1024, JOB_RETENTION_MS = 1800000, DEFAULT_YIELD_AFTER_MS = 25000, CONTEXT_CACHE_TTL_MS = 5000;
 
 const RO = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const WR = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
@@ -35,7 +36,7 @@ export const TURBO_TOOLS = [
     calls: { type: "array", minItems: 1, maxItems: 32, items: { type: "object", properties: { tool: S("Tool name"), arguments: { type: "object", description: "Arguments object" } }, required: ["tool"] } },
     continue_on_error: B("Continue remaining calls if one fails (default true)")
   }, ["calls"], WR),
-  toolDef("turbo_read_files", "Zero-hop parallel multi-file reader with optional per-file line slicing and UTF-8 byte budget. Reads 10+ files in ~1ms in a single round-trip.", {
+  toolDef("turbo_read_files", "Zero-hop parallel multi-file reader with optional per-file line slicing, UTF-8 byte budget, and inline image support (.png/.jpg/.webp/.gif). Reads 10+ files in ~1ms in a single round-trip.", {
     paths: { type: "array", minItems: 1, maxItems: 64, description: "File paths or { path, start_line, end_line } slice objects", items: { oneOf: [{ type: "string" }, { type: "object", properties: { path: S(), start_line: I("", 1), end_line: I("", 1) }, required: ["path"] }] } },
     line_numbers: B("Prefix lines with 1-based line numbers (default true)"),
     max_total_bytes: I("Max combined UTF-8 bytes (default 524288)", 1024, 4194304)
@@ -51,9 +52,11 @@ export const TURBO_TOOLS = [
     action: { type: "string", enum: ["mkdir", "move", "copy", "delete", "stat"], description: "Filesystem operation" },
     path: S("Target path (mkdir, delete, stat)"), source: S("Source path (move, copy)"), destination: S("Destination path (move, copy)"), recursive: B("Recursive delete/copy (default true for copy, false for delete)")
   }, ["action"], DEST),
-  toolDef("turbo_search", "Ripgrep-accelerated (with parallel async fallback) single-round-trip text/regex search, automatically skipping .git and node_modules.", {
-    path: S("Root directory or file path"), query: S("Literal substring or regex pattern"), regex: B("Regex mode (default false)"), case_sensitive: B("Case-sensitive (default false)"), glob: S("Optional filename glob filter (e.g. '*.ts')"), max_results: I("Max matching lines (default 100)", 1, 500)
-  }, ["path", "query"], RO),
+  toolDef("turbo_search", "Ripgrep-accelerated (with parallel async fallback) single-round-trip text/regex search across single `path` or multi-directory `paths[]`, automatically skipping .git and node_modules.", {
+    path: S("Root directory or file path (defaults to workspace cwd)"),
+    paths: { type: "array", minItems: 1, maxItems: 16, items: S("Directory or file path"), description: "Optional array of multiple directories/files to search concurrently in ONE round-trip" },
+    query: S("Literal substring or regex pattern"), regex: B("Regex mode (default false)"), case_sensitive: B("Case-sensitive (default false)"), glob: S("Optional filename glob filter (e.g. '*.ts')"), max_results: I("Max matching lines (default 100)", 1, 500)
+  }, ["query"], RO),
   toolDef("turbo_tree", "Ultra-fast parallel directory tree snapshot in one round-trip (supports single `path` OR multi-directory `paths[]`, skips .git and node_modules by default).", {
     path: S("Single directory path to inspect (defaults to workspace cwd)"),
     paths: { type: "array", minItems: 1, maxItems: 16, items: S("Directory path"), description: "Optional array of multiple directory paths to snapshot concurrently in ONE round-trip" },
@@ -72,8 +75,14 @@ export const TURBO_TOOLS = [
     action: { type: "string", enum: ["list", "wait", "output", "input", "kill"], description: "Job action" },
     job_id: S("Target job ID (wait, output, input, kill)"), wait_ms: I("Max ms to wait (default 20000)", 100, 50000), input: S("Stdin text for 'input' action"), offset: I("Character offset into stdout/stderr", 0)
   }, ["action"], WR),
-  toolDef("turbo_sysinfo", "Instant sub-millisecond machine telemetry snapshot: OS, CPU cores/load, RAM, uptime, cwd, network/Tailscale IPs, optional disk and GPU stats (NVIDIA, AMD ROCm, Linux DRM AMD/Intel).", {
+  toolDef("turbo_sysinfo", "Instant sub-millisecond machine telemetry snapshot: OS, CPU cores/load, RAM, uptime, cwd, network/Tailscale IPs, workspace index stats, optional disk and GPU stats (NVIDIA, AMD ROCm, Linux DRM AMD/Intel).", {
     include_disk: B("Include disk usage summary (default true)"), include_gpu: B("Probe GPU telemetry via nvidia-smi, rocm-smi, or Linux /sys/class/drm (default false)")
+  }, [], RO),
+  toolDef("turbo_git", "Read-only Git repository inspection (status, diff, or recent log) without spawning a shell or triggering approval prompts.", {
+    action: { type: "string", enum: ["status", "diff", "log"], description: "Git inspection action (default status)" },
+    path: S("Repository directory path (defaults to workspace cwd)"),
+    stat_only: B("For diff: show --stat summary only (default false)"),
+    max_lines: I("Max output lines (default 120)", 1, 500)
   }, [], RO)
 ];
 
@@ -226,8 +235,10 @@ function isBinaryBuffer(buf) {
 }
 
 function isProtectedOrOutside(candidatePath, policy, platform = process.platform) {
-  for (const dir of policy?.protectedDirs || []) {
-    if (isPathInside(candidatePath, dir, platform)) return true;
+  if (!isProtectedException(candidatePath, policy, platform)) {
+    for (const dir of policy?.protectedDirs || []) {
+      if (isPathInside(candidatePath, dir, platform)) return true;
+    }
   }
   if (policy?.allowDirs?.length > 0 && !policy.allowDirs.some((root) => isPathInside(candidatePath, root, platform))) {
     return true;
@@ -438,7 +449,16 @@ export function createTurboEngine({
 
   async function execReadSingleFile(filePath, { startLine = null, endLine = null, offset = null, length = null, lineNumbers = false, maxBytes = 512 * 1024 } = {}) {
     const resolved = resolveAndCheck(filePath);
+    const ext = path.extname(resolved).toLowerCase();
+    const mimeType = IMAGE_MIME_TYPES[ext];
     const buf = await fsp.readFile(resolved);
+    if (mimeType && buf.length <= MAX_IMAGE_BYTES) {
+      return {
+        path: resolved, ok: true, binary: true, image: true, mimeType, bytes: buf.length,
+        base64: buf.toString("base64"),
+        content: `[Image: ${path.basename(resolved)} (${mimeType}, ${buf.length} bytes)]`
+      };
+    }
     if (isBinaryBuffer(buf)) return { path: resolved, ok: true, binary: true, bytes: buf.length, content: `[Binary file: ${buf.length} bytes]` };
     const allLines = buf.toString("utf8").split(/\r?\n/);
     const totalLines = allLines.length;
@@ -579,8 +599,14 @@ export function createTurboEngine({
           }
         });
         let usedBytes = 0;
+        const imageBlocks = [];
         const files = raw.map((r) => {
           if (!r.ok) return r;
+          if (r.image && r.base64) {
+            imageBlocks.push({ type: "image", data: r.base64, mimeType: r.mimeType });
+            const { base64: _omit, ...rest } = r;
+            return rest;
+          }
           const b = r.bytes || 0;
           if (usedBytes + b > budget) {
             const cut = truncateUtf8Bytes(r.content || "", Math.max(0, budget - usedBytes));
@@ -590,8 +616,10 @@ export function createTurboEngine({
           usedBytes += b;
           return r;
         });
-        const compact = files.map((f) => f.ok ? `=== ${f.path} (${f.startLine || 1}-${f.endLine || 0}/${f.totalLines || 0}${f.truncated ? ", truncated" : ""}) ===\n${f.content}` : `=== ${f.path} [ERROR: ${f.error}] ===`).join("\n\n");
-        return formatToolResult({ count: files.length, totalBytes: usedBytes, elapsedMs: Date.now() - started, files }, false, compact);
+        const compact = files.map((f) => f.ok ? (f.image ? `=== ${f.path} (${f.mimeType}, ${f.bytes} bytes) ===\n${f.content}` : `=== ${f.path} (${f.startLine || 1}-${f.endLine || 0}/${f.totalLines || 0}${f.truncated ? ", truncated" : ""}) ===\n${f.content}`) : `=== ${f.path} [ERROR: ${f.error}] ===`).join("\n\n");
+        const res = formatToolResult({ count: files.length, totalBytes: usedBytes, elapsedMs: Date.now() - started, files }, false, compact);
+        if (imageBlocks.length > 0) res.content.push(...imageBlocks);
+        return res;
       }
 
       if (name === "turbo_write_file") {
@@ -638,27 +666,61 @@ export function createTurboEngine({
       }
 
       if (name === "turbo_search") {
-        const rootPath = resolveAndCheck(args.path, true);
         const query = String(args.query || "");
         if (!query) return formatToolResult({ error: "Empty search query" }, true);
-        const searchOpts = { rootPath, query, isRegex: Boolean(args.regex), caseSensitive: Boolean(args.case_sensitive), glob: typeof args.glob === "string" ? args.glob.trim() : "", maxResults: Math.min(500, Math.max(1, Number(args.max_results) || 100)), policy, platform, signal };
-        let res = null;
-        if (hasRipgrep()) {
-          try { res = await execRipgrep(searchOpts); } catch {}
+        const rawRoots = Array.isArray(args.paths) && args.paths.length > 0 ? args.paths.slice(0, 16) : [args.path];
+        const resolvedRoots = rawRoots.map((p) => resolveAndCheck(p, true));
+        const maxResults = Math.min(500, Math.max(1, Number(args.max_results) || 100));
+        const isRegex = Boolean(args.regex);
+        const caseSensitive = Boolean(args.case_sensitive);
+        const glob = typeof args.glob === "string" ? args.glob.trim() : "";
+
+        const searchSingle = async (rootPath, limit) => {
+          const searchOpts = { rootPath, query, isRegex, caseSensitive, glob, maxResults: limit, policy, platform, signal };
+          let res = null;
+          if (hasRipgrep()) {
+            try { res = await execRipgrep(searchOpts); } catch {}
+          }
+          if (!res && !isRegex && !glob) {
+            try {
+              const rustRes = await searchWithNativeRust({ rootPath, query, caseSensitive, maxResults: limit });
+              if (rustRes) {
+                rustRes.matches = rustRes.matches.filter((m) => !isProtectedOrOutside(m.file, policy, platform));
+                res = rustRes;
+              }
+            } catch {}
+          }
+          if (!res) res = await execNativeAsyncSearch(searchOpts);
+          return res;
+        };
+
+        const perRootResults = await runPool(resolvedRoots, 8, (r) => searchSingle(r, maxResults));
+        const mergedMatches = [];
+        let anyTruncated = false;
+        const engines = new Set();
+        for (const r of perRootResults) {
+          if (r.engine) engines.add(r.engine);
+          if (r.truncated) anyTruncated = true;
+          for (const m of r.matches || []) {
+            if (mergedMatches.length >= maxResults) { anyTruncated = true; break; }
+            mergedMatches.push(m);
+          }
+          if (mergedMatches.length >= maxResults) break;
         }
-        if (!res && !searchOpts.isRegex && !searchOpts.glob) {
-          try {
-            const rustRes = await searchWithNativeRust({ rootPath, query, caseSensitive: searchOpts.caseSensitive, maxResults: searchOpts.maxResults });
-            if (rustRes) {
-              rustRes.matches = rustRes.matches.filter((m) => !isProtectedOrOutside(m.file, policy, platform));
-              res = rustRes;
-            }
-          } catch {}
-        }
-        if (!res) res = await execNativeAsyncSearch(searchOpts);
-        const compactLines = res.matches.map((m) => `${path.relative(rootPath, m.file) || m.file}:${m.line}: ${m.text}`);
-        const header = `[${res.engine}] ${res.matches.length} match(es) in ${Date.now() - started}ms${res.truncated ? " (truncated)" : ""}`;
-        return formatToolResult({ engine: res.engine, root: rootPath, query, matchCount: res.matches.length, truncated: res.truncated, elapsedMs: Date.now() - started, matches: res.matches }, false, compactLines.length ? `${header}\n${compactLines.join("\n")}` : header);
+        const primaryRoot = resolvedRoots[0];
+        const engine = engines.size === 1 ? [...engines][0] : [...engines].join("+") || "native-async";
+        const compactLines = mergedMatches.map((m) => `${resolvedRoots.length === 1 ? (path.relative(primaryRoot, m.file) || m.file) : m.file}:${m.line}: ${m.text}`);
+        const header = `[${engine}] ${mergedMatches.length} match(es) in ${Date.now() - started}ms${anyTruncated ? " (truncated)" : ""}`;
+        return formatToolResult({
+          engine,
+          root: primaryRoot,
+          ...(resolvedRoots.length > 1 ? { roots: resolvedRoots } : {}),
+          query,
+          matchCount: mergedMatches.length,
+          truncated: anyTruncated,
+          elapsedMs: Date.now() - started,
+          matches: mergedMatches
+        }, false, compactLines.length ? `${header}\n${compactLines.join("\n")}` : header);
       }
 
       if (name === "turbo_locate") {
@@ -823,8 +885,32 @@ export function createTurboEngine({
         if (args.include_gpu) {
           info.gpu = probeGpuTelemetry(platform);
         }
+        if (activeIndex) {
+          info.index = activeIndex.getStats();
+        }
         info.elapsedMs = Date.now() - started;
         return formatToolResult(info);
+      }
+
+      if (name === "turbo_git") {
+        const repoDir = resolveAndCheck(args.path, true);
+        const action = String(args.action || "status").toLowerCase();
+        const maxLines = Math.min(500, Math.max(1, Number(args.max_lines) || 120));
+        let gitArgs;
+        if (action === "status") gitArgs = ["status", "--short", "--branch"];
+        else if (action === "diff") gitArgs = args.stat_only ? ["diff", "--stat"] : ["diff", "--no-color"];
+        else if (action === "log") gitArgs = ["log", `-n`, String(Math.min(50, maxLines)), "--oneline"];
+        else return formatToolResult({ error: `Unknown turbo_git action "${action}"` }, true);
+        const out = await new Promise((resolve) => {
+          execFile("git", gitArgs, { cwd: repoDir, encoding: "utf8", timeout: 4000, maxBuffer: 1024 * 1024, windowsHide: true }, (err, stdout, stderr) => {
+            if (err) resolve({ ok: false, exitCode: typeof err.code === "number" ? err.code : 1, stdout: stdout || "", stderr: stderr || err.message });
+            else resolve({ ok: true, exitCode: 0, stdout: stdout || "", stderr: stderr || "" });
+          });
+        });
+        const rawLines = (out.stdout || out.stderr || "").trimEnd().split(/\r?\n/).filter((l, idx, arr) => !(arr.length === 1 && l === ""));
+        const truncated = rawLines.length > maxLines;
+        const text = rawLines.slice(0, maxLines).join("\n") || "(clean)";
+        return formatToolResult({ ok: out.ok, action, path: repoDir, lineCount: rawLines.length, truncated, output: text, elapsedMs: Date.now() - started }, !out.ok, `[git ${action} ${repoDir}${truncated ? ", truncated" : ""}]\n${text}`);
       }
 
       if (name === "turbo_batch" || name === "turbo_read_batch") {
@@ -832,6 +918,7 @@ export function createTurboEngine({
         const calls = Array.isArray(args.calls) ? args.calls : [];
         if (calls.length === 0) return formatToolResult({ error: "calls must be a non-empty array" }, true);
         const summaryPieces = new Array(calls.length);
+        const forwardedImages = [];
         const results = await runPool(calls, 12, async (sub, index) => {
           const subStart = Date.now();
           const subTool = String(sub?.tool || sub?.name || "");
@@ -849,6 +936,9 @@ export function createTurboEngine({
             if (canHandleTool(subTool, subArgs)) {
               const res = await executeTool(subTool, subArgs, { signal });
               const txt = res.content?.[0]?.text || "";
+              for (const blk of res.content || []) {
+                if (blk?.type === "image" && blk.data && blk.mimeType) forwardedImages.push(blk);
+              }
               const ms = Date.now() - subStart;
               summaryPieces[index] = `[#${index} ${subTool} ${res.isError ? "ERR" : "OK"} ${ms}ms]\n${txt}`;
               // Avoid duplicating huge text when structuredContent already holds the structured payload
@@ -873,7 +963,9 @@ export function createTurboEngine({
           }
         });
         const okCount = results.filter((r) => r.ok).length;
-        return formatToolResult({ count: results.length, okCount, errorCount: results.length - okCount, readOnly: readOnlyStrict, elapsedMs: Date.now() - started, results }, okCount === 0 && results.length > 0, summaryPieces.join("\n\n"));
+        const batchRes = formatToolResult({ count: results.length, okCount, errorCount: results.length - okCount, readOnly: readOnlyStrict, elapsedMs: Date.now() - started, results }, okCount === 0 && results.length > 0, summaryPieces.join("\n\n"));
+        if (forwardedImages.length > 0) batchRes.content.push(...forwardedImages);
+        return batchRes;
       }
 
       if (name === "turbo_tailnet_peers" && enableTailnetBridge) {

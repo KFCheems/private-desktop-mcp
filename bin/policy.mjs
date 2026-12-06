@@ -80,12 +80,21 @@ function extractPathArgs(args) {
   return paths;
 }
 
+export function isProtectedException(candidatePath, policy, platform = process.platform) {
+  if (!policy?.protectedFileExceptions?.length) return false;
+  const realCandidate = normalizeForComparison(resolveWithSymlinks(candidatePath), platform);
+  return policy.protectedFileExceptions.some(
+    (ex) => normalizeForComparison(resolveWithSymlinks(ex), platform) === realCandidate
+  );
+}
+
 export function createPolicy({
   readonly = false,
   allowTools = [],
   denyTools = [],
   allowDirs = [],
   protectedDirs = [],
+  protectedFileExceptions = [],
   dlp = true
 } = {}) {
   return {
@@ -94,6 +103,7 @@ export function createPolicy({
     denyTools: new Set(denyTools.map((s) => String(s).trim()).filter(Boolean)),
     allowDirs: allowDirs.map((d) => path.resolve(String(d).trim())).filter(Boolean),
     protectedDirs: protectedDirs.map((d) => path.resolve(String(d).trim())).filter(Boolean),
+    protectedFileExceptions: protectedFileExceptions.map((f) => path.resolve(String(f).trim())).filter(Boolean),
     learnedReadOnlyTools: new Set(),
     toolAnnotations: new Map(),
     dlp: Boolean(dlp)
@@ -168,10 +178,11 @@ export function evaluateToolCall(rpc, policy, { platform = process.platform, _de
 
   const candidatePaths = extractPathArgs(args);
 
-  // Always block access to PCC's own credential/config directory (both file tools & shell commands)
+  // Always block access to PCC's own credential/config directory (both file tools & shell commands),
+  // except explicitly whitelisted non-secret user config files (e.g. index.json).
   for (const dir of policy.protectedDirs) {
     for (const entry of candidatePaths) {
-      if (isPathInside(entry.value, dir, platform)) {
+      if (isPathInside(entry.value, dir, platform) && !isProtectedException(entry.value, policy, platform)) {
         return { allowed: false, reason: `Blocked locally: access to protected connector directory via "${entry.key}" is forbidden.` };
       }
     }

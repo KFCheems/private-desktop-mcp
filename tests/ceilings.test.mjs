@@ -755,3 +755,83 @@ test("v1.1.0 #3 & #5: Multi-root index + .pccignore + path_prefix + truncation t
     fs.rmSync(baseTmp, { recursive: true, force: true });
   }
 });
+
+test("v1.1.x: index.json protectedFileExceptions, inline image reading, multi-path turbo_search, turbo_git & sysinfo index stats", async () => {
+  const baseTmp = fs.mkdtempSync(path.join(os.tmpdir(), "pcc-v11x-"));
+  const cfgDir = path.join(baseTmp, "cfg");
+  const dirA = path.join(baseTmp, "dirA");
+  const dirB = path.join(baseTmp, "dirB");
+  fs.mkdirSync(cfgDir, { recursive: true });
+  fs.mkdirSync(dirA, { recursive: true });
+  fs.mkdirSync(dirB, { recursive: true });
+
+  const deviceFile = path.join(cfgDir, "device.json");
+  const indexFile = path.join(cfgDir, "index.json");
+  fs.writeFileSync(deviceFile, '{"secret":"tok"}\n', "utf8");
+  fs.writeFileSync(indexFile, '{"roots":["~/workspace"]}\n', "utf8");
+
+  // 1x1 transparent PNG bytes
+  const pngBuf = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=", "base64");
+  const pngPath = path.join(dirA, "pixel.png");
+  fs.writeFileSync(pngPath, pngBuf);
+  fs.writeFileSync(path.join(dirA, "a.txt"), "needle_token alpha\n", "utf8");
+  fs.writeFileSync(path.join(dirB, "b.txt"), "needle_token beta\n", "utf8");
+
+  const policy = createPolicy({
+    protectedDirs: [cfgDir],
+    protectedFileExceptions: [indexFile],
+    dlp: true
+  });
+  const idx = createWorkspaceIndex({ roots: [dirA, dirB], policy, watch: false, nativeBin: "" });
+  const engine = createTurboEngine({ policy, workspaceIndex: idx });
+
+  try {
+    // 1. protectedFileExceptions allows index.json while keeping device.json blocked
+    const idxVerdict = evaluateToolCall({ method: "tools/call", params: { name: "turbo_read_files", arguments: { paths: [indexFile] } } }, policy);
+    assert.equal(idxVerdict.allowed, true);
+    const devVerdict = evaluateToolCall({ method: "tools/call", params: { name: "turbo_read_files", arguments: { paths: [deviceFile] } } }, policy);
+    assert.equal(devVerdict.allowed, false);
+    const readCfg = await engine.executeTool("turbo_read_files", { paths: [indexFile, deviceFile] });
+    assert.equal(readCfg.structuredContent.files[0].ok, true);
+    assert.equal(readCfg.structuredContent.files[1].ok, false);
+
+    // 2. Inline image reading in turbo_read_files + forwarding in turbo_read_batch
+    const imgRes = await engine.executeTool("turbo_read_files", { paths: [pngPath] });
+    assert.equal(imgRes.isError, false);
+    assert.equal(imgRes.structuredContent.files[0].image, true);
+    assert.equal(imgRes.structuredContent.files[0].mimeType, "image/png");
+    assert.equal(imgRes.structuredContent.files[0].base64, undefined);
+    const imgBlock = imgRes.content.find((c) => c.type === "image");
+    assert.ok(imgBlock);
+    assert.equal(imgBlock.mimeType, "image/png");
+    assert.equal(imgBlock.data, pngBuf.toString("base64"));
+
+    const roBatchImg = await engine.executeTool("turbo_read_batch", {
+      calls: [{ tool: "turbo_read_files", arguments: { paths: [pngPath] } }]
+    });
+    assert.ok(roBatchImg.content.some((c) => c.type === "image" && c.mimeType === "image/png"));
+
+    // 3. Multi-path turbo_search across dirA and dirB
+    const multiSearch = await engine.executeTool("turbo_search", { paths: [dirA, dirB], query: "needle_token" });
+    assert.equal(multiSearch.isError, false);
+    assert.equal(multiSearch.structuredContent.matchCount, 2);
+    assert.equal(multiSearch.structuredContent.roots.length, 2);
+
+    // 4. Read-only turbo_git on current repo + permitted inside turbo_read_batch
+    const repoRoot = path.resolve(".");
+    const roBatchGit = await engine.executeTool("turbo_read_batch", {
+      calls: [
+        { tool: "turbo_git", arguments: { action: "log", path: repoRoot, max_lines: 3 } },
+        { tool: "turbo_sysinfo", arguments: { include_disk: false } }
+      ]
+    });
+    assert.equal(roBatchGit.isError, false);
+    assert.equal(roBatchGit.structuredContent.okCount, 2);
+    assert.ok(roBatchGit.structuredContent.results[0].structuredContent.lineCount >= 1);
+    assert.ok(roBatchGit.structuredContent.results[1].structuredContent.index !== undefined);
+  } finally {
+    engine.shutdown();
+    idx.close();
+    fs.rmSync(baseTmp, { recursive: true, force: true });
+  }
+});

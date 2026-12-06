@@ -16,7 +16,8 @@ const HOME_NOISE_DIRS: &[&str] = &[
     "google-cloud-sdk", "Android", "android-sdk", "Library", "Downloads", "Pictures", "Music",
     "Videos", "Movies", "Applications", "snap", "flatpak", "go", "VirtualBox VMs", "Parallels",
     "Dropbox", "OneDrive", "iCloud", "anaconda3", "miniconda3", "miniconda", "mambaforge", "sdk",
-    "Steam",
+    "Steam", "Backups", "Nutstore Files", "ObsidianVault", "Public", "Templates",
+    "文档", "下载", "图片", "视频", "音乐",
 ];
 
 const BINARY_EXTS: &[&str] = &[

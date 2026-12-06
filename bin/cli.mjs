@@ -147,7 +147,7 @@ const localBaseUrl = `http://127.0.0.1:${opts.port}/mcp`;
 const localGatewayToken = crypto.randomBytes(32).toString("hex");
 const policy = createPolicy({
   readonly: opts.readonly, allowTools: opts.allowTools, denyTools: opts.denyTools,
-  allowDirs: opts.allowDirs, protectedDirs: [configDir], dlp: opts.dlp
+  allowDirs: opts.allowDirs, protectedDirs: [configDir], protectedFileExceptions: [indexConfigPath], dlp: opts.dlp
 });
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
