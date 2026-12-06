@@ -1630,6 +1630,18 @@ export async function startTailnetMeshHubServer({
     return { ok: true };
   };
 
+  // Relay pairing is the pre-credential bootstrap, so it cannot require device
+  // credentials. It must still honour the configured identity/token policy:
+  // otherwise any tailnet peer could enqueue unapproved pair requests and
+  // exhaust the pending-pair quota (20 entries, 1h TTL).
+  const authorizeRelayRequest = async (req) => {
+    const boundary = validateRelayTransportBoundary(req);
+    if (!boundary.ok) return boundary;
+    const auth = await authorizeOwner(req);
+    if (!auth.ok) return auth;
+    return { ...auth, transport: auth.transport || "loopback" };
+  };
+
   const wss = new WebSocketServer({ noServer: true });
 
   const server = http.createServer(async (req, res) => {
@@ -1640,9 +1652,9 @@ export async function startTailnetMeshHubServer({
     try {
       // Relay compatibility endpoints for push-WS devices
       if (pathname === "/relay/status" && method === "GET") {
-        const boundary = validateRelayTransportBoundary(req);
-        if (!boundary.ok) {
-          sendJson(res, boundary.status, { error: boundary.error });
+        const auth = await authorizeRelayRequest(req);
+        if (!auth.ok) {
+          sendJson(res, auth.status, { error: auth.error });
           return;
         }
         sendJson(res, 200, {
@@ -1668,9 +1680,9 @@ export async function startTailnetMeshHubServer({
       }
 
       if (pathname === "/relay/pair/start" && method === "POST") {
-        const boundary = validateRelayTransportBoundary(req);
-        if (!boundary.ok) {
-          sendJson(res, boundary.status, { error: boundary.error });
+        const auth = await authorizeRelayRequest(req);
+        if (!auth.ok) {
+          sendJson(res, auth.status, { error: auth.error });
           return;
         }
         const raw = await readIncomingBody(req, 65536);
@@ -1681,9 +1693,9 @@ export async function startTailnetMeshHubServer({
       }
 
       if (pathname === "/relay/pair/poll" && method === "POST") {
-        const boundary = validateRelayTransportBoundary(req);
-        if (!boundary.ok) {
-          sendJson(res, boundary.status, { error: boundary.error });
+        const auth = await authorizeRelayRequest(req);
+        if (!auth.ok) {
+          sendJson(res, auth.status, { error: auth.error });
           return;
         }
         const raw = await readIncomingBody(req, 65536);
