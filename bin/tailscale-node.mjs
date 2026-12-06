@@ -116,8 +116,9 @@ export async function startTailscaleNodeServer({
   localBridge,
   deviceName = "Desktop",
   nodeId = "",
-  cliVersion = "0.7.0",
+  cliVersion = "0.8.0",
   policyMode = "FULL",
+  machineContext = null,
   isGatewayHealthy = () => true,
   preferDirect = false,
   httpsPort = DEFAULT_TAILSCALE_HTTPS_PORT,
@@ -208,6 +209,7 @@ export async function startTailscaleNodeServer({
           mode: sanitizeShort(policyMode, 24),
           gatewayReady: Boolean(isGatewayHealthy()),
           uptimeMs: Date.now() - startedAt,
+          ...(machineContext ? { context: machineContext } : {}),
           tailscale: {
             mode,
             dnsName: tsStatus.self.dnsName || "",

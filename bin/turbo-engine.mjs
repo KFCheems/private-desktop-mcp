@@ -2,6 +2,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
+import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { isPathInside } from "./policy.mjs";
 
@@ -12,11 +13,17 @@ const BINARY_EXTS = new Set([
   ".xlsx", ".xls", ".docx", ".pptx", ".sqlite", ".db"
 ]);
 
+const MAX_WRITE_BYTES = 8 * 1024 * 1024;
+const MAX_ACTIVE_JOBS = 16;
+const MAX_JOB_BUFFER_BYTES = 512 * 1024;
+const JOB_RETENTION_MS = 30 * 60 * 1000;
+const DEFAULT_YIELD_AFTER_MS = 25000; // Safely below Cloudflare 75s & Gemini Web tool timeout
+
 export const TURBO_TOOLS = [
   {
     name: "turbo_batch",
     description:
-      "Execute up to 32 tool calls concurrently in ONE single MCP round-trip (10x-50x faster than sequential calls). Supports turbo_* tools and fast-path file/directory tools.",
+      "Execute up to 32 local tool calls concurrently in ONE MCP round-trip (10x-50x faster than sequential calls). Always batch multi-file reads, searches, and checks together.",
     inputSchema: {
       type: "object",
       properties: {
@@ -28,7 +35,7 @@ export const TURBO_TOOLS = [
             type: "object",
             properties: {
               tool: { type: "string", description: "Tool name to execute" },
-              arguments: { type: "object", description: "Arguments object for the tool" }
+              arguments: { type: "object", description: "Arguments object" }
             },
             required: ["tool"]
           }
@@ -43,7 +50,7 @@ export const TURBO_TOOLS = [
   {
     name: "turbo_read_files",
     description:
-      "Zero-hop parallel multi-file reader with optional per-file line slicing and byte budget. Reads 10+ files in <5ms in one round-trip.",
+      "Zero-hop parallel multi-file reader with optional per-file line slicing and byte budget. Reads 10+ files in ~1ms in a single round-trip.",
     inputSchema: {
       type: "object",
       properties: {
@@ -51,7 +58,7 @@ export const TURBO_TOOLS = [
           type: "array",
           minItems: 1,
           maxItems: 64,
-          description: "Array of file path strings or { path, start_line, end_line } slice objects",
+          description: "Array of file paths or { path, start_line, end_line } slice objects",
           items: {
             oneOf: [
               { type: "string" },
@@ -67,13 +74,77 @@ export const TURBO_TOOLS = [
             ]
           }
         },
-        line_numbers: { type: "boolean", description: "Prefix output lines with 1-based line numbers (default true)" },
+        line_numbers: { type: "boolean", description: "Prefix lines with 1-based line numbers (default true)" },
         max_total_bytes: { type: "integer", minimum: 1024, maximum: 4194304, description: "Max combined UTF-8 bytes (default 524288)" }
       },
       required: ["paths"],
       additionalProperties: false
     },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+  },
+  {
+    name: "turbo_write_file",
+    description:
+      "Create, overwrite, or append a local text file in-process (auto-creates parent directories). Prefer turbo_edit for targeted patches to existing files.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Target file path" },
+        content: { type: "string", description: "Full text content to write or append" },
+        append: { type: "boolean", description: "Append instead of overwriting (default false)" },
+        create_dirs: { type: "boolean", description: "Auto-create missing parent directories (default true)" }
+      },
+      required: ["path", "content"],
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+  },
+  {
+    name: "turbo_edit",
+    description:
+      "Atomic multi-hunk / multi-file exact search-and-replace editor with all-or-nothing pre-validation and optional dry_run preview.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        edits: {
+          type: "array",
+          minItems: 1,
+          maxItems: 50,
+          items: {
+            type: "object",
+            properties: {
+              path: { type: "string", description: "Target file path" },
+              old_text: { type: "string", description: "Exact existing text to replace" },
+              new_text: { type: "string", description: "Replacement text" },
+              replace_all: { type: "boolean", description: "Replace every occurrence instead of requiring unique match (default false)" }
+            },
+            required: ["path", "old_text", "new_text"]
+          }
+        },
+        dry_run: { type: "boolean", description: "Validate and preview changes without modifying files (default false)" }
+      },
+      required: ["edits"],
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
+  },
+  {
+    name: "turbo_fs",
+    description:
+      "Fast native filesystem operations: mkdir, move, copy, delete (refuses filesystem root/home deletion), or stat.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["mkdir", "move", "copy", "delete", "stat"], description: "Filesystem operation" },
+        path: { type: "string", description: "Target path (for mkdir, delete, stat)" },
+        source: { type: "string", description: "Source path (for move, copy)" },
+        destination: { type: "string", description: "Destination path (for move, copy)" },
+        recursive: { type: "boolean", description: "Recursive delete/copy (default true for copy, false for delete)" }
+      },
+      required: ["action"],
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false }
   },
   {
     name: "turbo_search",
@@ -113,44 +184,27 @@ export const TURBO_TOOLS = [
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
   },
   {
-    name: "turbo_edit",
-    description:
-      "Atomic multi-hunk/multi-file exact search-and-replace editor with all-or-nothing pre-validation and optional dry_run preview.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        edits: {
-          type: "array",
-          minItems: 1,
-          maxItems: 50,
-          items: {
-            type: "object",
-            properties: {
-              path: { type: "string", description: "Target file path" },
-              old_text: { type: "string", description: "Exact existing text to replace" },
-              new_text: { type: "string", description: "Replacement text" },
-              replace_all: { type: "boolean", description: "Replace every occurrence instead of requiring unique match (default false)" }
-            },
-            required: ["path", "old_text", "new_text"]
-          }
-        },
-        dry_run: { type: "boolean", description: "Validate and preview changes without modifying files (default false)" }
-      },
-      required: ["edits"],
-      additionalProperties: false
-    },
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
-  },
-  {
     name: "turbo_exec",
     description:
-      "One-shot direct shell command execution with bounded stdout/stderr capture, timeout, and AbortSignal cancellation (eliminates start_process + read_process_output round-trips).",
+      "Direct shell command execution with smart auto-async promotion: commands finishing within yield_after_ms (default 25s) return immediately in 1 round-trip; longer commands (builds, installs, servers) automatically promote to a background job_id so cloud/Gemini Web requests NEVER time out. Use turbo_job to wait/read/kill.",
     inputSchema: {
       type: "object",
       properties: {
         command: { type: "string", description: "Shell command to execute" },
-        cwd: { type: "string", description: "Optional working directory" },
-        timeout_ms: { type: "integer", minimum: 100, maximum: 240000, description: "Execution timeout in milliseconds (default 30000)" },
+        cwd: { type: "string", description: "Optional working directory (defaults to connector cwd)" },
+        yield_after_ms: {
+          type: "integer",
+          minimum: 100,
+          maximum: 55000,
+          description: "Auto-promote to background job if still running after this duration (default 25000ms)"
+        },
+        timeout_ms: {
+          type: "integer",
+          minimum: 100,
+          maximum: 3600000,
+          description: "Hard wall-clock timeout to kill the process if it never finishes (default 600000ms = 10m; for short foreground commands when background=false, set e.g. 5000)"
+        },
+        background: { type: "boolean", description: "Immediately return a job_id without waiting (ideal for dev servers/watchers)" },
         max_output_bytes: { type: "integer", minimum: 1024, maximum: 2097152, description: "Max stdout/stderr capture per stream (default 262144)" },
         env: { type: "object", description: "Optional additional environment variables" }
       },
@@ -160,9 +214,27 @@ export const TURBO_TOOLS = [
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true }
   },
   {
+    name: "turbo_job",
+    description:
+      "Manage running or completed background jobs started by turbo_exec: list jobs, wait up to wait_ms for completion/new output, read output, send stdin input, or kill a job.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["list", "wait", "output", "input", "kill"], description: "Job action" },
+        job_id: { type: "string", description: "Target job ID (required for wait, output, input, kill)" },
+        wait_ms: { type: "integer", minimum: 100, maximum: 50000, description: "Max ms to wait in 'wait' action (default 20000)" },
+        input: { type: "string", description: "Stdin text to write in 'input' action" },
+        offset: { type: "integer", minimum: 0, description: "Optional character offset into captured stdout/stderr" }
+      },
+      required: ["action"],
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
+  },
+  {
     name: "turbo_sysinfo",
     description:
-      "Instant sub-millisecond machine telemetry snapshot: OS, CPU cores/load, RAM, uptime, network/Tailscale IPs, optional disk usage and GPU stats.",
+      "Instant sub-millisecond machine telemetry snapshot: OS, CPU cores/load, RAM, uptime, cwd, network/Tailscale IPs, optional disk usage and GPU stats.",
     inputSchema: {
       type: "object",
       properties: {
@@ -201,8 +273,7 @@ export const TAILNET_BRIDGE_TOOLS = [
   }
 ];
 
-// Minimal standalone schemas for standard fast-path tools so instant-ready mode works
-// even before Desktop Commander finishes booting in the background.
+// Standard aliases kept available for legacy Desktop Commander callers when gateway is absent
 export const FAST_PATH_STANDARD_TOOLS = [
   {
     name: "read_file",
@@ -272,6 +343,40 @@ export function hasRipgrep() {
   return cachedRgAvailable;
 }
 
+/**
+ * Collects a sanitized Turn-0 machine context snapshot (OS, username, cwd, homeDir, shell, gitBranch)
+ * so cloud web models like Gemini Web know the workspace immediately without wasting 2-3 discovery turns.
+ */
+export function collectMachineContext({ cwd = process.cwd(), platform = process.platform } = {}) {
+  let username = "";
+  let homeDir = "";
+  try {
+    username = os.userInfo().username || "";
+    homeDir = os.homedir() || "";
+  } catch {}
+  let gitBranch = "";
+  try {
+    const g = spawnSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
+      cwd,
+      encoding: "utf8",
+      timeout: 1000,
+      windowsHide: true
+    });
+    if (!g.error && g.status === 0) gitBranch = String(g.stdout || "").trim().slice(0, 64);
+  } catch {}
+  return {
+    hostname: os.hostname(),
+    username: username.slice(0, 64),
+    os: platform,
+    arch: process.arch,
+    shell: platform === "win32" ? "cmd.exe" : path.basename(process.env.SHELL || "sh"),
+    cwd: String(cwd).slice(0, 260),
+    homeDir: String(homeDir).slice(0, 200),
+    ...(gitBranch ? { gitBranch } : {}),
+    ripgrep: hasRipgrep()
+  };
+}
+
 function globToRegex(glob) {
   const escaped = String(glob || "")
     .replace(/[.+^${}()|[\]\\]/g, "\\$&")
@@ -299,6 +404,18 @@ function isProtectedOrOutside(candidatePath, policy, platform = process.platform
   return false;
 }
 
+function isDangerousDeleteTarget(targetPath, platform = process.platform) {
+  const resolved = path.resolve(String(targetPath));
+  const rootPath = path.parse(resolved).root;
+  const cmp = (p) => (platform === "win32" ? p.toLowerCase() : p).replace(/[\\/]+$/, "");
+  if (cmp(resolved) === cmp(rootPath)) return true;
+  try {
+    const home = path.resolve(os.homedir());
+    if (cmp(resolved) === cmp(home)) return true;
+  } catch {}
+  return false;
+}
+
 async function runPool(items, concurrency, fn) {
   const out = new Array(items.length);
   let idx = 0;
@@ -312,9 +429,19 @@ async function runPool(items, concurrency, fn) {
   return out;
 }
 
-function formatToolResult(payload, isError = false) {
+function formatToolResult(payload, isError = false, compactText = null) {
   return {
-    content: [{ type: "text", text: typeof payload === "string" ? payload : JSON.stringify(payload, null, 2) }],
+    content: [
+      {
+        type: "text",
+        text:
+          compactText !== null
+            ? String(compactText)
+            : typeof payload === "string"
+              ? payload
+              : JSON.stringify(payload)
+      }
+    ],
     ...(typeof payload === "object" && payload !== null ? { structuredContent: payload } : {}),
     isError
   };
@@ -322,6 +449,30 @@ function formatToolResult(payload, isError = false) {
 
 function escapeRegex(s) {
   return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function appendBounded(buf, chunk, maxBytes) {
+  if (!chunk) return { next: buf, truncated: false };
+  if (buf.length >= maxBytes) return { next: buf, truncated: true };
+  const remain = maxBytes - buf.length;
+  if (chunk.length <= remain) return { next: buf + chunk, truncated: false };
+  return { next: buf + chunk.slice(0, remain), truncated: true };
+}
+
+function killProcessTree(child, platform = process.platform) {
+  if (!child || child.exitCode !== null) return;
+  try {
+    if (platform === "win32" && child.pid) {
+      spawnSync("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, timeout: 5000 });
+    } else {
+      child.kill("SIGTERM");
+      setTimeout(() => {
+        try {
+          if (child.exitCode === null) child.kill("SIGKILL");
+        } catch {}
+      }, 1500).unref?.();
+    }
+  } catch {}
 }
 
 async function execRipgrep({ rootPath, query, isRegex, caseSensitive, glob, maxResults, policy, signal }) {
@@ -345,11 +496,8 @@ async function execRipgrep({ rootPath, query, isRegex, caseSensitive, glob, maxR
       } catch {}
     };
     if (signal) {
-      if (signal.aborted) {
-        abortHandler();
-      } else {
-        signal.addEventListener("abort", abortHandler, { once: true });
-      }
+      if (signal.aborted) abortHandler();
+      else signal.addEventListener("abort", abortHandler, { once: true });
     }
 
     child.stdout.on("data", (chunk) => {
@@ -391,7 +539,6 @@ async function execRipgrep({ rootPath, query, isRegex, caseSensitive, glob, maxR
     });
     child.on("close", (code) => {
       if (signal) signal.removeEventListener("abort", abortHandler);
-      // rg returns 1 for no matches, 0 for matches, null/143 when killed after hitting maxResults
       if (code === 0 || code === 1 || truncated) {
         resolve({ engine: "ripgrep", matches, truncated });
       } else {
@@ -470,23 +617,46 @@ async function execNativeAsyncSearch({ rootPath, query, isRegex, caseSensitive, 
 }
 
 /**
- * Zero-hop in-process native MCP engine.
- * Executes turbo_* power tools and accelerates standard read-only hot-path tools
- * directly in-process (~0.1-0.3ms) without crossing localhost HTTP or stdio IPC.
+ * Zero-hop in-process native MCP engine tuned for maximum speed and minimal token overhead
+ * when driving a local PC from Gemini Web, Claude Web, Codex, Cursor, or Claude Code.
  */
 export function createTurboEngine({
   policy,
   fastPathStandardTools = true,
+  exposeLegacyAliases = false,
   tailnetBridgeHub = null,
   fallbackForwarder = null,
-  platform = process.platform
+  platform = process.platform,
+  defaultYieldAfterMs = DEFAULT_YIELD_AFTER_MS
 } = {}) {
   const enableTailnetBridge = Boolean(tailnetBridgeHub);
+  const jobs = new Map(); // jobId -> managed process state
+
+  function pruneOldJobs() {
+    const now = Date.now();
+    for (const [id, job] of jobs) {
+      if (job.status !== "running" && job.finishedAt && now - job.finishedAt > JOB_RETENTION_MS) {
+        jobs.delete(id);
+      }
+    }
+  }
+
+  function shutdown() {
+    for (const job of jobs.values()) {
+      if (job.hardTimer) clearTimeout(job.hardTimer);
+      if (job.status === "running") {
+        killProcessTree(job.child, platform);
+      }
+    }
+    jobs.clear();
+  }
 
   function getAdvertisedTools({ gatewayReady = false } = {}) {
     const base = [...TURBO_TOOLS];
     if (enableTailnetBridge) base.push(...TAILNET_BRIDGE_TOOLS);
-    if (!gatewayReady && fastPathStandardTools) {
+    // Keep tool schema ultra-lean for web LLMs (only 10 razor-sharp tools) unless legacy
+    // aliases are explicitly requested or gateway.mjs provides Desktop Commander tools.
+    if (!gatewayReady && exposeLegacyAliases && fastPathStandardTools) {
       base.push(...FAST_PATH_STANDARD_TOOLS);
     }
     return base;
@@ -508,7 +678,10 @@ export function createTurboEngine({
     return false;
   }
 
-  async function execReadSingleFile(filePath, { startLine = null, endLine = null, offset = null, length = null, lineNumbers = false, maxBytes = 512 * 1024 } = {}) {
+  async function execReadSingleFile(
+    filePath,
+    { startLine = null, endLine = null, offset = null, length = null, lineNumbers = false, maxBytes = 512 * 1024 } = {}
+  ) {
     const resolved = path.resolve(String(filePath));
     const buf = await fsp.readFile(resolved);
     if (isBinaryBuffer(buf)) {
@@ -606,107 +779,197 @@ export function createTurboEngine({
     return { root: resolvedRoot, count: entries.length, truncated, entries };
   }
 
-  async function runShellExec({ command, cwd, timeoutMs = 30000, maxOutputBytes = 262144, env, signal }) {
+  function formatExecCompactText(res) {
+    const header =
+      res.status === "running"
+        ? `[RUNNING job_id=${res.jobId} pid=${res.pid || "?"} elapsed=${res.durationMs}ms] Use turbo_job(action="wait", job_id="${res.jobId}") for more output.`
+        : `[EXIT ${res.exitCode}${res.timedOut ? " TIMEOUT" : ""}${res.aborted ? " ABORTED" : ""} elapsed=${res.durationMs}ms${res.truncated ? " TRUNCATED" : ""}]`;
+    const parts = [header];
+    if (res.stdout) parts.push(res.stdout.trimEnd());
+    if (res.stderr) parts.push("--- stderr ---\n" + res.stderr.trimEnd());
+    return parts.join("\n");
+  }
+
+  async function runShellExecWithPromotion({
+    command,
+    cwd,
+    yieldAfterMs = defaultYieldAfterMs,
+    timeoutMs = 600000,
+    background = false,
+    maxOutputBytes = 262144,
+    env,
+    signal
+  }) {
+    pruneOldJobs();
+    const activeCount = [...jobs.values()].filter((j) => j.status === "running").length;
+    if (activeCount >= MAX_ACTIVE_JOBS) {
+      return {
+        ok: false,
+        status: "error",
+        exitCode: -1,
+        stdout: "",
+        stderr: `Too many active background jobs (${activeCount}/${MAX_ACTIVE_JOBS}). Kill finished/unused jobs with turbo_job.`,
+        durationMs: 0
+      };
+    }
+
     const started = Date.now();
     const resolvedCwd = cwd ? path.resolve(String(cwd)) : process.cwd();
     const shellCmd = platform === "win32" ? "cmd.exe" : "/bin/sh";
     const shellArgs = platform === "win32" ? ["/d", "/s", "/c", command] : ["-lc", command];
+    const cap = Math.min(MAX_JOB_BUFFER_BYTES, maxOutputBytes);
 
-    return new Promise((resolve) => {
-      const child = spawn(shellCmd, shellArgs, {
-        cwd: resolvedCwd,
-        env: env && typeof env === "object" ? { ...process.env, ...Object.fromEntries(Object.entries(env).map(([k, v]) => [k, String(v)])) } : process.env,
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true
-      });
+    const child = spawn(shellCmd, shellArgs, {
+      cwd: resolvedCwd,
+      env:
+        env && typeof env === "object"
+          ? { ...process.env, ...Object.fromEntries(Object.entries(env).map(([k, v]) => [k, String(v)])) }
+          : process.env,
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true
+    });
 
-      let stdout = "";
-      let stderr = "";
-      let truncated = false;
-      let timedOut = false;
-      let aborted = false;
+    const jobId = `job_${crypto.randomBytes(4).toString("hex")}`;
+    const waiters = new Set();
+    const job = {
+      id: jobId,
+      command: command.slice(0, 240),
+      cwd: resolvedCwd,
+      pid: child.pid || null,
+      child,
+      status: "running",
+      exitCode: null,
+      signal: null,
+      stdout: "",
+      stderr: "",
+      truncated: false,
+      timedOut: false,
+      aborted: false,
+      startedAt: started,
+      finishedAt: null,
+      hardTimer: null,
+      waiters
+    };
 
-      const killChild = () => {
-        try {
-          if (platform === "win32" && child.pid) {
-            spawnSync("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, timeout: 5000 });
-          } else {
-            child.kill("SIGTERM");
-            setTimeout(() => {
-              try {
-                if (child.exitCode === null) child.kill("SIGKILL");
-              } catch {}
-            }, 1500).unref?.();
-          }
-        } catch {}
+    const notifyWaiters = () => {
+      for (const fn of [...waiters]) {
+        waiters.delete(fn);
+        fn();
+      }
+    };
+
+    const finalize = (code, sig, errMsg = "") => {
+      if (job.hardTimer) {
+        clearTimeout(job.hardTimer);
+        job.hardTimer = null;
+      }
+      if (errMsg) {
+        const res = appendBounded(job.stderr, errMsg, cap);
+        job.stderr = res.next;
+        if (res.truncated) job.truncated = true;
+      }
+      job.status = job.timedOut ? "timeout" : job.aborted ? "killed" : "exited";
+      job.exitCode = code;
+      job.signal = sig || null;
+      job.finishedAt = Date.now();
+      notifyWaiters();
+    };
+
+    job.hardTimer = setTimeout(() => {
+      if (job.status === "running") {
+        job.timedOut = true;
+        killProcessTree(child, platform);
+      }
+    }, timeoutMs);
+    job.hardTimer.unref?.();
+
+    child.stdout.on("data", (chunk) => {
+      const r = appendBounded(job.stdout, chunk.toString("utf8"), cap);
+      job.stdout = r.next;
+      if (r.truncated) job.truncated = true;
+    });
+    child.stderr.on("data", (chunk) => {
+      const r = appendBounded(job.stderr, chunk.toString("utf8"), cap);
+      job.stderr = r.next;
+      if (r.truncated) job.truncated = true;
+    });
+    child.on("error", (err) => finalize(-1, null, err.message));
+    child.on("close", (code, sig) => finalize(code, sig));
+
+    jobs.set(jobId, job);
+
+    // Explicit immediate background start (e.g. dev server)
+    if (background) {
+      await new Promise((r) => setTimeout(r, 60));
+      return {
+        ok: true,
+        status: job.status,
+        jobId: job.id,
+        pid: job.pid,
+        exitCode: job.exitCode,
+        stdout: job.stdout,
+        stderr: job.stderr,
+        truncated: job.truncated,
+        durationMs: Date.now() - started
       };
+    }
 
-      const timer = setTimeout(() => {
-        timedOut = true;
-        killChild();
-      }, timeoutMs);
-
+    // Wait up to yieldAfterMs; if it finishes quickly -> single round-trip!
+    // If still running -> promote seamlessly without killing so Cloudflare/Gemini Web never times out!
+    const waitWindow = Math.min(yieldAfterMs, timeoutMs);
+    await new Promise((resolve) => {
+      if (job.status !== "running") return resolve();
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(yieldTimer);
+        if (signal) signal.removeEventListener("abort", onAbort);
+        waiters.delete(done);
+        resolve();
+      };
+      const yieldTimer = setTimeout(done, waitWindow);
       const onAbort = () => {
-        aborted = true;
-        killChild();
+        job.aborted = true;
+        killProcessTree(child, platform);
+        done();
       };
       if (signal) {
         if (signal.aborted) onAbort();
         else signal.addEventListener("abort", onAbort, { once: true });
       }
-
-      child.stdout.on("data", (chunk) => {
-        const s = chunk.toString("utf8");
-        if (stdout.length < maxOutputBytes) {
-          const remain = maxOutputBytes - stdout.length;
-          stdout += s.slice(0, remain);
-          if (s.length > remain) truncated = true;
-        } else {
-          truncated = true;
-        }
-      });
-      child.stderr.on("data", (chunk) => {
-        const s = chunk.toString("utf8");
-        if (stderr.length < maxOutputBytes) {
-          const remain = maxOutputBytes - stderr.length;
-          stderr += s.slice(0, remain);
-          if (s.length > remain) truncated = true;
-        } else {
-          truncated = true;
-        }
-      });
-
-      child.on("error", (err) => {
-        clearTimeout(timer);
-        if (signal) signal.removeEventListener("abort", onAbort);
-        resolve({
-          ok: false,
-          exitCode: -1,
-          signal: null,
-          stdout,
-          stderr: err.message,
-          truncated,
-          timedOut,
-          aborted,
-          durationMs: Date.now() - started
-        });
-      });
-      child.on("close", (code, sig) => {
-        clearTimeout(timer);
-        if (signal) signal.removeEventListener("abort", onAbort);
-        resolve({
-          ok: code === 0 && !timedOut && !aborted,
-          exitCode: code,
-          signal: sig,
-          stdout,
-          stderr,
-          truncated,
-          timedOut,
-          aborted,
-          durationMs: Date.now() - started
-        });
-      });
+      waiters.add(done);
     });
+
+    if (job.status === "running") {
+      return {
+        ok: true,
+        status: "running",
+        promoted: true,
+        jobId: job.id,
+        pid: job.pid,
+        exitCode: null,
+        stdout: job.stdout,
+        stderr: job.stderr,
+        truncated: job.truncated,
+        durationMs: Date.now() - started
+      };
+    }
+
+    // Completed synchronously: remove from active job table to keep memory clean
+    jobs.delete(jobId);
+    return {
+      ok: job.exitCode === 0 && !job.timedOut && !job.aborted,
+      status: job.status,
+      exitCode: job.exitCode,
+      signal: job.signal,
+      stdout: job.stdout,
+      stderr: job.stderr,
+      truncated: job.truncated,
+      timedOut: job.timedOut,
+      aborted: job.aborted,
+      durationMs: Date.now() - started
+    };
   }
 
   async function executeTool(name, args = {}, { signal = null } = {}) {
@@ -747,12 +1010,102 @@ export function createTurboEngine({
           return r;
         });
 
-        return formatToolResult({
-          count: files.length,
-          totalBytes: usedBytes,
-          elapsedMs: Date.now() - started,
-          files
-        });
+        const compactText = files
+          .map((f) =>
+            f.ok
+              ? `=== ${f.path} (${f.startLine || 1}-${f.endLine || 0}/${f.totalLines || 0}${f.truncated ? ", truncated" : ""}) ===\n${f.content}`
+              : `=== ${f.path} [ERROR: ${f.error}] ===`
+          )
+          .join("\n\n");
+
+        return formatToolResult(
+          {
+            count: files.length,
+            totalBytes: usedBytes,
+            elapsedMs: Date.now() - started,
+            files
+          },
+          false,
+          compactText
+        );
+      }
+
+      if (name === "turbo_write_file") {
+        const targetPath = path.resolve(String(args.path || ""));
+        const content = String(args.content ?? "");
+        const bytes = Buffer.byteLength(content, "utf8");
+        if (bytes > MAX_WRITE_BYTES) {
+          return formatToolResult({ error: `Content exceeds ${MAX_WRITE_BYTES} bytes limit` }, true);
+        }
+        const append = Boolean(args.append);
+        const createDirs = args.create_dirs !== false;
+        if (createDirs) {
+          await fsp.mkdir(path.dirname(targetPath), { recursive: true });
+        }
+        if (append) {
+          await fsp.appendFile(targetPath, content, "utf8");
+        } else {
+          await fsp.writeFile(targetPath, content, "utf8");
+        }
+        const payload = {
+          ok: true,
+          path: targetPath,
+          mode: append ? "append" : "write",
+          bytes,
+          lines: content ? content.split(/\r?\n/).length : 0,
+          elapsedMs: Date.now() - started
+        };
+        return formatToolResult(payload, false, `${append ? "Appended" : "Wrote"} ${bytes} bytes (${payload.lines} lines) → ${targetPath}`);
+      }
+
+      if (name === "turbo_fs") {
+        const action = String(args.action || "").trim();
+        if (action === "mkdir") {
+          const target = path.resolve(String(args.path || ""));
+          await fsp.mkdir(target, { recursive: true });
+          const payload = { ok: true, action, path: target, elapsedMs: Date.now() - started };
+          return formatToolResult(payload, false, `Created directory ${target}`);
+        }
+        if (action === "move") {
+          const src = path.resolve(String(args.source || ""));
+          const dst = path.resolve(String(args.destination || ""));
+          await fsp.mkdir(path.dirname(dst), { recursive: true });
+          await fsp.rename(src, dst);
+          const payload = { ok: true, action, source: src, destination: dst, elapsedMs: Date.now() - started };
+          return formatToolResult(payload, false, `Moved ${src} → ${dst}`);
+        }
+        if (action === "copy") {
+          const src = path.resolve(String(args.source || ""));
+          const dst = path.resolve(String(args.destination || ""));
+          await fsp.mkdir(path.dirname(dst), { recursive: true });
+          await fsp.cp(src, dst, { recursive: args.recursive !== false, force: true });
+          const payload = { ok: true, action, source: src, destination: dst, elapsedMs: Date.now() - started };
+          return formatToolResult(payload, false, `Copied ${src} → ${dst}`);
+        }
+        if (action === "delete") {
+          const target = path.resolve(String(args.path || ""));
+          if (isDangerousDeleteTarget(target, platform)) {
+            return formatToolResult({ error: `Refused to delete protected root/home path: ${target}` }, true);
+          }
+          await fsp.rm(target, { recursive: Boolean(args.recursive), force: false });
+          const payload = { ok: true, action, path: target, elapsedMs: Date.now() - started };
+          return formatToolResult(payload, false, `Deleted ${target}`);
+        }
+        if (action === "stat") {
+          const target = path.resolve(String(args.path || ""));
+          const st = await fsp.stat(target);
+          return formatToolResult({
+            ok: true,
+            action,
+            path: target,
+            size: st.size,
+            isFile: st.isFile(),
+            isDirectory: st.isDirectory(),
+            modified: st.mtime.toISOString(),
+            elapsedMs: Date.now() - started
+          });
+        }
+        return formatToolResult({ error: `Unknown turbo_fs action "${action}"` }, true);
       }
 
       if (name === "turbo_search") {
@@ -775,15 +1128,21 @@ export function createTurboEngine({
           res = await execNativeAsyncSearch({ rootPath, query, isRegex, caseSensitive, glob, maxResults, policy, signal });
         }
 
-        return formatToolResult({
-          engine: res.engine,
-          root: rootPath,
-          query,
-          matchCount: res.matches.length,
-          truncated: res.truncated,
-          elapsedMs: Date.now() - started,
-          matches: res.matches
-        });
+        const compactLines = res.matches.map((m) => `${path.relative(rootPath, m.file) || m.file}:${m.line}: ${m.text}`);
+        const header = `[${res.engine}] ${res.matches.length} match(es) in ${Date.now() - started}ms${res.truncated ? " (truncated)" : ""}`;
+        return formatToolResult(
+          {
+            engine: res.engine,
+            root: rootPath,
+            query,
+            matchCount: res.matches.length,
+            truncated: res.truncated,
+            elapsedMs: Date.now() - started,
+            matches: res.matches
+          },
+          false,
+          compactLines.length ? `${header}\n${compactLines.join("\n")}` : header
+        );
       }
 
       if (name === "turbo_tree") {
@@ -795,7 +1154,10 @@ export function createTurboEngine({
           sizes: Boolean(args.sizes),
           signal
         });
-        return formatToolResult({ ...tree, elapsedMs: Date.now() - started });
+        const compact =
+          `${tree.root} (${tree.count} entries${tree.truncated ? ", truncated" : ""})\n` +
+          tree.entries.map((e) => (e.size !== undefined ? `${e.path} (${e.size}B)` : e.path)).join("\n");
+        return formatToolResult({ ...tree, elapsedMs: Date.now() - started }, false, compact);
       }
 
       if (name === "turbo_edit") {
@@ -803,7 +1165,6 @@ export function createTurboEngine({
         if (edits.length === 0) return formatToolResult({ error: "edits must be a non-empty array" }, true);
         const dryRun = Boolean(args.dry_run);
 
-        // Phase 1: load unique target files and validate ALL edits in memory before touching disk
         const fileBuffers = new Map();
         const fileStats = new Map();
         for (const edit of edits) {
@@ -833,7 +1194,6 @@ export function createTurboEngine({
           fileStats.get(resolved).replacements += edit.replace_all ? occurrences : 1;
         }
 
-        // Phase 2: commit all validated files in parallel
         if (!dryRun) {
           await runPool([...fileBuffers.entries()], 8, ([filePath, content]) => fsp.writeFile(filePath, content, "utf8"));
         }
@@ -843,22 +1203,105 @@ export function createTurboEngine({
           replacements: st.replacements,
           linesDelta: fileBuffers.get(st.path).split(/\r?\n/).length - st.beforeLines
         }));
-        return formatToolResult({
-          ok: true,
-          dryRun,
-          appliedCount: edits.length,
-          files,
-          elapsedMs: Date.now() - started
-        });
+        const summary =
+          `${dryRun ? "[DRY-RUN] " : ""}Applied ${edits.length} edit(s) across ${files.length} file(s):\n` +
+          files.map((f) => `- ${f.path}: ${f.replacements} replacement(s), Δ${f.linesDelta >= 0 ? "+" : ""}${f.linesDelta} lines`).join("\n");
+        return formatToolResult({ ok: true, dryRun, appliedCount: edits.length, files, elapsedMs: Date.now() - started }, false, summary);
       }
 
       if (name === "turbo_exec") {
         const command = String(args.command || "").trim();
         if (!command) return formatToolResult({ error: "Empty command" }, true);
-        const timeoutMs = Math.min(240000, Math.max(100, Number(args.timeout_ms) || 30000));
+        const yieldAfterMs = Math.min(55000, Math.max(100, Number(args.yield_after_ms) || defaultYieldAfterMs));
+        const timeoutMs = Math.min(3600000, Math.max(100, Number(args.timeout_ms) || 600000));
         const maxOutputBytes = Math.min(2 * 1024 * 1024, Math.max(1024, Number(args.max_output_bytes) || 256 * 1024));
-        const res = await runShellExec({ command, cwd: args.cwd, timeoutMs, maxOutputBytes, env: args.env, signal });
-        return formatToolResult(res, !res.ok);
+        const res = await runShellExecWithPromotion({
+          command,
+          cwd: args.cwd,
+          yieldAfterMs,
+          timeoutMs,
+          background: Boolean(args.background),
+          maxOutputBytes,
+          env: args.env,
+          signal
+        });
+        return formatToolResult(res, !res.ok, formatExecCompactText(res));
+      }
+
+      if (name === "turbo_job") {
+        pruneOldJobs();
+        const action = String(args.action || "").trim();
+        if (action === "list") {
+          const list = [...jobs.values()].map((j) => ({
+            jobId: j.id,
+            status: j.status,
+            pid: j.pid,
+            exitCode: j.exitCode,
+            command: j.command,
+            cwd: j.cwd,
+            elapsedMs: (j.finishedAt || Date.now()) - j.startedAt,
+            stdoutBytes: j.stdout.length,
+            stderrBytes: j.stderr.length
+          }));
+          return formatToolResult({ count: list.length, jobs: list });
+        }
+
+        const jobId = String(args.job_id || "").trim();
+        const job = jobs.get(jobId);
+        if (!job) return formatToolResult({ error: `Unknown job_id "${jobId}"` }, true);
+
+        if (action === "kill") {
+          job.aborted = true;
+          killProcessTree(job.child, platform);
+          return formatToolResult({ ok: true, jobId, status: "killed", pid: job.pid });
+        }
+
+        if (action === "input") {
+          if (job.status !== "running" || !job.child?.stdin?.writable) {
+            return formatToolResult({ error: `Job "${jobId}" is not accepting stdin (status=${job.status})` }, true);
+          }
+          const text = String(args.input ?? "");
+          job.child.stdin.write(text);
+          return formatToolResult({ ok: true, jobId, bytesWritten: Buffer.byteLength(text, "utf8") });
+        }
+
+        if (action === "wait" && job.status === "running") {
+          const waitMs = Math.min(50000, Math.max(100, Number(args.wait_ms) || 20000));
+          await new Promise((resolve) => {
+            if (job.status !== "running") return resolve();
+            let doneFlag = false;
+            const done = () => {
+              if (doneFlag) return;
+              doneFlag = true;
+              clearTimeout(t);
+              if (signal) signal.removeEventListener("abort", done);
+              job.waiters.delete(done);
+              resolve();
+            };
+            const t = setTimeout(done, waitMs);
+            if (signal) {
+              if (signal.aborted) done();
+              else signal.addEventListener("abort", done, { once: true });
+            }
+            job.waiters.add(done);
+          });
+        }
+
+        const offset = Math.max(0, Number(args.offset) || 0);
+        const payload = {
+          ok: job.status === "running" || job.exitCode === 0,
+          jobId: job.id,
+          status: job.status,
+          pid: job.pid,
+          exitCode: job.exitCode,
+          stdout: offset > 0 ? job.stdout.slice(offset) : job.stdout,
+          stderr: offset > 0 ? job.stderr.slice(offset) : job.stderr,
+          stdoutLength: job.stdout.length,
+          stderrLength: job.stderr.length,
+          truncated: job.truncated,
+          durationMs: (job.finishedAt || Date.now()) - job.startedAt
+        };
+        return formatToolResult(payload, !payload.ok, formatExecCompactText(payload));
       }
 
       if (name === "turbo_sysinfo") {
@@ -872,6 +1315,7 @@ export function createTurboEngine({
           platform: process.platform,
           arch: process.arch,
           release: os.release(),
+          cwd: process.cwd(),
           nodeVersion: process.version,
           cpuCount: os.cpus().length,
           loadAvg: os.loadavg(),
@@ -881,6 +1325,7 @@ export function createTurboEngine({
             used: Math.round((os.totalmem() - os.freemem()) / 1048576)
           },
           uptimeSec: Math.round(os.uptime()),
+          activeJobs: [...jobs.values()].filter((j) => j.status === "running").length,
           ripgrepAvailable: hasRipgrep(),
           network: nets
         };
@@ -918,19 +1363,29 @@ export function createTurboEngine({
                 tool: subTool,
                 ok: !res.isError,
                 elapsedMs: Date.now() - subStart,
-                ...(res.structuredContent !== undefined ? { structuredContent: res.structuredContent } : { text: res.content?.[0]?.text || "" })
+                text: res.content?.[0]?.text || "",
+                ...(res.structuredContent !== undefined ? { structuredContent: res.structuredContent } : {})
               };
             }
             if (typeof fallbackForwarder === "function") {
               const fb = await fallbackForwarder({ tool: subTool, arguments: subArgs, signal });
               return { index, tool: subTool, ...fb, elapsedMs: Date.now() - subStart };
             }
-            return { index, tool: subTool, ok: false, error: `Tool "${subTool}" unavailable while local gateway is offline`, elapsedMs: Date.now() - subStart };
+            return {
+              index,
+              tool: subTool,
+              ok: false,
+              error: `Tool "${subTool}" unavailable (use turbo_* tools or start with --with-dc)`,
+              elapsedMs: Date.now() - subStart
+            };
           } catch (e) {
             return { index, tool: subTool, ok: false, error: e?.message || "Sub-call failed", elapsedMs: Date.now() - subStart };
           }
         });
         const okCount = results.filter((r) => r.ok).length;
+        const compact = results
+          .map((r) => `[#${r.index} ${r.tool} ${r.ok ? "OK" : "ERR"} ${r.elapsedMs}ms]\n${r.text || r.error || ""}`)
+          .join("\n\n");
         return formatToolResult(
           {
             count: results.length,
@@ -939,7 +1394,8 @@ export function createTurboEngine({
             elapsedMs: Date.now() - started,
             results
           },
-          okCount === 0 && results.length > 0
+          okCount === 0 && results.length > 0,
+          compact
         );
       }
 
@@ -999,10 +1455,7 @@ export function createTurboEngine({
           length: typeof args.length === "number" ? args.length : null,
           lineNumbers: false
         });
-        return {
-          content: [{ type: "text", text: r.content }],
-          isError: false
-        };
+        return { content: [{ type: "text", text: r.content }], isError: false };
       }
 
       if (name === "read_multiple_files") {
@@ -1061,6 +1514,7 @@ export function createTurboEngine({
     getAdvertisedTools,
     canHandleTool,
     executeTool,
+    shutdown,
     enableTailnetBridge
   };
 }

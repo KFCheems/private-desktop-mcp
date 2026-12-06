@@ -1,14 +1,15 @@
 {
   "name": "@juexibobi/private-desktop-mcp",
-  "version": "0.7.0",
-  "description": "Private multi-device Desktop Commander MCP connector for Cloudflare Workers and Tailscale P2P / Mesh Hub",
+  "version": "0.8.0",
+  "description": "Ultra-fast zero-hop multi-device local PC MCP bridge for Gemini Web, Claude, Codex & Tailscale Mesh",
   "license": "MIT",
   "type": "module",
   "engines": {
     "node": ">=20.18.1"
   },
   "bin": {
-    "private-desktop-mcp": "bin/cli.mjs"
+    "private-desktop-mcp": "bin/cli.mjs",
+    "pcc": "bin/cli.mjs"
   },
   "files": [
     "bin/cli.mjs",
@@ -37,7 +38,8 @@
   },
   "homepage": "https://github.com/KFCheems/private-desktop-mcp",
   "scripts": {
-    "test": "node --check core/mcp-hub.mjs && node --check bin/cli.mjs && node --check bin/turbo-engine.mjs && node --check bin/local-bridge.mjs && node --check bin/tailscale.mjs && node --check bin/tailscale-node.mjs && node --check bin/tailscale-hub.mjs && node --check bin/policy.mjs && node --check bin/client-setup.mjs && node --check bin/relay-auth.mjs && node --check bin/proxy.mjs && node --check gateway.mjs && node --check worker/index.mjs && node --check worker/auth.mjs && node --test tests/*.test.mjs"
+    "test": "node --check core/mcp-hub.mjs && node --check bin/cli.mjs && node --check bin/turbo-engine.mjs && node --check bin/local-bridge.mjs && node --check bin/tailscale.mjs && node --check bin/tailscale-node.mjs && node --check bin/tailscale-hub.mjs && node --check bin/policy.mjs && node --check bin/client-setup.mjs && node --check bin/relay-auth.mjs && node --check bin/proxy.mjs && node --check gateway.mjs && node --check worker/index.mjs && node --check worker/auth.mjs && node --test tests/*.test.mjs",
+    "deploy:worker": "npx wrangler deploy"
   },
   "dependencies": {
     "@modelcontextprotocol/client": "2.3.1",

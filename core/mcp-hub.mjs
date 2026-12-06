@@ -235,9 +235,31 @@ export function jsonRpcResult(id, payload, isError = false) {
   });
 }
 
+export function sanitizeContext(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const cleanStr = (v, max) =>
+    String(v || "")
+      .replace(/[\r\n\t\x00-\x1f]/g, " ")
+      .trim()
+      .slice(0, max);
+  const out = {};
+  const username = cleanStr(raw.username, 64);
+  const shell = cleanStr(raw.shell, 32);
+  const cwd = cleanStr(raw.cwd, 260);
+  const homeDir = cleanStr(raw.homeDir, 200);
+  const gitBranch = cleanStr(raw.gitBranch, 64);
+  if (username) out.username = username;
+  if (shell) out.shell = shell;
+  if (cwd) out.cwd = cwd;
+  if (homeDir) out.homeDir = homeDir;
+  if (gitBranch) out.gitBranch = gitBranch;
+  if (typeof raw.ripgrep === "boolean") out.ripgrep = raw.ripgrep;
+  return Object.keys(out).length > 0 ? out : null;
+}
+
 export function buildRelayInstructions(
   devices = [],
-  { version = "0.7.0", hubLabel = "Private Desktop MCP Relay", extraHint = "" } = {}
+  { version = "0.8.0", hubLabel = "Private Desktop MCP Relay", extraHint = "" } = {}
 ) {
   const online = devices.filter((d) => d.online);
   const selected = devices.find((d) => d.selected);
@@ -247,7 +269,14 @@ export function buildRelayInstructions(
           const transportTag = d.transport ? `, ${d.transport}` : "";
           const roTag = d.readOnly || d.clientMode === "READONLY" ? ", READONLY" : "";
           const selTag = d.selected ? ", SELECTED" : "";
-          return `${d.name} (${String(d.id).slice(0, 8)}…: ${d.online ? "ONLINE" : "offline"}, ${d.platform || "unknown"}${transportTag}${roTag}${selTag})`;
+          const ctx = d.context;
+          const ctxParts = [];
+          if (ctx?.username) ctxParts.push(`user=${ctx.username}`);
+          if (ctx?.shell) ctxParts.push(`shell=${ctx.shell}`);
+          if (ctx?.cwd) ctxParts.push(`cwd=${ctx.cwd}`);
+          if (ctx?.gitBranch) ctxParts.push(`git=${ctx.gitBranch}`);
+          const ctxTag = ctxParts.length ? ` [${ctxParts.join(", ")}]` : "";
+          return `${d.name} (${String(d.id).slice(0, 8)}…: ${d.online ? "ONLINE" : "offline"}, ${d.platform || "unknown"}${transportTag}${roTag}${selTag})${ctxTag}`;
         })
         .join("; ")
     : "none connected yet";
@@ -256,7 +285,12 @@ export function buildRelayInstructions(
     `[${hubLabel} v${version}] ` +
     `Devices (${online.length}/${devices.length} online): ${deviceSummary}. ` +
     (selected ? `Active target: ${selected.name} (${selected.id}). ` : "") +
-    "Multi-device controls: call `relay_list_devices` to inspect machines, `relay_select_device` to switch active target, `relay_ping_device` to test latency, `relay_set_device_policy` to toggle read-only locks, `relay_batch` to fan out parallel calls across devices in 1 round-trip, or pass `_device: \"<device_name_or_id>\"` on any tool call. Prefer `turbo_*` tools (`turbo_batch`, `turbo_read_files`, `turbo_search`, `turbo_tree`, `turbo_edit`, `turbo_exec`, `turbo_sysinfo`) when available for 10x-100x faster execution. " +
+    "Execution playbook (optimize latency & round-trips): " +
+    "1) Batch independent operations in 1 round-trip with `turbo_batch` (single machine) or `relay_batch` (multi-machine); " +
+    "2) Use `turbo_tree`, `turbo_search` (ripgrep), and `turbo_read_files` to inspect projects in 1-2 calls; " +
+    "3) Edit atomically with `turbo_edit` / `turbo_write_file` / `turbo_fs`; " +
+    "4) Run commands via `turbo_exec` (long builds/servers auto-promote to a background `job_id` — manage via `turbo_job` so cloud requests never time out); " +
+    "5) Multi-device controls: `relay_list_devices`, `relay_select_device`, `relay_ping_device`, `relay_set_device_policy`, or `_device` per call. " +
     "Resources `relay://devices`, `relay://status`, and `relay://audit` are always available." +
     (extraHint ? ` ${extraHint}` : "")
   );
@@ -407,7 +441,7 @@ export function resolveDeviceFromList(devices = [], query = "") {
 export function buildEdgeInitializePayload(
   rpc,
   devices = [],
-  { serverName = "private-desktop-mcp-relay", version = "0.7.0", hubLabel = "Private Desktop MCP Relay", extraHint = "" } = {}
+  { serverName = "private-desktop-mcp-relay", version = "0.8.0", hubLabel = "Private Desktop MCP Relay", extraHint = "" } = {}
 ) {
   const requestedVersion = rpc?.params?.protocolVersion;
   const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVersion)

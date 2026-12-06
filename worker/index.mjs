@@ -14,6 +14,7 @@ import {
   constantTimeEqual,
   sanitizeLabel,
   sanitizeShort,
+  sanitizeContext,
   buildRelayInstructions,
   injectMetaToolsIntoBody,
   enrichInitializeBody,
@@ -25,7 +26,7 @@ import {
   buildSelfHealingDeviceErrorPayload
 } from "../core/mcp-hub.mjs";
 
-export const WORKER_VERSION = "0.7.0";
+export const WORKER_VERSION = "0.8.0";
 export { SUPPORTED_PROTOCOL_VERSIONS, RELAY_META_TOOLS, RELAY_RESOURCES, RELAY_PROMPTS };
 
 const DEFAULT_SHARED_HOSTS = ["private-desktop-device-relay.ljx2043979076.workers.dev"];
@@ -153,6 +154,7 @@ export class DeviceHub {
     this.inflight = new Map();
     this.pings = new Map();
     this.toolManifests = new Map();
+    this.deviceContexts = new Map();
     this.auditInitialized = false;
     this.auditFallback = [];
 
@@ -280,6 +282,7 @@ export class DeviceHub {
     const selected = await this.ctx.storage.get("selected");
     return [...r.values()].map((d) => {
       const conn = online.get(d.id);
+      const context = conn ? this.deviceContexts.get(d.id) || null : null;
       return {
         id: d.id,
         name: d.name,
@@ -291,7 +294,8 @@ export class DeviceHub {
         clientMode: conn?.meta?.clientMode || d.clientMode || "FULL",
         readOnly: Boolean(d.readOnly),
         online: Boolean(conn),
-        selected: selected === d.id
+        selected: selected === d.id,
+        ...(context ? { context } : {})
       };
     });
   }
@@ -1236,6 +1240,8 @@ export class DeviceHub {
           .filter((t) => t && typeof t === "object" && typeof t.name === "string" && t.name.length > 0 && t.name.length <= 128)
           .slice(0, 250);
         this.toolManifests.set(meta.deviceId, { tools: sanitizedTools, updatedAt: Date.now() });
+        const ctx = sanitizeContext(d.context);
+        if (ctx) this.deviceContexts.set(meta.deviceId, ctx);
       }
       return;
     }
@@ -1267,6 +1273,7 @@ export class DeviceHub {
     const meta = ws.deserializeAttachment?.();
     if (meta?.deviceId) {
       this.toolManifests.delete(meta.deviceId);
+      this.deviceContexts.delete(meta.deviceId);
       try {
         const stored = await this.ctx.storage.get("device:" + meta.deviceId);
         if (stored) {

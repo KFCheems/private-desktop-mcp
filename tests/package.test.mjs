@@ -8,6 +8,7 @@ import {spawnSync} from "node:child_process";
 test("package entrypoints and canonical remote URL",()=>{
  const pkg=JSON.parse(fs.readFileSync("package.json","utf8"));
  assert.equal(pkg.bin["private-desktop-mcp"],"bin/cli.mjs");
+ assert.equal(pkg.bin.pcc,"bin/cli.mjs");
  assert.equal(pkg.private,undefined);
  assert.match(pkg.name,/^@juexibobi\/private-desktop-mcp$/);
  const cli=fs.readFileSync("bin/cli.mjs","utf8");

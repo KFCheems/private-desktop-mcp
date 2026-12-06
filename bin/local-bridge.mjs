@@ -62,7 +62,7 @@ export function createLocalBridge({
   policy,
   isGatewayHealthy,
   turboEngine = null,
-  version = "0.7.0",
+  version = "0.8.0",
   getExtraSecrets = () => [],
   defaultTimeoutMs = 70000,
   maxResponseBytes = 8 * 1024 * 1024,
@@ -252,7 +252,7 @@ export function createLocalBridge({
           id: parsedRpc.id ?? null,
           result: {
             protocolVersion,
-            capabilities: { tools: { listChanged: true } },
+            capabilities: { tools: { listChanged: true }, resources: {}, prompts: {} },
             serverInfo: { name: "private-desktop-mcp-turbo", version }
           }
         });
@@ -284,6 +284,36 @@ export function createLocalBridge({
           status: 200,
           headers: { "content-type": "application/json" },
           body: pingBody,
+          maxBytes,
+          isTurbo: true
+        });
+      }
+      if (parsedRpc.method === "resources/list") {
+        const body = JSON.stringify({ jsonrpc: "2.0", id: parsedRpc.id ?? null, result: { resources: [] } });
+        return applyDlpAndFinalize({
+          reqId,
+          callId,
+          name,
+          prefix,
+          started,
+          status: 200,
+          headers: { "content-type": "application/json" },
+          body,
+          maxBytes,
+          isTurbo: true
+        });
+      }
+      if (parsedRpc.method === "prompts/list") {
+        const body = JSON.stringify({ jsonrpc: "2.0", id: parsedRpc.id ?? null, result: { prompts: [] } });
+        return applyDlpAndFinalize({
+          reqId,
+          callId,
+          name,
+          prefix,
+          started,
+          status: 200,
+          headers: { "content-type": "application/json" },
+          body,
           maxBytes,
           isTurbo: true
         });

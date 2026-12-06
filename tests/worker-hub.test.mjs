@@ -759,7 +759,7 @@ test("DeviceHub supports relay_batch multi-device parallel fan-out, edge manifes
       })
     );
 
-    // 1. Device pushes tool manifest -> tools/list served from Edge Cache without crossing WS!
+    // 1. Device pushes tool manifest + Turn-0 workspace context -> tools/list served from Edge Cache & initialize injects cwd/git!
     await hub.webSocketMessage(
       devA.serverWs,
       JSON.stringify({
@@ -767,9 +767,21 @@ test("DeviceHub supports relay_batch multi-device parallel fan-out, edge manifes
         tools: [
           { name: "turbo_read_files", inputSchema: { type: "object", properties: {} } },
           { name: "turbo_exec", inputSchema: { type: "object", properties: {} } }
-        ]
+        ],
+        context: {
+          username: "alice",
+          shell: "zsh",
+          cwd: "/home/alice/my-app",
+          gitBranch: "main"
+        }
       })
     );
+    const devicesWithCtx = await hub.list();
+    assert.equal(devicesWithCtx.find((d) => d.id === devA.creds.deviceId).context.cwd, "/home/alice/my-app");
+    const initCtxRes = await hub.buildEdgeInitializeResponse({ id: 99, params: { protocolVersion: "2025-06-18" } });
+    const initCtxJson = await initCtxRes.json();
+    assert.match(initCtxJson.result.instructions, /cwd=\/home\/alice\/my-app/);
+    assert.match(initCtxJson.result.instructions, /git=main/);
     const cachedToolsRes = await hub.fetch(
       new Request(`${base}/mcp`, {
         method: "POST",

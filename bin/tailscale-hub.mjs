@@ -18,6 +18,7 @@ import {
   sanitizeLabel,
   sanitizeShort,
   sanitizeDeviceId,
+  sanitizeContext,
   injectMetaToolsIntoBody,
   enrichInitializeBody,
   injectRelayResourcesIntoBody,
@@ -162,7 +163,7 @@ async function runWithConcurrency(items, limit, worker) {
  */
 export class TailnetMeshHub {
   constructor({
-    version = "0.7.0",
+    version = "0.8.0",
     statePath = "",
     staticPeers = [],
     localDevice = null,
@@ -221,6 +222,7 @@ export class TailnetMeshHub {
     this.discoveredDevices = new Map(); // deviceId -> device record with endpointBase/mcpUrl/nodeInfoUrl
     this.upstreamSessions = new Map(); // deviceId -> { sessionId, protocolVersion }
     this.toolManifests = new Map(); // deviceId -> { tools, expiresAt }
+    this.deviceContexts = new Map(); // deviceId -> sanitized machine context
     this.lastDiscoveryAt = 0;
     this.discoveryPromise = null;
     this.lastTailscaleStatus = null;
@@ -409,6 +411,7 @@ export class TailnetMeshHub {
                 mcpUrl: probe.mcpUrl,
                 online: true,
                 lastSeen: new Date().toISOString(),
+                ...(sanitizeContext(info.context) ? { context: sanitizeContext(info.context) } : {}),
                 source: "tailscale-discovery"
               });
             }
@@ -445,6 +448,7 @@ export class TailnetMeshHub {
               mcpUrl: spec.mcpUrl,
               online: true,
               lastSeen: new Date().toISOString(),
+              ...(sanitizeContext(info.context) ? { context: sanitizeContext(info.context) } : {}),
               source: "static-peer"
             });
           } else {
@@ -541,6 +545,7 @@ export class TailnetMeshHub {
       seen.add(d.id);
       const conn = this.wsConnections.get(d.id);
       const online = Boolean(conn && conn.ws.readyState === WebSocket.OPEN);
+      const context = online ? this.deviceContexts.get(d.id) || null : null;
       out.push(
         applyOverlay({
           id: d.id,
@@ -554,6 +559,7 @@ export class TailnetMeshHub {
           readOnly: Boolean(d.readOnly),
           transport: "relay-ws",
           online,
+          ...(context ? { context } : {}),
           source: "ws-relay"
         })
       );
@@ -1504,6 +1510,8 @@ export class TailnetMeshHub {
           .filter((t) => t && typeof t === "object" && typeof t.name === "string" && t.name.length > 0 && t.name.length <= 128)
           .slice(0, 250);
         this.toolManifests.set(device.id, { tools: sanitizedTools, expiresAt: Date.now() + 300000 });
+        const ctx = sanitizeContext(d.context);
+        if (ctx) this.deviceContexts.set(device.id, ctx);
         return;
       }
       if (d?.kind === "pong" && d.id && this.wsPings.has(d.id)) {
@@ -1532,6 +1540,7 @@ export class TailnetMeshHub {
 
     const onDisconnect = () => {
       this.toolManifests.delete(device.id);
+      this.deviceContexts.delete(device.id);
       const current = this.wsConnections.get(device.id);
       if (current?.ws === ws) this.wsConnections.delete(device.id);
       for (const [reqId, p] of this.wsInflight) {

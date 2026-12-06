@@ -45,6 +45,31 @@ npx.cmd --yes --prefer-online --package=@juexibobi/private-desktop-mcp@latest --
 
 Each release gets its own immutable npm version. **Do not overwrite a fixed `.tgz` at a stable URL**: npm caching might start an old version.
 
+## Quickest Start for Gemini Web (3 Steps Total, <30ms Boot)
+
+Run Google's web-only Gemini models directly against your local Windows / macOS / Linux PC with minimal steps and maximum speed:
+
+1. **Install once globally (optional, gives you the instant 3-letter `pcc` command with zero `npx` delay)**:
+   ```bash
+   npm i -g @juexibobi/private-desktop-mcp
+   ```
+2. **Bind in Gemini Web** ("连接到 MCP 服务器"):
+   - **MCP 服务器网址**: `https://private-desktop-device-relay.ljx2043979076.workers.dev/mcp`
+   - **OAuth 客户端 ID / 密钥**: **Leave blank** (Cloudflare Access MCP OAuth dynamic registration handles sign-in automatically).
+3. **Run `pcc` inside any project folder** (or `npx @juexibobi/private-desktop-mcp`):
+   ```bash
+   pcc
+   ```
+   - Starts in **<30ms** (~35MB RAM, **0 external child processes**) with 10 razor-sharp native Turbo tools (`turbo_batch`, `turbo_read_files`, `turbo_write_file`, `turbo_edit`, `turbo_fs`, `turbo_search`, `turbo_tree`, `turbo_exec` with auto-async background promotion, `turbo_job`, `turbo_sysinfo`).
+   - Automatically pushes your live `cwd`, `username`, `shell`, `os`, and `git` branch to Gemini Web on Turn 0 (saving 2–3 discovery round-trips on every chat!) and serves `tools/list` from the Cloudflare Edge in `<2ms`.
+   - Connects **Cloudflare Relay** (for Gemini Web) AND auto-enables **Tailscale P2P** when Tailscale is running. *(Pass `--with-dc` if you also want legacy Desktop Commander tools, or `--bridge-tailnet` so Gemini Web can control all other Tailscale computers in your tailnet through this machine!)*
+
+## What's new in v0.8.0 (Gemini Web Zero-Friction & Peak-Speed Edition)
+
+- **3-Letter `pcc` Binary & Zero-Subcommand Default**: Running bare `pcc` (or `npx @juexibobi/private-desktop-mcp`) starts the unified `up` daemon directly in **Native Turbo Mode** (0 external Desktop Commander child processes by default -> `<30ms` cold start, ~35MB RAM, ~80% smaller tool schema tokens for Gemini Web; pass `--with-dc` or `--servers` to opt into external gateways).
+- **Complete 10-Tool Native Local OS Engine (`bin/turbo-engine.mjs`)**: Added `turbo_write_file` (create/overwrite/append with auto-mkdir), `turbo_fs` (`mkdir`/`move`/`copy`/`delete`/`stat` with root/home delete guard), **auto-async `turbo_exec`** (commands running >25s automatically promote into managed background jobs instead of hitting Cloudflare's 75s / Gemini Web's tool timeout!), and **`turbo_job`** (`list`/`wait`/`output`/`input`/`kill`) for builds, test suites, and dev servers.
+- **Turn-0 Workspace Context Injection & Compact Wire Text**: Connectors push live `{ cwd, username, shell, homeDir, gitBranch }` inside the WS `manifest` frame and `/pcc/node-info`, injected directly into `initialize.result.instructions` so Gemini Web knows your exact workspace on Turn 0; responses use compact LLM-optimal text without duplicate pretty-printed JSON bloat.
+
 ## What's new in v0.7.0 (Turbo Unified Edition: `up` + Zero-Hop In-Process Engine)
 
 - **All-in-One Unified Command (`private-desktop-mcp up`)**: One command starts the **In-Process Turbo Engine** (ready in `<50ms`, warming up Desktop Commander asynchronously in the background), connects **Cloudflare Relay** (for Cloud Gemini Web / Claude Web / mobile), AND auto-enables **Tailscale P2P** whenever Tailscale is running. Pass `--bridge-tailnet` so a single Cloudflare-connected machine bridges Cloud AI to **every** Tailscale node in your tailnet (`turbo_tailnet_peers` + `turbo_tailnet_call`), or `--with-hub` to embed the local multi-device Mesh Hub in the same process.

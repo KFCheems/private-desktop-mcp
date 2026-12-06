@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { createPolicy, evaluateToolCall } from "../bin/policy.mjs";
-import { createTurboEngine } from "../bin/turbo-engine.mjs";
+import { createTurboEngine, collectMachineContext } from "../bin/turbo-engine.mjs";
 import { createLocalBridge } from "../bin/local-bridge.mjs";
 
 test("TurboEngine executes parallel reads, search, tree, atomic edit, exec, sysinfo, and batch in-process", async () => {
@@ -240,11 +240,95 @@ test("LocalBridge with TurboEngine serves instant-ready calls with offline gatew
     assert.equal(roBatch.blocked, false);
     assert.equal(JSON.parse(roBatch.body).result.structuredContent.okCount, 2);
     assert.equal(gatewayFetchCount, 0);
+
+    // 8. Native-only LocalBridge handles resources/list and prompts/list cleanly when gateway is absent
+    const resList = await bridge.forwardRequest({ body: JSON.stringify({ jsonrpc: "2.0", id: 8, method: "resources/list" }) });
+    assert.equal(resList.status, 200);
+    assert.deepEqual(JSON.parse(resList.body).result.resources, []);
+    const promptList = await bridge.forwardRequest({ body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "prompts/list" }) });
+    assert.equal(promptList.status, 200);
+    assert.deepEqual(JSON.parse(promptList.body).result.prompts, []);
   } finally {
+    turboEngine.shutdown();
     fs.rmSync(tmpDir, { recursive: true, force: true });
     try {
       fs.unlinkSync(outsideFile);
     } catch {}
+  }
+});
+
+test("TurboEngine supports turbo_write_file, turbo_fs, auto-async turbo_exec promotion, turbo_job lifecycle, and lean 10-tool schema", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pcc-turbo-v08-"));
+  const policy = createPolicy({ allowDirs: [tmpDir], dlp: true });
+  const engine = createTurboEngine({ policy, defaultYieldAfterMs: 150 });
+
+  try {
+    // 1. Lean default schema advertises only the 10 orthogonal Turbo tools (no legacy bloat)
+    const advertised = engine.getAdvertisedTools({ gatewayReady: false });
+    assert.equal(advertised.length, 10);
+    assert.ok(advertised.some((t) => t.name === "turbo_write_file"));
+    assert.ok(advertised.some((t) => t.name === "turbo_fs"));
+    assert.ok(advertised.some((t) => t.name === "turbo_job"));
+    assert.ok(!advertised.some((t) => t.name === "read_file"));
+
+    // 2. turbo_write_file creates nested dirs, writes, and appends
+    const nestedFile = path.join(tmpDir, "deep", "hello.txt");
+    const w1 = await engine.executeTool("turbo_write_file", { path: nestedFile, content: "line1\n" });
+    assert.equal(w1.isError, false);
+    const w2 = await engine.executeTool("turbo_write_file", { path: nestedFile, content: "line2\n", append: true });
+    assert.equal(w2.isError, false);
+    assert.equal(fs.readFileSync(nestedFile, "utf8"), "line1\nline2\n");
+
+    // 3. turbo_fs mkdir, copy, move, stat, delete + refuses deleting root/home
+    const copied = path.join(tmpDir, "copy.txt");
+    const moved = path.join(tmpDir, "moved.txt");
+    assert.equal((await engine.executeTool("turbo_fs", { action: "copy", source: nestedFile, destination: copied })).isError, false);
+    assert.equal((await engine.executeTool("turbo_fs", { action: "move", source: copied, destination: moved })).isError, false);
+    const st = await engine.executeTool("turbo_fs", { action: "stat", path: moved });
+    assert.equal(st.structuredContent.isFile, true);
+    assert.equal((await engine.executeTool("turbo_fs", { action: "delete", path: moved })).isError, false);
+    assert.equal(fs.existsSync(moved), false);
+
+    const rootDel = await engine.executeTool("turbo_fs", { action: "delete", path: path.parse(tmpDir).root, recursive: true });
+    assert.equal(rootDel.isError, true);
+
+    // 4. turbo_exec auto-promotes long command into background job instead of timing out, then turbo_job waits to completion
+    const promoted = await engine.executeTool("turbo_exec", {
+      command: `${JSON.stringify(process.execPath)} -e "console.log('started'); setTimeout(() => { console.log('finished-ok'); }, 350);"`,
+      cwd: tmpDir,
+      yield_after_ms: 120
+    });
+    assert.equal(promoted.isError, false);
+    assert.equal(promoted.structuredContent.status, "running");
+    const jobId = promoted.structuredContent.jobId;
+    assert.ok(jobId);
+
+    const listed = await engine.executeTool("turbo_job", { action: "list" });
+    assert.ok(listed.structuredContent.jobs.some((j) => j.jobId === jobId));
+
+    const waited = await engine.executeTool("turbo_job", { action: "wait", job_id: jobId, wait_ms: 4000 });
+    assert.equal(waited.isError, false);
+    assert.equal(waited.structuredContent.status, "exited");
+    assert.equal(waited.structuredContent.exitCode, 0);
+    assert.match(waited.structuredContent.stdout, /finished-ok/);
+
+    // 5. Background server started with background: true can be killed cleanly via turbo_job
+    const bg = await engine.executeTool("turbo_exec", {
+      command: `${JSON.stringify(process.execPath)} -e "setInterval(() => {}, 1000)"`,
+      cwd: tmpDir,
+      background: true
+    });
+    assert.equal(bg.structuredContent.status, "running");
+    const killed = await engine.executeTool("turbo_job", { action: "kill", job_id: bg.structuredContent.jobId });
+    assert.equal(killed.isError, false);
+
+    // 6. collectMachineContext returns sanitized Turn-0 workspace snapshot
+    const ctx = collectMachineContext({ cwd: tmpDir });
+    assert.equal(ctx.cwd, tmpDir);
+    assert.ok(ctx.hostname.length > 0);
+  } finally {
+    engine.shutdown();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 

@@ -15,7 +15,7 @@ import { relayAcceptsSharedToken } from "./relay-auth.mjs";
 import { logLine, sanitizeText, setStdoutMode } from "./logging.mjs";
 import { shortCallId, formatElapsed, loggingOptions } from "./activity.mjs";
 import { createPolicy } from "./policy.mjs";
-import { createTurboEngine, hasRipgrep } from "./turbo-engine.mjs";
+import { createTurboEngine, collectMachineContext, hasRipgrep } from "./turbo-engine.mjs";
 import { createLocalBridge } from "./local-bridge.mjs";
 import { SUPPORTED_CLIENTS, configureMcpClient } from "./client-setup.mjs";
 import {
@@ -30,9 +30,9 @@ import { DEFAULT_HUB_PORT, TailnetMeshHub, startTailnetMeshHubServer } from "./t
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const PKG_VERSION = (() => {
   try {
-    return JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version || "0.7.0";
+    return JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version || "0.8.0";
   } catch {
-    return "0.7.0";
+    return "0.8.0";
   }
 })();
 
@@ -68,6 +68,7 @@ function parseArgs(argv) {
   let tailscaleOnly = false;
   let bridgeTailnet = /^(1|true|yes)$/i.test(String(process.env.PCC_BRIDGE_TAILNET || ""));
   let turboEnabled = !/^(0|false|no)$/i.test(String(process.env.PCC_TURBO || "true"));
+  let withDesktopCommander = /^(1|true|yes)$/i.test(String(process.env.PCC_WITH_DC || ""));
   let fastOnly = /^(1|true|yes)$/i.test(String(process.env.PCC_FAST_ONLY || ""));
   let includeSelf = false;
   let discoverTailscale = true;
@@ -131,8 +132,12 @@ function parseArgs(argv) {
       withHub = true;
     } else if (flag === "--no-turbo") {
       turboEnabled = false;
+      withDesktopCommander = true;
+    } else if (flag === "--with-dc") {
+      withDesktopCommander = true;
     } else if (flag === "--fast-only") {
       fastOnly = true;
+      withDesktopCommander = false;
     } else if (flag === "--hub") {
       setupHub = true;
     } else if (flag === "--port") port = Number(nextVal());
@@ -178,13 +183,15 @@ function parseArgs(argv) {
     }
   }
 
-  const resolvedCommand = command || "connect";
+  // Bare `pcc` / `private-desktop-mcp` with no subcommand runs the unified `up` daemon
+  const resolvedCommand = command || "up";
   let resolvedTransport = transport;
   if (!resolvedTransport) {
     if (resolvedCommand === "serve") resolvedTransport = withCloud ? "hybrid" : "tailscale";
     else if (resolvedCommand === "up") resolvedTransport = tailscaleOnly ? "tailscale" : cloudOnly ? "cloudflare" : "hybrid";
     else resolvedTransport = "cloudflare";
   }
+  const needsExternalGateway = !fastOnly && (withDesktopCommander || Boolean(serversConfig) || !turboEnabled);
 
   return {
     command: resolvedCommand,
@@ -207,7 +214,8 @@ function parseArgs(argv) {
     tailscaleOnly,
     bridgeTailnet,
     turboEnabled,
-    fastOnly,
+    withDesktopCommander,
+    fastOnly: !needsExternalGateway,
     includeSelf,
     discoverTailscale,
     allowAllTailnetPeers,
@@ -383,16 +391,18 @@ async function pushToolManifest(ws, { refreshFromGateway = false } = {}) {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
   try {
     const tools = await localBridge.getToolManifest({ refreshFromGateway });
+    const context = collectMachineContext();
     if (tools.length > 0 && ws.readyState === WebSocket.OPEN) {
       ws.send(
         JSON.stringify({
           kind: "manifest",
           tools,
+          context,
           turbo: Boolean(turboEngine),
-          gatewayReady: gatewayHealthy
+          gatewayReady: gatewayHealthy || Boolean(turboEngine)
         })
       );
-      if (debug) logLine("debug", `⚡ Pushed ${tools.length} tools to edge cache (gatewayReady=${gatewayHealthy})`);
+      if (debug) logLine("debug", `⚡ Pushed ${tools.length} tools + Turn-0 workspace context to edge cache`);
     }
   } catch {}
 }
@@ -451,10 +461,13 @@ function tryOpenBrowser(url) {
 }
 
 function reportDevice(creds, { tsNode = null, hubHandle = null } = {}) {
-  logLine("info", "━━━━━━━━━━━━━━━━ PCC DEVICE READY ━━━━━━━━━━━━━━━━");
-  logLine("info", "Computer: " + opts.deviceName + " | User: " + os.userInfo().username + " | Node: " + process.version);
+  const ctx = collectMachineContext();
+  logLine("info", "━━━━━━━━━━━━━━━━ PCC TURBO READY ━━━━━━━━━━━━━━━━━");
+  logLine("info", `Computer: ${opts.deviceName} | User: ${ctx.username || os.userInfo().username} | OS: ${process.platform}/${process.arch} | Node: ${process.version}`);
+  logLine("info", `Workspace: ${ctx.cwd}${ctx.gitBranch ? ` (git: ${ctx.gitBranch})` : ""}`);
   if (creds?.deviceId) {
-    logLine("info", "Device ID: " + creds.deviceId + " | Cloudflare Relay: " + opts.relay);
+    logLine("info", `Gemini / Cloud MCP URL: ${opts.relay}/mcp  (OAuth Client ID/Secret: leave blank)`);
+    logLine("info", `Device ID: ${creds.deviceId}`);
   }
   if (tsNode) {
     logLine("info", `Tailscale P2P (${tsNode.mode}): ${tsNode.endpointUrl}`);
@@ -465,8 +478,8 @@ function reportDevice(creds, { tsNode = null, hubHandle = null } = {}) {
   logLine(
     "info",
     "Engine: " +
-      (turboEngine ? `TURBO In-Process (${hasRipgrep() ? "ripgrep+native" : "native-async"})` : "Gateway-Only") +
-      (opts.fastOnly ? " [fast-only]" : ` + Desktop Commander (${gatewayHealthy ? "READY" : "warming up"})`) +
+      (turboEngine ? `TURBO In-Process (${hasRipgrep() ? "ripgrep+native" : "native-async"}, 0 external processes)` : "Gateway-Only") +
+      (opts.fastOnly ? "" : ` + Desktop Commander (${gatewayHealthy ? "READY" : "warming up"})`) +
       (opts.bridgeTailnet ? " + Cloud-to-Tailnet Bridge" : "")
   );
   logLine(
@@ -479,7 +492,7 @@ function reportDevice(creds, { tsNode = null, hubHandle = null } = {}) {
       (policy.dlp ? "ON" : "OFF") +
       (policy.allowDirs.length ? " | AllowDirs: " + policy.allowDirs.length : "")
   );
-  logLine("info", "Return to your AI client; keep this terminal running. Ctrl+C to disconnect.");
+  logLine("info", "Return to Gemini Web or your AI client; keep this terminal running. Ctrl+C to stop.");
   logLine("info", "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
 }
 
@@ -592,7 +605,7 @@ function abortAllInflight(reason) {
 
 async function startGateway({ checkOccupied = true, background = false } = {}) {
   if (opts.fastOnly) {
-    logLine("info", "⚡ --fast-only enabled: skipping external Desktop Commander gateway (zero-hop Turbo Engine only)");
+    logLine("info", "⚡ Native Turbo Engine ready (<30ms, zero external gateway processes; pass --with-dc for legacy Desktop Commander)");
     return;
   }
   if (!Number.isInteger(opts.port) || opts.port < 1024 || opts.port > 65535) {
@@ -697,6 +710,9 @@ function scheduleGatewayRestart() {
 function stopGateway() {
   gatewayHealthy = false;
   abortAllInflight("Connector shutting down");
+  try {
+    turboEngine?.shutdown?.();
+  } catch {}
   if (child?.pid) {
     if (process.platform === "win32") {
       spawnSync("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, timeout: 8000 });
@@ -1329,6 +1345,7 @@ async function startTailscaleTransport({ optional = false } = {}) {
     deviceName: opts.deviceName,
     cliVersion: PKG_VERSION,
     policyMode: policy.readonly ? "READONLY" : "FULL",
+    machineContext: collectMachineContext(),
     isGatewayHealthy: () => gatewayHealthy || Boolean(turboEngine),
     preferDirect: opts.tsDirect,
     httpsPort: opts.tsHttpsPort,
@@ -1640,9 +1657,10 @@ process.on("SIGTERM", stop);
 
 if (opts.command === "help") {
   console.log(
-    `Private Desktop MCP v${PKG_VERSION}: up | connect | serve | hub | bench | status | doctor | report | setup-client | reset\n` +
+    `Private Desktop MCP v${PKG_VERSION} (bin: pcc | private-desktop-mcp)\n` +
+      "Fastest start: run `pcc` (or `npx @juexibobi/private-desktop-mcp`) inside any folder!\n" +
       "Subcommands:\n" +
-      "  up                           ALL-IN-ONE unified daemon: Turbo Engine + Cloudflare Cloud + auto-Tailscale P2P\n" +
+      "  up (default)                 ALL-IN-ONE instant daemon: Native Turbo Engine (<30ms) + Cloudflare Cloud (Gemini Web) + auto-Tailscale P2P\n" +
       "  connect                      Pair & connect to Cloudflare relay (or --tailscale / --hybrid)\n" +
       "  serve                        Serve this desktop over Tailscale P2P (add --cloud for hybrid cloud+Tailscale)\n" +
       "  hub                          Start multi-device Tailnet Mesh Hub (auto-discovers Tailscale nodes)\n" +
@@ -1658,8 +1676,8 @@ if (opts.command === "help") {
       "  --tailscale-only             Disable Cloudflare relay when running `up`\n" +
       "  --bridge-tailnet             Expose `turbo_tailnet_peers` & `turbo_tailnet_call` so Cloud AI can reach all Tailscale peers\n" +
       "  --with-hub                   Also start embedded local Tailnet Mesh Hub on `--hub-port` inside `up`/`serve`/`connect`\n" +
-      "  --fast-only                  Run zero-hop In-Process Turbo Engine only (skip spawning Desktop Commander; <30ms start)\n" +
-      "  --no-turbo                   Disable In-Process Turbo Engine fast-path (forward all calls to gateway.mjs)\n" +
+      "  --with-dc                    Also boot legacy @wonderwhy-er/desktop-commander gateway alongside Native Turbo Engine\n" +
+      "  --no-turbo                   Disable Native Turbo Engine (legacy Desktop Commander gateway only)\n" +
       "Transport & Tailscale Options:\n" +
       "  --transport <mode>           cloudflare | tailscale | hybrid\n" +
       "  --tailscale                  Use Tailscale transport (for connect/doctor/setup-client)\n" +
