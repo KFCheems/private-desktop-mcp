@@ -1,6 +1,6 @@
 export const HUB_PROTOCOL_VERSION = 4;
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
-export const DEFAULT_HUB_VERSION = "1.1.0";
+export const DEFAULT_HUB_VERSION = "1.1.1";
 export const WS_CHUNK_SIZE = 256 * 1024;
 const MAX_REASSEMBLED_BYTES = 16 * 1024 * 1024;
 
