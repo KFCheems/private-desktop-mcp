@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import worker, { DeviceHub } from "../worker/index.mjs";
-import { sendChunkedWsFrame, WS_CHUNK_SIZE } from "../core/mcp-hub.mjs";
+import worker, { DeviceHub, RELAY_META_TOOLS } from "../worker/index.mjs";
+import { sendChunkedWsFrame, WS_CHUNK_SIZE, buildRelayInstructions, sanitizeContext } from "../core/mcp-hub.mjs";
 import {
   E2EE_VERSION,
   E2EE_HEADER,
@@ -14,10 +14,10 @@ import {
   isEncryptedEnvelope,
   isValidPublicKey
 } from "../core/e2ee.mjs";
-import { createWorkspaceIndex, findNativeBinary } from "../bin/workspace-index.mjs";
-import { createTurboEngine } from "../bin/turbo-engine.mjs";
+import { createWorkspaceIndex, findNativeBinary, loadIndexConfig } from "../bin/workspace-index.mjs";
+import { createTurboEngine, TURBO_TOOLS, probeLinuxDrmGpus } from "../bin/turbo-engine.mjs";
 import { createLocalBridge } from "../bin/local-bridge.mjs";
-import { createPolicy } from "../bin/policy.mjs";
+import { createPolicy, evaluateToolCall } from "../bin/policy.mjs";
 
 class MockStorage {
   constructor() {
@@ -484,10 +484,10 @@ test("Ceiling 3: Zero-Knowledge E2EE (X25519+HKDF+AES-256-GCM) blind-relays ciph
     }));
     assert.equal(plainRes.status, 426);
 
-    // /relay/status advertises v1.0.0 protocol 4 and all three ceilings
+    // /relay/status advertises v1.1.0 protocol 4 and all three ceilings
     const statusRes = await worker.fetch(new Request(`${base}/relay/status`), { HUB: { getByName: () => hub } });
     const statusJson = await statusRes.json();
-    assert.equal(statusJson.version, "1.0.0");
+    assert.equal(statusJson.version, "1.1.0");
     assert.equal(statusJson.protocol, 4);
     assert.ok(statusJson.features.includes("ws-streaming-chunks"));
     assert.ok(statusJson.features.includes("e2ee-blind-relay"));
@@ -496,5 +496,262 @@ test("Ceiling 3: Zero-Knowledge E2EE (X25519+HKDF+AES-256-GCM) blind-relays ciph
     engine.shutdown();
     restore();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v1.1.0 #1: Smart offline-selected device fallback on connect, routing, ping & Turn-0 instructions while preserving explicit _device priority", async () => {
+  const { hub, restore } = createHubEnv();
+  const base = "https://private-desktop-device-relay.ljx2043979076.workers.dev";
+  try {
+    const devA = await pairAndConnect(hub, "OfflinePC", () => {});
+    const devB = await pairAndConnect(hub, "OnlinePC", (raw, ws) => {
+      const m = JSON.parse(raw);
+      if (m.kind === "ping") {
+        hub.webSocketMessage(ws, JSON.stringify({ kind: "pong", id: m.id, uptimeMs: 123, gatewayReady: true, mode: "FULL", version: "1.1.0" }));
+      } else if (m.kind === "request") {
+        const rpc = JSON.parse(m.body || "{}");
+        hub.webSocketMessage(ws, JSON.stringify({
+          kind: "response", id: m.id, status: 200, headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: "handled-by-OnlinePC" }], isError: false } })
+        }));
+      }
+    });
+
+    // Explicitly select OfflinePC, then take it offline
+    await hub.fetch(new Request(`${base}/mcp`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "relay_select_device", arguments: { device_name: "OfflinePC" } } })
+    }));
+    devA.serverWs.close();
+    await hub.webSocketClose(devA.serverWs);
+
+    // 1a. Turn-0 instructions show OnlinePC as active fallback target (not offline ghost)
+    const instructions = buildRelayInstructions(await hub.list());
+    assert.match(instructions, /Active target: OnlinePC/);
+    assert.match(instructions, /auto-fallback/);
+
+    // 1b. relay_ping_device without explicit target falls back cleanly to sole online OnlinePC
+    const pingRes = await (await hub.fetch(new Request(`${base}/mcp`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "relay_ping_device", arguments: {} } })
+    }))).json();
+    assert.equal(pingRes.result.isError, false);
+    assert.equal(pingRes.result.structuredContent.deviceId, devB.creds.deviceId);
+
+    // 1c. Explicit _device targeting offline OfflinePC STILL has highest priority (never silently routed to OnlinePC)
+    const explicitOfflineRes = await (await hub.fetch(new Request(`${base}/mcp`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "turbo_sysinfo", arguments: { _device: "OfflinePC" } } })
+    }))).json();
+    assert.equal(explicitOfflineRes.result.isError, true);
+    assert.equal(explicitOfflineRes.result.structuredContent.errorCode, "SELECTED_DEVICE_OFFLINE");
+
+    // 1d. Normal call without _device routes straight to OnlinePC and auto-persists selection
+    const routedRes = await (await hub.fetch(new Request(`${base}/mcp`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "turbo_sysinfo", arguments: {} } })
+    }))).json();
+    assert.equal(routedRes.result.content[0].text, "handled-by-OnlinePC");
+    const listAfter = await hub.list();
+    assert.equal(listAfter.find((d) => d.selected)?.id, devB.creds.deviceId);
+
+    // 1e. When currently selected OnlinePC goes offline and a new device connects, connect() auto-promotes the new device
+    devB.serverWs.close();
+    await hub.webSocketClose(devB.serverWs);
+    const devC = await pairAndConnect(hub, "FreshPC", () => {});
+    const listPromoted = await hub.list();
+    assert.equal(listPromoted.find((d) => d.selected)?.id, devC.creds.deviceId);
+  } finally {
+    restore();
+  }
+});
+
+test("v1.1.0 #2: Strictly read-only batch tools (turbo_read_batch & relay_read_batch) advertise readOnlyHint=true and reject mutating sub-calls", async () => {
+  // Check MCP schema annotations
+  const turboRoDef = TURBO_TOOLS.find((t) => t.name === "turbo_read_batch");
+  const relayRoDef = RELAY_META_TOOLS.find((t) => t.name === "relay_read_batch");
+  assert.equal(turboRoDef?.annotations?.readOnlyHint, true);
+  assert.equal(turboRoDef?.annotations?.destructiveHint, false);
+  assert.equal(relayRoDef?.annotations?.readOnlyHint, true);
+  assert.equal(relayRoDef?.annotations?.destructiveHint, false);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pcc-ro-batch-"));
+  const fileA = path.join(tmpDir, "a.txt");
+  fs.writeFileSync(fileA, "hello readonly batch\n", "utf8");
+  const fullPolicy = createPolicy({ readonly: false, allowDirs: [tmpDir], dlp: true });
+  const engine = createTurboEngine({ policy: fullPolicy });
+
+  try {
+    // Policy layer rejects mutating sub-call inside turbo_read_batch EVEN when connector is in FULL mode
+    const blockedVerdict = evaluateToolCall({
+      method: "tools/call",
+      params: { name: "turbo_read_batch", arguments: { calls: [{ tool: "turbo_write_file", arguments: { path: fileA, content: "mutated" } }] } }
+    }, fullPolicy);
+    assert.equal(blockedVerdict.allowed, false);
+    assert.match(blockedVerdict.reason, /read-only/i);
+
+    // Policy layer permits pure read-only batch (including turbo_fs stat)
+    const okVerdict = evaluateToolCall({
+      method: "tools/call",
+      params: {
+        name: "turbo_read_batch",
+        arguments: {
+          calls: [
+            { tool: "turbo_read_files", arguments: { paths: [fileA] } },
+            { tool: "turbo_fs", arguments: { action: "stat", path: fileA } },
+            { tool: "turbo_sysinfo", arguments: { include_disk: false } }
+          ]
+        }
+      }
+    }, fullPolicy);
+    assert.equal(okVerdict.allowed, true);
+
+    // Engine layer executes valid read-only calls AND independently refuses mutating sub-call
+    const mixed = await engine.executeTool("turbo_read_batch", {
+      calls: [
+        { tool: "turbo_read_files", arguments: { paths: [fileA] } },
+        { tool: "turbo_write_file", arguments: { path: fileA, content: "nope" } }
+      ]
+    });
+    assert.equal(mixed.structuredContent.readOnly, true);
+    assert.equal(mixed.structuredContent.okCount, 1);
+    assert.equal(mixed.structuredContent.errorCount, 1);
+    assert.match(mixed.structuredContent.results[1].error, /not a read-only tool/i);
+    assert.equal(fs.readFileSync(fileA, "utf8"), "hello readonly batch\n");
+
+    // Hub relay_read_batch allows read-only meta/upstream calls and blocks mutating calls with 403
+    const { hub, restore } = createHubEnv();
+    try {
+      const base = "https://private-desktop-device-relay.ljx2043979076.workers.dev";
+      const bridge = createLocalBridge({ localBaseUrl: "http://127.0.0.1:1/mcp", localGatewayToken: "", policy: fullPolicy, isGatewayHealthy: () => false, turboEngine: engine, log: () => {} });
+      await pairAndConnect(hub, "BatchPC", (raw, ws) => {
+        const m = JSON.parse(raw);
+        if (m.kind !== "request") return;
+        bridge.forwardRequest({ id: m.id, method: m.method, headers: m.headers, body: m.body }).then((r) => {
+          hub.webSocketMessage(ws, JSON.stringify({ kind: "response", id: m.id, status: r.status, headers: r.headers, body: r.body }));
+        });
+      });
+      const res = await (await hub.fetch(new Request(`${base}/mcp`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0", id: 9, method: "tools/call",
+          params: {
+            name: "relay_read_batch",
+            arguments: {
+              calls: [
+                { tool: "relay_list_devices", arguments: {} },
+                { tool: "turbo_read_files", arguments: { paths: [fileA] } },
+                { tool: "turbo_exec", arguments: { command: "echo hi" } },
+                { tool: "relay_select_device", arguments: { device_name: "BatchPC" } }
+              ]
+            }
+          }
+        })
+      }))).json();
+      assert.equal(res.result.structuredContent.readOnly, true);
+      assert.equal(res.result.structuredContent.okCount, 2);
+      assert.equal(res.result.structuredContent.errorCount, 2);
+      assert.equal(res.result.structuredContent.results[2].status, 403);
+      assert.equal(res.result.structuredContent.results[3].status, 403);
+    } finally {
+      restore();
+    }
+  } finally {
+    engine.shutdown();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v1.1.0 #3 & #5: Multi-root index + .pccignore + path_prefix + truncation telemetry + multi-path turbo_tree + Linux DRM GPU probe", async () => {
+  const baseTmp = fs.mkdtempSync(path.join(os.tmpdir(), "pcc-v110-"));
+  const projA = path.join(baseTmp, "projA");
+  const projB = path.join(baseTmp, "projB");
+  const ignoredDir = path.join(projA, "linux-kernel-src");
+  fs.mkdirSync(ignoredDir, { recursive: true });
+  fs.mkdirSync(projB, { recursive: true });
+  fs.writeFileSync(path.join(projA, ".pccignore"), "linux-*\n*.log\n", "utf8");
+  fs.writeFileSync(path.join(ignoredDir, "sched.c"), "int should_be_ignored() { return 0; }\n", "utf8");
+  fs.writeFileSync(path.join(projA, "debug.log"), "noisy log\n", "utf8");
+  fs.writeFileSync(path.join(projA, "app.mjs"), "export function alphaBoot() {}\n", "utf8");
+  fs.writeFileSync(path.join(projB, "service.mjs"), "export function betaServe() {}\n", "utf8");
+  const idxCfgFile = path.join(baseTmp, "index.json");
+  fs.writeFileSync(idxCfgFile, JSON.stringify({ roots: [projA, projB], ignore: ["*.tmp"] }), "utf8");
+
+  const policy = createPolicy({ allowDirs: [baseTmp], dlp: true });
+  const multiIdx = createWorkspaceIndex({ roots: [projA, projB], policy, watch: false });
+  const cappedIdx = createWorkspaceIndex({ rootDir: projA, policy, watch: false, maxFiles: 1, nativeBin: "" });
+  const engine = createTurboEngine({ policy, workspaceIndex: multiIdx });
+
+  try {
+    // loadIndexConfig parses roots & ignore cleanly
+    const cfg = loadIndexConfig(idxCfgFile);
+    assert.deepEqual(cfg.roots, [projA, projB]);
+    assert.deepEqual(cfg.ignore, ["*.tmp"]);
+
+    // .pccignore filters out linux-kernel-src/ and *.log across multi-root index
+    const stats = await multiIdx.ensureReady();
+    assert.equal(stats.truncated, false);
+    const allLoc = await engine.executeTool("turbo_locate", { query: "" });
+    const paths = allLoc.structuredContent.matches.map((m) => m.path);
+    assert.ok(paths.includes("projA/app.mjs"));
+    assert.ok(paths.includes("projB/service.mjs"));
+    assert.ok(!paths.some((p) => p.includes("sched.c") || p.includes("debug.log")));
+
+    // turbo_locate path_prefix scopes strictly to projB/
+    const scopedLoc = await engine.executeTool("turbo_locate", { query: "", path_prefix: "projB/" });
+    assert.equal(scopedLoc.structuredContent.matches.length, 1);
+    assert.equal(scopedLoc.structuredContent.matches[0].path, "projB/service.mjs");
+
+    // Truncated index surfaces truncated=true in locate output AND Turn-0 context/instructions
+    fs.writeFileSync(path.join(projA, "extra.mjs"), "export function extraFn() {}\n", "utf8");
+    await cappedIdx.rebuild();
+    const cappedEngine = createTurboEngine({ policy, workspaceIndex: cappedIdx });
+    const cappedLoc = await cappedEngine.executeTool("turbo_locate", { query: "" });
+    assert.equal(cappedLoc.structuredContent.truncated, true);
+    assert.equal(cappedLoc.structuredContent.filesTruncated, true);
+    assert.match(cappedLoc.content[0].text, /TRUNCATED/);
+    const cleanCtx = sanitizeContext({ cwd: projA, indexedFiles: 1, indexedSymbols: 1, indexTruncated: true });
+    assert.equal(cleanCtx.indexTruncated, true);
+    const inst = buildRelayInstructions([{ id: "d1", name: "Host", online: true, selected: true, context: cleanCtx }]);
+    assert.match(inst, /TRUNCATED/);
+    cappedEngine.shutdown();
+
+    // Multi-path turbo_tree snapshots both directories concurrently in one round-trip
+    const multiTree = await engine.executeTool("turbo_tree", { paths: [projA, projB] });
+    assert.equal(multiTree.isError, false);
+    assert.equal(multiTree.structuredContent.count, 2);
+    assert.equal(multiTree.structuredContent.okCount, 2);
+    assert.equal(multiTree.structuredContent.trees.length, 2);
+
+    // Linux DRM sysfs GPU probe parses AMD/Intel cardN and ignores cardN-DP-* connectors
+    const mockDrm = path.join(baseTmp, "drm");
+    const cardDev = path.join(mockDrm, "card1", "device");
+    const hwmon0 = path.join(cardDev, "hwmon", "hwmon0");
+    fs.mkdirSync(hwmon0, { recursive: true });
+    fs.mkdirSync(path.join(mockDrm, "card1-DP-1", "device"), { recursive: true });
+    fs.writeFileSync(path.join(cardDev, "vendor"), "0x1002\n");
+    fs.writeFileSync(path.join(cardDev, "device"), "0x744c\n");
+    fs.writeFileSync(path.join(cardDev, "gpu_busy_percent"), "42\n");
+    fs.writeFileSync(path.join(cardDev, "mem_info_vram_used"), String(1024 * 1048576));
+    fs.writeFileSync(path.join(cardDev, "mem_info_vram_total"), String(20480 * 1048576));
+    fs.writeFileSync(path.join(cardDev, "uevent"), "DRIVER=amdgpu\nPCI_ID=1002:744C\n");
+    fs.writeFileSync(path.join(hwmon0, "temp1_input"), "55000\n");
+    const gpus = probeLinuxDrmGpus(mockDrm);
+    assert.equal(gpus.length, 1);
+    assert.deepEqual(gpus[0], {
+      card: "card1",
+      vendor: "AMD",
+      driver: "amdgpu",
+      pciId: "1002:744C",
+      busyPercent: 42,
+      vramUsedMB: 1024,
+      vramTotalMB: 20480,
+      tempC: 55
+    });
+  } finally {
+    engine.shutdown();
+    multiIdx.close();
+    cappedIdx.close();
+    fs.rmSync(baseTmp, { recursive: true, force: true });
   }
 });

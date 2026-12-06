@@ -60,9 +60,20 @@ Run Google's web-only Gemini models directly against your local Windows / macOS 
    ```bash
    pcc
    ```
-   - Starts in **<30ms** (~35MB RAM, **0 external child processes**) with 12 razor-sharp native Turbo tools (`turbo_batch`, `turbo_locate`, `turbo_symbol`, `turbo_read_files`, `turbo_write_file`, `turbo_edit`, `turbo_fs`, `turbo_search`, `turbo_tree`, `turbo_exec` with progressive SSE & auto-async background promotion, `turbo_job`, `turbo_sysinfo`).
-   - Automatically pushes your live `cwd`, `username`, `shell`, `os`, `git` branch, and workspace file/symbol index counts to Gemini Web on Turn 0 (saving 2–3 discovery round-trips on every chat!) and serves `tools/list` from the Cloudflare Edge in `<2ms`.
-   - Connects **Cloudflare Relay** (for Gemini Web) AND auto-enables **Tailscale P2P** when Tailscale is running. *(Pass `--e2ee` / `--e2ee-required` for zero-knowledge blind relay, `--with-dc` for legacy Desktop Commander tools, or `--bridge-tailnet` so Gemini Web can control all other Tailscale computers in your tailnet!)*
+   - Starts in **<30ms** (~35MB RAM, **0 external child processes**) with 13 razor-sharp native Turbo tools (`turbo_read_batch`, `turbo_batch`, `turbo_locate`, `turbo_symbol`, `turbo_read_files`, `turbo_write_file`, `turbo_edit`, `turbo_fs`, `turbo_search`, `turbo_tree`, `turbo_exec` with progressive SSE & auto-async background promotion, `turbo_job`, `turbo_sysinfo`).
+   - Automatically pushes your live `cwd`, `username`, `shell`, `os`, `git` branch, and workspace file/symbol index counts (+ `indexTruncated` signal) to Gemini Web on Turn 0 (saving 2–3 discovery round-trips on every chat!) and serves `tools/list` from the Cloudflare Edge in `<2ms`.
+   - Connects **Cloudflare Relay** (for Gemini Web) AND auto-enables **Tailscale P2P** when Tailscale is running. *(Pass `--e2ee` / `--e2ee-required` for zero-knowledge blind relay, `--index-dir` for custom multi-root indexing, `--with-dc` for legacy Desktop Commander tools, or `--bridge-tailnet` so Gemini Web can control all other Tailscale computers in your tailnet!)*
+
+## What's new in v1.1.0 (Cloud AI Dogfooding Polish: Zero-Approval Read Batching, Smart Device Fallback & Smart `$HOME` Index)
+
+- **Smart Offline-Selected Device Fallback**: When the previously selected desktop is offline and exactly 1 other device is online, `DeviceHub` and `core/mcp-hub.mjs` automatically promote/route to the sole online device on connect, `tools/call`, `relay_ping_device`, `relay_set_device_policy`, and Turn-0 `instructions` — eliminating wasted "device offline" round-trips while keeping explicit `_device` / `device_id` targeting highest priority.
+- **Strictly Read-Only Batch Tools (`turbo_read_batch` + `relay_read_batch`, `readOnlyHint: true`)**: Separates pure read-only batching from mutating `turbo_batch` / `relay_batch` with 3-layer server-side read-only allowlist enforcement — letting Gemini Web & approval-gated clients collapse 4–5 exploratory round-trips (600–720ms cloud RTT each) into **ONE** zero-prompt round-trip (2–3x faster exploration).
+- **Smarter, Faster Workspace Index (`bin/workspace-index.mjs` + Rust `pcc-native`)**:
+  - Multi-root support via `--index-dir <dir>` or `~/.config/PrivateDesktopMCP/index.json` (`{ "roots": [...], "ignore": [...] }`), `.pccignore` + `.gitignore` parsing, and automatic `$HOME` noise filtering (`google-cloud-sdk`, `Android`, `Downloads`, `Library`, etc.).
+  - Eliminates serial per-file `stat` calls during directory scanning and exposes explicit `truncated` / `indexTruncated` flags in Turn-0 instructions and `turbo_locate` / `turbo_symbol` outputs so models know immediately when to fall back to `turbo_search` (ripgrep).
+  - Adds `path_prefix` filtering to `turbo_locate` (aligned with `turbo_symbol`).
+- **One-Command Persistent Native Rust Accelerator (`pcc build-native`)**: Ships the ~4 KB zero-dependency Rust crate in the npm package, adds `pcc build-native` to compile and install into `~/.config/PrivateDesktopMCP/bin/pcc-native` (persisting across all future `npx @latest` runs), and surfaces Cargo build tips in `pcc doctor`.
+- **Multi-Path `turbo_tree` (`paths[]`) & Linux Non-NVIDIA GPU Telemetry**: `turbo_tree` now snapshots up to 16 directories concurrently in one round-trip, and `turbo_sysinfo(include_gpu: true)` now probes AMD/Intel/NVIDIA GPUs via Linux `/sys/class/drm/card*/device` (utilization, VRAM, temperature, <0.5ms) and `rocm-smi` in addition to `nvidia-smi`.
 
 ## What's new in v1.0.0 (The Three Ceilings: Native Rust Accelerator, Streaming WS/SSE v4 & Zero-Knowledge E2EE)
 

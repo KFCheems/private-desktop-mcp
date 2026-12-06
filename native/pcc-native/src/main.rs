@@ -2,12 +2,21 @@ use std::env;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
 const SKIP_DIRS: &[&str] = &[
-    ".git", "node_modules", ".next", ".nuxt", ".venv", "__pycache__", "target", ".cache", "dist", "build",
+    ".git", "node_modules", ".next", ".nuxt", ".venv", "venv", "__pycache__", "target", ".cache",
+    "dist", "build", "vendor", "coverage", ".turbo", ".gradle", ".idea",
+];
+
+const HOME_NOISE_DIRS: &[&str] = &[
+    "google-cloud-sdk", "Android", "android-sdk", "Library", "Downloads", "Pictures", "Music",
+    "Videos", "Movies", "Applications", "snap", "flatpak", "go", "VirtualBox VMs", "Parallels",
+    "Dropbox", "OneDrive", "iCloud", "anaconda3", "miniconda3", "miniconda", "mambaforge", "sdk",
+    "Steam",
 ];
 
 const BINARY_EXTS: &[&str] = &[
@@ -53,12 +62,104 @@ fn is_code_ext(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn collect_files(root: &Path, max_files: usize, include_hidden: bool) -> Vec<(String, u64)> {
-    let mut files = Vec::new();
-    let mut stack = vec![(root.to_path_buf(), String::new())];
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let (p, t) = (pattern.as_bytes(), text.as_bytes());
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
 
-    while let Some((dir, rel_prefix)) = stack.pop() {
+struct IgnoreRule {
+    pattern: String,
+    dir_only: bool,
+    has_slash: bool,
+}
+
+fn load_ignore_rules(root: &Path) -> Vec<IgnoreRule> {
+    let mut rules = Vec::new();
+    for fname in &[".pccignore", ".gitignore"] {
+        let Ok(content) = fs::read_to_string(root.join(fname)) else { continue; };
+        for raw in content.lines() {
+            let mut line = raw.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
+                continue;
+            }
+            let dir_only = line.ends_with('/');
+            if dir_only {
+                line = line.trim_end_matches('/');
+            }
+            line = line.trim_start_matches("./").trim_start_matches('/');
+            if line.is_empty() {
+                continue;
+            }
+            let has_slash = line.contains('/');
+            rules.push(IgnoreRule {
+                pattern: line.to_string(),
+                dir_only,
+                has_slash,
+            });
+        }
+    }
+    rules
+}
+
+fn is_ignored(name: &str, rel: &str, is_dir: bool, rules: &[IgnoreRule]) -> bool {
+    for r in rules {
+        if r.dir_only && !is_dir {
+            continue;
+        }
+        if r.has_slash {
+            if glob_match(&r.pattern, rel) {
+                return true;
+            }
+        } else if glob_match(&r.pattern, name) || glob_match(&r.pattern, rel) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_home_dir(root: &Path) -> bool {
+    let home_str = env::var("HOME").or_else(|_| env::var("USERPROFILE")).unwrap_or_default();
+    if home_str.is_empty() {
+        return false;
+    }
+    let home = PathBuf::from(home_str);
+    match (fs::canonicalize(root), fs::canonicalize(&home)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => root == home,
+    }
+}
+
+fn collect_files(root: &Path, max_files: usize, include_hidden: bool) -> (Vec<(String, u64)>, bool) {
+    let mut files = Vec::new();
+    let mut truncated = false;
+    let rules = load_ignore_rules(root);
+    let skip_home_noise = is_home_dir(root);
+    let mut stack = vec![(root.to_path_buf(), String::new(), true)];
+
+    while let Some((dir, rel_prefix, is_top)) = stack.pop() {
         if files.len() >= max_files {
+            truncated = true;
             break;
         }
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -80,21 +181,33 @@ fn collect_files(root: &Path, max_files: usize, include_hidden: bool) -> Vec<(St
                 format!("{}/{}", rel_prefix, name)
             };
             if ft.is_dir() {
-                if !SKIP_DIRS.contains(&name.as_str()) {
-                    subdirs.push((full, rel));
+                if SKIP_DIRS.contains(&name.as_str())
+                    || (skip_home_noise && is_top && HOME_NOISE_DIRS.contains(&name.as_str()))
+                    || is_ignored(&name, &rel, true, &rules)
+                {
+                    continue;
                 }
+                subdirs.push((full, rel, false));
             } else if ft.is_file() {
-                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                files.push((rel, size));
+                if is_ignored(&name, &rel, false, &rules) {
+                    continue;
+                }
                 if files.len() >= max_files {
+                    truncated = true;
                     break;
                 }
+                let size = if is_code_ext(Path::new(&name)) {
+                    entry.metadata().map(|m| m.len()).unwrap_or(0)
+                } else {
+                    0
+                };
+                files.push((rel, size));
             }
         }
         subdirs.reverse();
         stack.extend(subdirs);
     }
-    files
+    (files, truncated)
 }
 
 #[derive(Clone)]
@@ -184,7 +297,7 @@ fn extract_symbols_from_line(line: &str) -> Option<(&'static str, &str)> {
 
 fn cmd_index(root: &Path, max_files: usize, max_symbols: usize) -> String {
     let t0 = Instant::now();
-    let files = collect_files(root, max_files, false);
+    let (files, files_truncated) = collect_files(root, max_files, false);
     let code_files: Vec<String> = files
         .iter()
         .filter(|(rel, size)| *size <= 512 * 1024 && is_code_ext(Path::new(rel)))
@@ -194,6 +307,7 @@ fn cmd_index(root: &Path, max_files: usize, max_symbols: usize) -> String {
     let workers = thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4);
     let root_buf = root.to_path_buf();
     let symbols_acc: Arc<Mutex<Vec<SymbolHit>>> = Arc::new(Mutex::new(Vec::new()));
+    let symbols_truncated = Arc::new(AtomicBool::new(false));
 
     if !code_files.is_empty() {
         let chunk_size = (code_files.len() + workers - 1) / workers;
@@ -201,9 +315,13 @@ fn cmd_index(root: &Path, max_files: usize, max_symbols: usize) -> String {
             for chunk in code_files.chunks(chunk_size.max(1)) {
                 let root_ref = &root_buf;
                 let acc = Arc::clone(&symbols_acc);
+                let sym_trunc = Arc::clone(&symbols_truncated);
                 s.spawn(move || {
                     let mut local = Vec::new();
                     for rel in chunk {
+                        if sym_trunc.load(Ordering::Relaxed) {
+                            break;
+                        }
                         let full = root_ref.join(rel);
                         let Ok(bytes) = fs::read(&full) else { continue; };
                         if bytes.iter().take(2048).any(|&b| b == 0) {
@@ -222,6 +340,9 @@ fn cmd_index(root: &Path, max_files: usize, max_symbols: usize) -> String {
                         }
                     }
                     if let Ok(mut guard) = acc.lock() {
+                        if guard.len() + local.len() > max_symbols {
+                            sym_trunc.store(true, Ordering::Relaxed);
+                        }
                         if guard.len() < max_symbols {
                             let remain = max_symbols - guard.len();
                             guard.extend(local.into_iter().take(remain));
@@ -233,11 +354,19 @@ fn cmd_index(root: &Path, max_files: usize, max_symbols: usize) -> String {
     }
 
     let symbols = symbols_acc.lock().map(|g| g.clone()).unwrap_or_default();
+    let sym_truncated = symbols_truncated.load(Ordering::Relaxed);
+    let truncated = files_truncated || sym_truncated;
     let elapsed_us = t0.elapsed().as_micros();
 
-    let mut out = String::with_capacity(files.len() * 32 + symbols.len() * 64 + 128);
+    let mut out = String::with_capacity(files.len() * 32 + symbols.len() * 64 + 192);
     out.push_str("{\"ok\":true,\"engine\":\"rust-native\",\"elapsedUs\":");
     out.push_str(&elapsed_us.to_string());
+    out.push_str(",\"truncated\":");
+    out.push_str(if truncated { "true" } else { "false" });
+    out.push_str(",\"filesTruncated\":");
+    out.push_str(if files_truncated { "true" } else { "false" });
+    out.push_str(",\"symbolsTruncated\":");
+    out.push_str(if sym_truncated { "true" } else { "false" });
     out.push_str(",\"files\":[");
     for (i, (rel, size)) in files.iter().enumerate() {
         if i > 0 { out.push(','); }
@@ -266,7 +395,7 @@ fn cmd_index(root: &Path, max_files: usize, max_symbols: usize) -> String {
 
 fn cmd_search(root: &Path, query: &str, case_sensitive: bool, max_results: usize) -> String {
     let t0 = Instant::now();
-    let files = collect_files(root, 12000, false);
+    let (files, _) = collect_files(root, 12000, false);
     let needle = if case_sensitive { query.to_string() } else { query.to_ascii_lowercase() };
     let scan_files: Vec<String> = files
         .into_iter()
@@ -345,14 +474,14 @@ fn cmd_search(root: &Path, query: &str, case_sensitive: bool, max_results: usize
     out
 }
 
+const VERSION_JSON: &str = concat!("{\"ok\":true,\"name\":\"pcc-native\",\"version\":\"", env!("CARGO_PKG_VERSION"), "\"}");
+
 fn dispatch_args(args: &[String]) -> String {
     if args.is_empty() {
-        return "{\"ok\":true,\"name\":\"pcc-native\",\"version\":\"1.0.0\"}".to_string();
+        return VERSION_JSON.to_string();
     }
     match args[0].as_str() {
-        "version" | "--version" | "-v" => {
-            "{\"ok\":true,\"name\":\"pcc-native\",\"version\":\"1.0.0\"}".to_string()
-        }
+        "version" | "--version" | "-v" => VERSION_JSON.to_string(),
         "index" => {
             let root = args.get(1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
             let max_files = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(20000);

@@ -1,9 +1,10 @@
+import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { runPool } from "../core/mcp-hub.mjs";
+import { runPool, isCallPermittedUnderReadOnlyLock } from "../core/mcp-hub.mjs";
 import { isPathInside } from "./policy.mjs";
 import { createWorkspaceIndex, searchWithNativeRust } from "./workspace-index.mjs";
 
@@ -27,7 +28,10 @@ const toolDef = (name, description, properties, required = [], annotations = RO,
 });
 
 export const TURBO_TOOLS = [
-  toolDef("turbo_batch", "Execute up to 32 local tool calls concurrently in ONE MCP round-trip (10x-50x faster than sequential calls). Always batch multi-file reads, searches, and checks together.", {
+  toolDef("turbo_read_batch", "Execute up to 32 strictly READ-ONLY local tool calls concurrently in ONE MCP round-trip (readOnlyHint=true, zero writes/shell, never triggers approval prompts). Always prefer this over sequential calls or turbo_batch for read-only exploration.", {
+    calls: { type: "array", minItems: 1, maxItems: 32, items: { type: "object", properties: { tool: S("Read-only tool name (e.g. turbo_read_files, turbo_locate, turbo_symbol, turbo_search, turbo_tree, turbo_sysinfo)"), arguments: { type: "object", description: "Arguments object" } }, required: ["tool"] } }
+  }, ["calls"], RO),
+  toolDef("turbo_batch", "Execute up to 32 local tool calls (including writes/edits/shell) concurrently in ONE MCP round-trip (10x-50x faster than sequential calls). Use turbo_read_batch for strictly read-only batches.", {
     calls: { type: "array", minItems: 1, maxItems: 32, items: { type: "object", properties: { tool: S("Tool name"), arguments: { type: "object", description: "Arguments object" } }, required: ["tool"] } },
     continue_on_error: B("Continue remaining calls if one fails (default true)")
   }, ["calls"], WR),
@@ -50,12 +54,14 @@ export const TURBO_TOOLS = [
   toolDef("turbo_search", "Ripgrep-accelerated (with parallel async fallback) single-round-trip text/regex search, automatically skipping .git and node_modules.", {
     path: S("Root directory or file path"), query: S("Literal substring or regex pattern"), regex: B("Regex mode (default false)"), case_sensitive: B("Case-sensitive (default false)"), glob: S("Optional filename glob filter (e.g. '*.ts')"), max_results: I("Max matching lines (default 100)", 1, 500)
   }, ["path", "query"], RO),
-  toolDef("turbo_tree", "Ultra-fast parallel directory tree snapshot in one round-trip (skips .git and node_modules by default).", {
-    path: S("Directory path to inspect"), max_depth: I("Max depth (default 3)", 1, 8), max_entries: I("Max entries (default 300)", 1, 2000), include_hidden: B("Include dotfiles (default false)"), sizes: B("Include file sizes in bytes (default false)")
-  }, ["path"], RO),
-  toolDef("turbo_locate", "Sub-millisecond fuzzy file path locator backed by the live incremental workspace index (Rust-native accelerated when built).", {
-    query: S("Filename or partial path fragment to match (fuzzy)"), max_results: I("Max file matches (default 30)", 1, 200)
-  }, ["query"], RO),
+  toolDef("turbo_tree", "Ultra-fast parallel directory tree snapshot in one round-trip (supports single `path` OR multi-directory `paths[]`, skips .git and node_modules by default).", {
+    path: S("Single directory path to inspect (defaults to workspace cwd)"),
+    paths: { type: "array", minItems: 1, maxItems: 16, items: S("Directory path"), description: "Optional array of multiple directory paths to snapshot concurrently in ONE round-trip" },
+    max_depth: I("Max depth (default 3)", 1, 8), max_entries: I("Max entries per directory (default 300)", 1, 2000), include_hidden: B("Include dotfiles (default false)"), sizes: B("Include file sizes in bytes (default false)")
+  }, [], RO),
+  toolDef("turbo_locate", "Sub-millisecond fuzzy file path locator backed by the live incremental workspace index (Rust-native accelerated when built). Supports optional `path_prefix` scoping.", {
+    query: S("Filename or partial path fragment to match (optional if path_prefix is provided)"), path_prefix: S("Optional relative path prefix filter (e.g. 'bin/' or 'workspace/app/')"), max_results: I("Max file matches (default 30)", 1, 200)
+  }, [], RO),
   toolDef("turbo_symbol", "Sub-millisecond code symbol definition lookup (functions, classes, interfaces, structs, traits, defs) from the live incremental workspace index.", {
     query: S("Symbol name or fragment (optional — omit to list top symbols)"), kind: S("Optional kind filter: function, class, interface, type, fn, struct, enum, trait, def, func, const"), path_prefix: S("Optional relative path prefix filter (e.g. 'bin/' or 'core/')"), max_results: I("Max symbols returned (default 50)", 1, 200)
   }, [], RO),
@@ -66,8 +72,8 @@ export const TURBO_TOOLS = [
     action: { type: "string", enum: ["list", "wait", "output", "input", "kill"], description: "Job action" },
     job_id: S("Target job ID (wait, output, input, kill)"), wait_ms: I("Max ms to wait (default 20000)", 100, 50000), input: S("Stdin text for 'input' action"), offset: I("Character offset into stdout/stderr", 0)
   }, ["action"], WR),
-  toolDef("turbo_sysinfo", "Instant sub-millisecond machine telemetry snapshot: OS, CPU cores/load, RAM, uptime, cwd, network/Tailscale IPs, optional disk and GPU stats.", {
-    include_disk: B("Include disk usage summary (default true)"), include_gpu: B("Probe NVIDIA GPU via nvidia-smi if present (default false)")
+  toolDef("turbo_sysinfo", "Instant sub-millisecond machine telemetry snapshot: OS, CPU cores/load, RAM, uptime, cwd, network/Tailscale IPs, optional disk and GPU stats (NVIDIA, AMD ROCm, Linux DRM AMD/Intel).", {
+    include_disk: B("Include disk usage summary (default true)"), include_gpu: B("Probe GPU telemetry via nvidia-smi, rocm-smi, or Linux /sys/class/drm (default false)")
   }, [], RO)
 ];
 
@@ -153,6 +159,65 @@ export function truncateUtf8Bytes(str, maxBytes) {
 const globToRegex = (glob) =>
   new RegExp(`^${String(glob || "").replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`, "i");
 const escapeRegex = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+const PCI_VENDORS = { "0x1002": "AMD", "0x8086": "Intel", "0x10de": "NVIDIA", "0x1af4": "VirtIO" };
+function readSmallSysfs(filePath) {
+  try { return fs.readFileSync(filePath, "utf8").trim(); } catch { return ""; }
+}
+export function probeLinuxDrmGpus(drmRoot = "/sys/class/drm") {
+  let entries;
+  try { entries = fs.readdirSync(drmRoot); } catch { return []; }
+  const cards = entries.filter((n) => /^card\d+$/.test(n)).sort((a, b) => Number(a.slice(4)) - Number(b.slice(4)));
+  const out = [];
+  for (const card of cards) {
+    const devDir = path.join(drmRoot, card, "device");
+    const vendorId = readSmallSysfs(path.join(devDir, "vendor")).toLowerCase();
+    const deviceId = readSmallSysfs(path.join(devDir, "device")).toLowerCase();
+    if (!vendorId && !deviceId) continue;
+    const uevent = readSmallSysfs(path.join(devDir, "uevent"));
+    const driver = /^DRIVER=(.+)$/m.exec(uevent)?.[1]?.trim() || "";
+    const pciId = /^PCI_ID=(.+)$/m.exec(uevent)?.[1]?.trim() || "";
+    const busyRaw = readSmallSysfs(path.join(devDir, "gpu_busy_percent"));
+    const vramUsedRaw = readSmallSysfs(path.join(devDir, "mem_info_vram_used"));
+    const vramTotalRaw = readSmallSysfs(path.join(devDir, "mem_info_vram_total"));
+    let tempC = null;
+    try {
+      const hwmons = fs.readdirSync(path.join(devDir, "hwmon"));
+      for (const h of hwmons) {
+        const rawT = readSmallSysfs(path.join(devDir, "hwmon", h, "temp1_input"));
+        if (/^\d+$/.test(rawT)) { tempC = Math.round(Number(rawT) / 1000); break; }
+      }
+    } catch {}
+    const info = {
+      card,
+      vendor: PCI_VENDORS[vendorId] || vendorId || "unknown",
+      ...(driver ? { driver } : {}),
+      ...(pciId ? { pciId } : deviceId ? { deviceId } : {}),
+      ...(busyRaw !== "" && Number.isFinite(Number(busyRaw)) ? { busyPercent: Number(busyRaw) } : {}),
+      ...(vramUsedRaw !== "" && Number.isFinite(Number(vramUsedRaw)) ? { vramUsedMB: Math.round(Number(vramUsedRaw) / 1048576) } : {}),
+      ...(vramTotalRaw !== "" && Number.isFinite(Number(vramTotalRaw)) ? { vramTotalMB: Math.round(Number(vramTotalRaw) / 1048576) } : {}),
+      ...(tempC !== null ? { tempC } : {})
+    };
+    out.push(info);
+  }
+  return out;
+}
+
+function probeGpuTelemetry(platform = process.platform) {
+  const nv = spawnSync("nvidia-smi", ["--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader"], { encoding: "utf8", timeout: 2500, windowsHide: true });
+  if (!nv.error && nv.status === 0 && nv.stdout.trim()) {
+    return nv.stdout.trim().split(/\r?\n/);
+  }
+  if (platform === "linux") {
+    const drm = probeLinuxDrmGpus();
+    if (drm.length > 0) return drm;
+    const rocm = spawnSync("rocm-smi", ["--showuse", "--showmemuse", "--showtemp", "--csv"], { encoding: "utf8", timeout: 2500, windowsHide: true });
+    if (!rocm.error && rocm.status === 0 && rocm.stdout.trim()) {
+      return rocm.stdout.trim().split(/\r?\n/).slice(1).filter(Boolean);
+    }
+  }
+  return [];
+}
 
 function isBinaryBuffer(buf) {
   const n = Math.min(buf.length, 4096);
@@ -597,8 +662,12 @@ export function createTurboEngine({
       }
 
       if (name === "turbo_locate") {
-        const idxRes = await getIndex().locate(args.query, { maxResults: Math.min(200, Math.max(1, Number(args.max_results) || 30)) });
-        const compact = `[${idxRes.engine} ${idxRes.elapsedUs}µs] ${idxRes.matches.length}/${idxRes.totalIndexedFiles} file(s)\n` + idxRes.matches.map((m) => m.path).join("\n");
+        const idxRes = await getIndex().locate(args.query || "", {
+          pathPrefix: args.path_prefix || "",
+          maxResults: Math.min(200, Math.max(1, Number(args.max_results) || 30))
+        });
+        const truncNote = idxRes.truncated ? " [TRUNCATED: index hit cap; use turbo_search if expected file is missing]" : "";
+        const compact = `[${idxRes.engine} ${idxRes.elapsedUs}µs] ${idxRes.matches.length}/${idxRes.totalIndexedFiles} file(s)${truncNote}\n` + idxRes.matches.map((m) => m.path).join("\n");
         return formatToolResult(idxRes, false, compact);
       }
 
@@ -607,14 +676,29 @@ export function createTurboEngine({
           query: args.query || "", kind: args.kind || "", pathPrefix: args.path_prefix || "",
           maxResults: Math.min(200, Math.max(1, Number(args.max_results) || 50))
         });
-        const compact = `[${symRes.engine} ${symRes.elapsedUs}µs] ${symRes.symbols.length}/${symRes.totalIndexedSymbols} symbol(s)\n` + symRes.symbols.map((s) => `${s.file}:${s.line} [${s.kind}] ${s.name}`).join("\n");
+        const truncNote = symRes.truncated ? " [TRUNCATED: index hit cap; use turbo_search if expected symbol is missing]" : "";
+        const compact = `[${symRes.engine} ${symRes.elapsedUs}µs] ${symRes.symbols.length}/${symRes.totalIndexedSymbols} symbol(s)${truncNote}\n` + symRes.symbols.map((s) => `${s.file}:${s.line} [${s.kind}] ${s.name}`).join("\n");
         return formatToolResult(symRes, false, compact);
       }
 
       if (name === "turbo_tree") {
-        const tree = await runTree({ rootPath: args.path, maxDepth: Math.min(8, Math.max(1, Number(args.max_depth) || 3)), maxEntries: Math.min(2000, Math.max(1, Number(args.max_entries) || 300)), includeHidden: Boolean(args.include_hidden), sizes: Boolean(args.sizes), signal });
-        const compact = `${tree.root} (${tree.count} entries${tree.truncated ? ", truncated" : ""})\n` + tree.entries.map((e) => (e.size !== undefined ? `${e.path} (${e.size}B)` : e.path)).join("\n");
-        return formatToolResult({ ...tree, elapsedMs: Date.now() - started }, false, compact);
+        const maxDepth = Math.min(8, Math.max(1, Number(args.max_depth) || 3));
+        const maxEntries = Math.min(2000, Math.max(1, Number(args.max_entries) || 300));
+        const includeHidden = Boolean(args.include_hidden);
+        const sizes = Boolean(args.sizes);
+        const formatSingle = (t) => `${t.root} (${t.count} entries${t.truncated ? ", truncated" : ""})\n` + t.entries.map((e) => (e.size !== undefined ? `${e.path} (${e.size}B)` : e.path)).join("\n");
+        if (Array.isArray(args.paths) && args.paths.length > 0) {
+          const targets = args.paths.slice(0, 16);
+          const trees = await runPool(targets, 8, async (p) => {
+            try { return { ok: true, ...(await runTree({ rootPath: p, maxDepth, maxEntries, includeHidden, sizes, signal })) }; }
+            catch (e) { return { ok: false, root: String(p || ""), error: e?.message || "Tree failed", count: 0, truncated: false, entries: [] }; }
+          });
+          const compact = trees.map((t) => (t.ok ? formatSingle(t) : `${t.root} [ERROR: ${t.error}]`)).join("\n\n");
+          const okCount = trees.filter((t) => t.ok).length;
+          return formatToolResult({ count: trees.length, okCount, trees, elapsedMs: Date.now() - started }, okCount === 0, compact);
+        }
+        const tree = await runTree({ rootPath: args.path, maxDepth, maxEntries, includeHidden, sizes, signal });
+        return formatToolResult({ ...tree, elapsedMs: Date.now() - started }, false, formatSingle(tree));
       }
 
       if (name === "turbo_edit") {
@@ -737,14 +821,14 @@ export function createTurboEngine({
           if (!df.error && df.status === 0) info.diskRoot = df.stdout.trim().split(/\r?\n/).slice(-1)[0];
         }
         if (args.include_gpu) {
-          const gpu = spawnSync("nvidia-smi", ["--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader"], { encoding: "utf8", timeout: 2500, windowsHide: true });
-          info.gpu = !gpu.error && gpu.status === 0 ? gpu.stdout.trim().split(/\r?\n/) : [];
+          info.gpu = probeGpuTelemetry(platform);
         }
         info.elapsedMs = Date.now() - started;
         return formatToolResult(info);
       }
 
-      if (name === "turbo_batch") {
+      if (name === "turbo_batch" || name === "turbo_read_batch") {
+        const readOnlyStrict = name === "turbo_read_batch";
         const calls = Array.isArray(args.calls) ? args.calls : [];
         if (calls.length === 0) return formatToolResult({ error: "calls must be a non-empty array" }, true);
         const summaryPieces = new Array(calls.length);
@@ -752,9 +836,14 @@ export function createTurboEngine({
           const subStart = Date.now();
           const subTool = String(sub?.tool || sub?.name || "");
           const subArgs = sub?.arguments && typeof sub.arguments === "object" ? sub.arguments : {};
-          if (!subTool || subTool === "turbo_batch") {
+          if (!subTool || subTool === "turbo_batch" || subTool === "turbo_read_batch") {
             summaryPieces[index] = `[#${index} ${subTool} ERR 0ms]\nInvalid or nested batch tool`;
             return { index, tool: subTool, ok: false, error: "Invalid or nested batch tool", elapsedMs: 0 };
+          }
+          if (readOnlyStrict && !isCallPermittedUnderReadOnlyLock(subTool, subArgs, 0)) {
+            const errMsg = `Blocked by turbo_read_batch: "${subTool}" is not a read-only tool; use turbo_batch for mutating operations.`;
+            summaryPieces[index] = `[#${index} ${subTool} ERR 0ms]\n${errMsg}`;
+            return { index, tool: subTool, ok: false, error: errMsg, elapsedMs: 0 };
           }
           try {
             if (canHandleTool(subTool, subArgs)) {
@@ -784,7 +873,7 @@ export function createTurboEngine({
           }
         });
         const okCount = results.filter((r) => r.ok).length;
-        return formatToolResult({ count: results.length, okCount, errorCount: results.length - okCount, elapsedMs: Date.now() - started, results }, okCount === 0 && results.length > 0, summaryPieces.join("\n\n"));
+        return formatToolResult({ count: results.length, okCount, errorCount: results.length - okCount, readOnly: readOnlyStrict, elapsedMs: Date.now() - started, results }, okCount === 0 && results.length > 0, summaryPieces.join("\n\n"));
       }
 
       if (name === "turbo_tailnet_peers" && enableTailnetBridge) {

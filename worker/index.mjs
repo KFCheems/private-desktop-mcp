@@ -5,7 +5,7 @@ import {
   normalizeAuditEntry, createWsRpcChannel, createMcpHubCore, renderAdminDashboard
 } from "../core/mcp-hub.mjs";
 
-export const WORKER_VERSION = "1.0.0";
+export const WORKER_VERSION = "1.1.0";
 export { SUPPORTED_PROTOCOL_VERSIONS, RELAY_META_TOOLS, RELAY_RESOURCES, RELAY_PROMPTS };
 
 const DEFAULT_SHARED_HOSTS = ["private-desktop-device-relay.ljx2043979076.workers.dev"];
@@ -229,7 +229,7 @@ export class DeviceHub {
   async fetch(req) {
     const p = new URL(req.url).pathname, m = req.method;
     try {
-      if (p === "/relay/status" && m === "GET") return json({ ok: true, version: WORKER_VERSION, protocol: HUB_PROTOCOL_VERSION, features: ["heartbeat", "meta-tools", "device-targeting", "cancel", "audit", "readonly-lock", "agent-native-discovery", "mcp-resources", "mcp-prompts", "self-healing-errors", "relay-batch", "edge-tool-cache", "hibernation-safe-cache", "ws-streaming-chunks", "e2ee-blind-relay", "native-workspace-index"] });
+      if (p === "/relay/status" && m === "GET") return json({ ok: true, version: WORKER_VERSION, protocol: HUB_PROTOCOL_VERSION, features: ["heartbeat", "meta-tools", "device-targeting", "smart-device-fallback", "cancel", "audit", "readonly-lock", "agent-native-discovery", "mcp-resources", "mcp-prompts", "self-healing-errors", "relay-batch", "relay-read-batch", "edge-tool-cache", "hibernation-safe-cache", "ws-streaming-chunks", "e2ee-blind-relay", "native-workspace-index"] });
       if (p === "/relay/pair/start" && m === "POST") return await this.pairStart(req);
       if (p === "/relay/pair/poll" && m === "POST") return await this.pairPoll(req);
       if (p === "/relay/ws" && m === "GET") return await this.connect(req);
@@ -300,6 +300,13 @@ export class DeviceHub {
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server);
     server.serializeAttachment(meta);
+    // Smart fallback: if the previously selected device is currently offline, auto-promote the newly connected online device
+    try {
+      const currentSelected = await this.ctx.storage.get("selected");
+      if (currentSelected && currentSelected !== device.id && !this.open().has(currentSelected)) {
+        await this.ctx.storage.put("selected", device.id);
+      }
+    } catch {}
     return new Response(null, { status: 101, webSocket: client });
   }
 

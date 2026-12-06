@@ -1,6 +1,6 @@
 export const HUB_PROTOCOL_VERSION = 4;
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
-export const DEFAULT_HUB_VERSION = "1.0.0";
+export const DEFAULT_HUB_VERSION = "1.1.0";
 export const WS_CHUNK_SIZE = 256 * 1024;
 const MAX_REASSEMBLED_BYTES = 16 * 1024 * 1024;
 
@@ -10,16 +10,16 @@ export const READONLY_UPSTREAM_TOOLS = new Set([
   "list_processes", "list_sessions", "read_process_output",
   "get_config", "get_usage_stats", "get_recent_tool_calls", "get_prompts",
   "turbo_read_files", "turbo_search", "turbo_sysinfo", "turbo_tree",
-  "turbo_locate", "turbo_symbol", "turbo_tailnet_peers", "turbo_batch"
+  "turbo_locate", "turbo_symbol", "turbo_tailnet_peers", "turbo_read_batch", "turbo_batch"
 ]);
 
 export function isCallPermittedUnderReadOnlyLock(mcpName, args = {}, depth = 0) {
   if (!mcpName) return false;
-  if (mcpName === "turbo_batch") {
+  if (mcpName === "turbo_batch" || mcpName === "turbo_read_batch") {
     if (depth > 0 || !Array.isArray(args?.calls) || args.calls.length === 0 || args.calls.length > 32) return false;
     return args.calls.every((sub) => {
       const t = typeof sub?.tool === "string" ? sub.tool : typeof sub?.name === "string" ? sub.name : "";
-      return t && t !== "turbo_batch" && isCallPermittedUnderReadOnlyLock(t, sub?.arguments || {}, depth + 1);
+      return t && t !== "turbo_batch" && t !== "turbo_read_batch" && isCallPermittedUnderReadOnlyLock(t, sub?.arguments || {}, depth + 1);
     });
   }
   if (mcpName === "turbo_tailnet_call") {
@@ -27,7 +27,10 @@ export function isCallPermittedUnderReadOnlyLock(mcpName, args = {}, depth = 0) 
   }
   if (mcpName === "turbo_job") {
     const act = String(args?.action || "list").toLowerCase();
-    return act === "list" || act === "status";
+    return act === "list" || act === "status" || act === "output";
+  }
+  if (mcpName === "turbo_fs") {
+    return String(args?.action || "").toLowerCase() === "stat";
   }
   return READONLY_UPSTREAM_TOOLS.has(mcpName);
 }
@@ -59,7 +62,21 @@ export const RELAY_META_TOOLS = [
   metaTool("relay_recent_activity", "View recent sanitized hub audit metadata (timestamps, actor, device, tool name, status, duration). Never exposes file contents or command output.", {
     limit: { type: "integer", minimum: 1, maximum: 50, description: "Number of recent entries (default 20)" }
   }),
-  metaTool("relay_batch", "Execute up to 20 tool calls concurrently across one or multiple connected desktop devices in ONE single MCP round-trip.", {
+  metaTool("relay_read_batch", "Execute up to 20 strictly READ-ONLY tool calls concurrently across one or multiple connected devices in ONE MCP round-trip (zero writes/shell, safe without approval prompts).", {
+    calls: {
+      type: "array", minItems: 1, maxItems: 20,
+      items: {
+        type: "object",
+        properties: {
+          tool: { type: "string", description: "Read-only tool name (e.g. turbo_read_files, turbo_locate, turbo_symbol, turbo_search, turbo_tree, turbo_sysinfo, relay_list_devices)" },
+          arguments: { type: "object", description: "Arguments object for the read-only tool" },
+          device: { type: "string", description: "Optional target device ID or name (overrides selected device)" }
+        },
+        required: ["tool"]
+      }
+    }
+  }, ["calls"], RO_ANN),
+  metaTool("relay_batch", "Execute up to 20 tool calls (including writes/shell) concurrently across one or multiple connected desktop devices in ONE single MCP round-trip.", {
     calls: {
       type: "array", minItems: 1, maxItems: 20,
       items: {
@@ -148,6 +165,7 @@ export function sanitizeContext(raw) {
     if (val) out[k] = val;
   }
   if (typeof raw.ripgrep === "boolean") out.ripgrep = raw.ripgrep;
+  if (typeof raw.indexTruncated === "boolean") out.indexTruncated = raw.indexTruncated;
   if (Number.isFinite(raw.indexedFiles) && raw.indexedFiles >= 0) out.indexedFiles = Math.floor(raw.indexedFiles);
   if (Number.isFinite(raw.indexedSymbols) && raw.indexedSymbols >= 0) out.indexedSymbols = Math.floor(raw.indexedSymbols);
   return Object.keys(out).length > 0 ? out : null;
@@ -158,21 +176,30 @@ export function sanitizePublicKey(raw) {
   return /^pcc_pub_[A-Za-z0-9_-]{40,64}$/.test(s) ? s : "";
 }
 
+export function resolveEffectiveTargetDevice(devices = []) {
+  const online = devices.filter((d) => d.online);
+  const selected = devices.find((d) => d.selected) || null;
+  if (selected?.online) return { target: selected, autoFallback: false };
+  if (online.length === 1) return { target: online[0], autoFallback: Boolean(selected && !selected.online) };
+  return { target: selected, autoFallback: false };
+}
+
 export function buildRelayInstructions(devices = [], { version = DEFAULT_HUB_VERSION, hubLabel = "Private Desktop MCP Relay", extraHint = "" } = {}) {
   const online = devices.filter((d) => d.online);
-  const selected = devices.find((d) => d.selected);
+  const { target: activeTarget, autoFallback } = resolveEffectiveTargetDevice(devices);
   const summary = devices.length
     ? devices.map((d) => {
         const tags = [d.online ? "ONLINE" : "offline", d.platform || "unknown", d.transport || "", d.readOnly || d.clientMode === "READONLY" ? "READONLY" : "", d.e2eePublicKey ? "E2EE" : "", d.selected ? "SELECTED" : ""].filter(Boolean);
         const c = d.context;
-        const cp = c ? [c.username && `user=${c.username}`, c.shell && `shell=${c.shell}`, c.cwd && `cwd=${c.cwd}`, c.gitBranch && `git=${c.gitBranch}`, c.indexedFiles && `idx=${c.indexedFiles}f/${c.indexedSymbols || 0}s`].filter(Boolean) : [];
+        const cp = c ? [c.username && `user=${c.username}`, c.shell && `shell=${c.shell}`, c.cwd && `cwd=${c.cwd}`, c.gitBranch && `git=${c.gitBranch}`, c.indexedFiles && `idx=${c.indexedFiles}f/${c.indexedSymbols || 0}s${c.indexTruncated ? " TRUNCATED" : ""}`].filter(Boolean) : [];
         return `${d.name} (${String(d.id).slice(0, 8)}…: ${tags.join(", ")})${cp.length ? ` [${cp.join(", ")}]` : ""}`;
       }).join("; ")
     : "none connected yet";
   return (
     `[${hubLabel} v${version}] Devices (${online.length}/${devices.length} online): ${summary}. ` +
-    (selected ? `Active target: ${selected.name} (${selected.id}). ` : "") +
-    "Playbook (minimize round-trips): 1) Batch with `turbo_batch` / `relay_batch`; 2) Locate files/symbols in <1ms via `turbo_locate`, `turbo_symbol`, `turbo_tree`, `turbo_search`, `turbo_read_files`; " +
+    (activeTarget ? `Active target: ${activeTarget.name} (${activeTarget.id})${autoFallback ? " [auto-fallback; previously selected device offline]" : ""}. ` : "") +
+    "Playbook (minimize cloud round-trips): 1) For read-only exploration, ALWAYS batch with `turbo_read_batch` / `relay_read_batch` (readOnlyHint=true, zero approval prompts); use `turbo_batch` / `relay_batch` when mutating; " +
+    "2) Locate files/symbols in <1ms via `turbo_locate` (supports `path_prefix`), `turbo_symbol`, `turbo_tree` (supports multi-path `paths[]`), `turbo_search` (use ripgrep if index is TRUNCATED), `turbo_read_files`; " +
     "3) Edit via `turbo_edit` / `turbo_write_file` / `turbo_fs`; 4) Run via `turbo_exec` (auto-promotes long cmds -> `turbo_job`); " +
     "5) Multi-device: `relay_list_devices`, `relay_select_device`, `relay_ping_device`, `relay_set_device_policy`, `_device`. " +
     "Resources `relay://devices`, `relay://status`, `relay://audit` are always available." + (extraHint ? ` ${extraHint}` : "")
@@ -480,8 +507,17 @@ export function createMcpHubCore(adapter) {
 
     if (name === "relay_list_devices") {
       const devices = await adapter.listDevices({ refresh: true, force: true });
+      const { target: eff, autoFallback } = resolveEffectiveTargetDevice(devices);
       audit({ status: 200, ok: true });
-      return okJson(jsonRpcPayload(rpc.id, { ...(adapter.hubMode ? { hubMode: adapter.hubMode } : {}), workerVersion: hubMeta.version, onlineCount: devices.filter((d) => d.online).length, selectedDeviceId: devices.find((d) => d.selected)?.id || null, devices }));
+      return okJson(jsonRpcPayload(rpc.id, {
+        ...(adapter.hubMode ? { hubMode: adapter.hubMode } : {}),
+        workerVersion: hubMeta.version,
+        onlineCount: devices.filter((d) => d.online).length,
+        selectedDeviceId: devices.find((d) => d.selected)?.id || null,
+        effectiveTargetDeviceId: eff?.online ? eff.id : null,
+        autoFallback,
+        devices
+      }));
     }
     if (name === "relay_select_device") {
       const resolved = resolveDeviceFromList(await adapter.listDevices({ refresh: true }), args.device_id || args.device_name || "");
@@ -498,8 +534,7 @@ export function createMcpHubCore(adapter) {
         if (r.error) return okJson(jsonRpcPayload(rpc.id, { error: r.error }, true));
         target = r.device;
       } else {
-        const online = devices.filter((d) => d.online);
-        target = devices.find((d) => d.selected) || (online.length === 1 ? online[0] : null);
+        target = resolveEffectiveTargetDevice(devices).target;
       }
       if (!target?.online) return okJson(jsonRpcPayload(rpc.id, { ok: false, error: "Target device is offline or unselected" }, true));
       const pingRes = await adapter.pingDevice(target);
@@ -508,7 +543,8 @@ export function createMcpHubCore(adapter) {
     }
     if (name === "relay_set_device_policy") {
       const devices = await adapter.listDevices({ refresh: true });
-      const resolved = resolveDeviceFromList(devices, args.device_id || args.device_name || devices.find((d) => d.selected)?.id || "");
+      const fallbackId = resolveEffectiveTargetDevice(devices).target?.id || "";
+      const resolved = resolveDeviceFromList(devices, args.device_id || args.device_name || fallbackId);
       if (resolved.error) { audit({ status: resolved.status, ok: false, error: resolved.error }); return okJson(jsonRpcPayload(rpc.id, { error: resolved.error }, true)); }
       const updated = await adapter.setDevicePolicy(resolved.device, {
         ...(typeof args.read_only === "boolean" ? { readOnly: args.read_only } : {}),
@@ -523,15 +559,23 @@ export function createMcpHubCore(adapter) {
       audit({ status: 200, ok: true });
       return okJson(jsonRpcPayload(rpc.id, { count: entries.length, entries }));
     }
-    if (name === "relay_batch") {
+    if (name === "relay_batch" || name === "relay_read_batch") {
+      const readOnlyStrict = name === "relay_read_batch";
       const calls = Array.isArray(args.calls) ? args.calls : [];
-      if (calls.length === 0 || calls.length > 20) return okJson(jsonRpcPayload(rpc.id, { error: "relay_batch requires 1 to 20 calls" }, true));
+      if (calls.length === 0 || calls.length > 20) return okJson(jsonRpcPayload(rpc.id, { error: `${name} requires 1 to 20 calls` }, true));
+      const READONLY_META_TOOLS = new Set(["relay_list_devices", "relay_ping_device", "relay_recent_activity"]);
       const preloadedDevices = await adapter.listDevices({ refresh: true });
       const subHeaders = { "content-type": "application/json", accept: "application/json", ...(headers?.["mcp-session-id"] ? { "mcp-session-id": headers["mcp-session-id"] } : {}), ...(headers?.["mcp-protocol-version"] ? { "mcp-protocol-version": headers["mcp-protocol-version"] } : {}) };
       const results = await Promise.all(calls.map(async (sub, index) => {
         const subStart = Date.now(), subTool = String(sub?.tool || "").trim(), subDevice = typeof sub?.device === "string" ? sub.device.trim() : "";
         const subArgs = sub?.arguments && typeof sub.arguments === "object" ? { ...sub.arguments } : {};
-        if (!subTool || subTool === "relay_batch") return { index, tool: subTool, device: subDevice || null, ok: false, error: "Invalid or nested relay_batch tool", elapsedMs: 0 };
+        if (!subTool || subTool === "relay_batch" || subTool === "relay_read_batch") return { index, tool: subTool, device: subDevice || null, ok: false, error: `Invalid or nested ${name} tool`, elapsedMs: 0 };
+        if (readOnlyStrict) {
+          const allowedRo = READONLY_META_TOOLS.has(subTool) || (!RELAY_META_NAMES.has(subTool) && isCallPermittedUnderReadOnlyLock(subTool, subArgs, 0));
+          if (!allowedRo) {
+            return { index, tool: subTool, device: subDevice || null, ok: false, status: 403, error: `Blocked by relay_read_batch: "${subTool}" is not a read-only tool; use relay_batch for mutating operations.`, elapsedMs: 0 };
+          }
+        }
         if (subDevice && !Object.hasOwn(subArgs, "_device")) subArgs._device = subDevice;
         try {
           const subRes = await handleMcp({ method: "POST", headers: subHeaders, body: JSON.stringify({ jsonrpc: "2.0", id: `batch-${index}-${crypto.randomUUID()}`, method: "tools/call", params: { name: subTool, arguments: subArgs } }), actor, signal, preloadedDevices });
@@ -548,7 +592,7 @@ export function createMcpHubCore(adapter) {
       }));
       const okCount = results.filter((r) => r.ok).length;
       audit({ status: 200, ok: okCount > 0 || results.length === 0 });
-      return okJson(jsonRpcPayload(rpc.id, { count: results.length, okCount, errorCount: results.length - okCount, elapsedMs: Date.now() - started, results }, okCount === 0 && results.length > 0));
+      return okJson(jsonRpcPayload(rpc.id, { count: results.length, okCount, errorCount: results.length - okCount, readOnly: readOnlyStrict, elapsedMs: Date.now() - started, results }, okCount === 0 && results.length > 0));
     }
     return okJson(jsonRpcPayload(rpc.id, { error: "Unknown relay tool" }, true));
   }
@@ -596,8 +640,11 @@ export function createMcpHubCore(adapter) {
       if (r.error) { adapter.recordAudit({ actor, mcpMethod, mcpName, status: r.status, durationMs: Date.now() - started, ok: false, error: r.error }); return selfHeal(rpc, devices, "DEVICE_TARGET_ERROR", r.error, r.status); }
       targetDevice = r.device;
     } else {
-      targetDevice = devices.find((d) => d.selected) || null;
-      if ((!targetDevice || !targetDevice.online) && onlineDevices.length === 1) targetDevice = onlineDevices[0];
+      const { target, autoFallback } = resolveEffectiveTargetDevice(devices);
+      targetDevice = target;
+      if (autoFallback && targetDevice?.online && adapter.selectDevice) {
+        try { await adapter.selectDevice(targetDevice.id); } catch {}
+      }
     }
 
     if (!targetDevice || !targetDevice.online) {

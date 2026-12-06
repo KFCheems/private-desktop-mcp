@@ -1,7 +1,7 @@
 {
   "name": "private-desktop-mcp",
   "description": "Self-hosted Cloudflare Access-protected multi-device remote Desktop Commander MCP bridge with in-chat device routing, read-only guardrails, and DLP redaction.",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": {
     "name": "KFCheems",
     "url": "https://github.com/KFCheems"

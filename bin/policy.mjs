@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { READONLY_UPSTREAM_TOOLS, transformRpcJsonOrSse } from "../core/mcp-hub.mjs";
+import { READONLY_UPSTREAM_TOOLS, isCallPermittedUnderReadOnlyLock, transformRpcJsonOrSse } from "../core/mcp-hub.mjs";
 
 export const READONLY_TOOLS = READONLY_UPSTREAM_TOOLS;
 
@@ -119,26 +119,40 @@ export function evaluateToolCall(rpc, policy, { platform = process.platform, _de
 
   // Only trust annotations learned from upstream tools/list, never caller-supplied params._meta.
   const annotations = policy.toolAnnotations?.get(toolName) || null;
-  if (!isToolAllowedByName(toolName, policy, annotations)) {
+  const actionReadOnly = (toolName === "turbo_fs" && String(args.action || "").toLowerCase() === "stat")
+    || (toolName === "turbo_job" && ["list", "status", "output"].includes(String(args.action || "list").toLowerCase()));
+  const allowedByName = isToolAllowedByName(toolName, policy, annotations)
+    || (policy.readonly && actionReadOnly && !policy.denyTools.has(toolName) && (policy.allowTools.size === 0 || policy.allowTools.has(toolName)));
+  if (!allowedByName) {
     const modeReason = policy.readonly ? "connector is running in --readonly mode" : "tool is disallowed by local policy";
     return { allowed: false, reason: `Blocked locally: "${toolName}" is not permitted (${modeReason}).` };
   }
 
-  // Recursively validate every sub-call inside turbo_batch (forbids nesting & >32 calls)
-  if (toolName === "turbo_batch") {
-    if (_depth > 0) return { allowed: false, reason: "Blocked locally: nested turbo_batch calls are forbidden." };
+  // Recursively validate every sub-call inside turbo_batch / turbo_read_batch (forbids nesting & >32 calls)
+  if (toolName === "turbo_batch" || toolName === "turbo_read_batch") {
+    const strictReadOnly = toolName === "turbo_read_batch";
+    if (_depth > 0) return { allowed: false, reason: `Blocked locally: nested ${toolName} calls are forbidden.` };
     if (Array.isArray(args.calls)) {
-      if (args.calls.length > 32) return { allowed: false, reason: "Blocked locally: turbo_batch exceeds maximum of 32 sub-calls." };
+      if (args.calls.length > 32) return { allowed: false, reason: `Blocked locally: ${toolName} exceeds maximum of 32 sub-calls.` };
       for (let i = 0; i < args.calls.length; i++) {
         const sub = args.calls[i];
         const subTool = typeof sub?.tool === "string" ? sub.tool : typeof sub?.name === "string" ? sub.name : "";
         const subArgs = sub?.arguments && typeof sub.arguments === "object" ? sub.arguments : {};
+        if (strictReadOnly) {
+          const subAnn = policy.toolAnnotations?.get(subTool) || null;
+          const isKnownRo = isCallPermittedUnderReadOnlyLock(subTool, subArgs, 0)
+            || Boolean(policy.learnedReadOnlyTools?.has(subTool))
+            || Boolean(subAnn && subAnn.readOnlyHint === true && subAnn.destructiveHint !== true);
+          if (!isKnownRo) {
+            return { allowed: false, reason: `Blocked locally in turbo_read_batch[${i}] (${subTool || "unknown"}): only strictly read-only tools are permitted; use turbo_batch for mutating operations.` };
+          }
+        }
         const subVerdict = evaluateToolCall({ method: "tools/call", params: { name: subTool, arguments: subArgs } }, policy, {
           platform,
           _depth: _depth + 1
         });
         if (!subVerdict.allowed) {
-          return { allowed: false, reason: `Blocked locally in turbo_batch[${i}] (${subTool || "unknown"}): ${subVerdict.reason}` };
+          return { allowed: false, reason: `Blocked locally in ${toolName}[${i}] (${subTool || "unknown"}): ${subVerdict.reason}` };
         }
       }
     }

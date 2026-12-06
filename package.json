@@ -1,6 +1,6 @@
 {
   "name": "@juexibobi/private-desktop-mcp",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Ultra-fast zero-hop multi-device local PC MCP bridge for Gemini Web, Claude, Codex & Tailscale Mesh",
   "license": "MIT",
   "type": "module",
@@ -27,6 +27,8 @@
     "bin/relay-auth.mjs",
     "core/e2ee.mjs",
     "core/mcp-hub.mjs",
+    "native/pcc-native/Cargo.toml",
+    "native/pcc-native/src/main.rs",
     "gateway.mjs",
     "skills/private-desktop-mcp/SKILL.md",
     "docs/agent-install.md",

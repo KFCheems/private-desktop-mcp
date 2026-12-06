@@ -17,7 +17,7 @@ import { relayAcceptsSharedToken } from "./relay-auth.mjs";
 import { logLine, sanitizeText, setStdoutMode, writeFileAtomic } from "./logging.mjs";
 import { shortCallId, formatElapsed, loggingOptions } from "./activity.mjs";
 import { createPolicy } from "./policy.mjs";
-import { createWorkspaceIndex, findNativeBinary } from "./workspace-index.mjs";
+import { createWorkspaceIndex, findNativeBinary, defaultNativeInstallPath, resetNativeBinaryCache, hasCargo, loadIndexConfig } from "./workspace-index.mjs";
 import { createTurboEngine, collectMachineContext, hasRipgrep } from "./turbo-engine.mjs";
 import { createLocalBridge } from "./local-bridge.mjs";
 import { SUPPORTED_CLIENTS, configureMcpClient } from "./client-setup.mjs";
@@ -27,8 +27,8 @@ import { DEFAULT_HUB_PORT, TailnetMeshHub, startTailnetMeshHubServer } from "./t
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const PKG_VERSION = (() => {
-  try { return JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version || "1.0.0"; }
-  catch { return "1.0.0"; }
+  try { return JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version || "1.1.0"; }
+  catch { return "1.1.0"; }
 })();
 
 const DEFAULT_RELAY = "https://private-desktop-device-relay.ljx2043979076.workers.dev";
@@ -66,6 +66,7 @@ function parseArgs(argv) {
     autoOpen: true, json: false, dryRun: false, targetClient: "", clientConfigPath: "",
     serversConfig: process.env.PCC_MCP_CONFIG || "",
     allowDirs: String(process.env.PCC_ALLOW_DIRS || "").split(path.delimiter).map((s) => s.trim()).filter(Boolean),
+    indexDirs: String(process.env.PCC_INDEX_DIRS || "").split(path.delimiter).map((s) => s.trim()).filter(Boolean),
     allowTools: parseCsv(process.env.PCC_ALLOW_TOOLS), denyTools: parseCsv(process.env.PCC_DENY_TOOLS),
     allowTsUsers: parseCsv(process.env.PCC_ALLOW_TS_USERS), allowTsTags: parseCsv(process.env.PCC_ALLOW_TS_TAGS),
     peerTags: parseCsv(process.env.PCC_PEER_TAGS), staticPeers: parseCsv(process.env.PCC_PEERS)
@@ -110,6 +111,7 @@ function parseArgs(argv) {
     else if (flag === "--no-turbo") { o.turboEnabled = false; o.withDesktopCommander = true; }
     else if (flag === "--fast-only") { o.fastOnly = true; o.withDesktopCommander = false; }
     else if (flag === "--allow-dir") { const v = nextVal().trim(); if (v) o.allowDirs.push(v); }
+    else if (flag === "--index-dir") { const v = nextVal().trim(); if (v) o.indexDirs.push(v); }
     else if (flag === "--peer") { const v = nextVal().trim(); if (v) o.staticPeers.push(v); }
     else if (BOOL[flag]) o[BOOL[flag][0]] = BOOL[flag][1];
     else if (NUM[flag]) o[NUM[flag]] = Number(nextVal());
@@ -138,6 +140,7 @@ const { trace, debug } = loggingOptions(process.argv.slice(2));
 const configDir = path.join(process.env.APPDATA || path.join(os.homedir(), ".config"), "PrivateDesktopMCP");
 const configPath = path.join(configDir, "device.json");
 const e2eeKeyPath = path.join(configDir, "e2ee-key.json");
+const indexConfigPath = path.join(configDir, "index.json");
 const hubStatePath = path.join(configDir, "hub-state.json");
 const gatewayLogPath = path.join(configDir, "logs", "gateway.log");
 const localBaseUrl = `http://127.0.0.1:${opts.port}/mcp`;
@@ -215,8 +218,12 @@ async function loadOrCreateE2eeKeyPair() {
 
 const isDaemonCommand = ["up", "serve", "connect"].includes(opts.command) || (opts.command === "hub" && opts.withLocal);
 const e2eeKeyPair = opts.e2ee && isDaemonCommand ? await loadOrCreateE2eeKeyPair() : null;
+const indexCfg = isDaemonCommand ? loadIndexConfig(indexConfigPath) : null;
+const resolvedIndexRoots = opts.indexDirs.length > 0
+  ? opts.indexDirs
+  : (indexCfg?.roots?.length > 0 ? indexCfg.roots : (policy.allowDirs.length > 0 ? policy.allowDirs : [process.cwd()]));
 const workspaceIndex = opts.turboEnabled && isDaemonCommand
-  ? createWorkspaceIndex({ rootDir: policy.allowDirs[0] || process.cwd(), policy, watch: true })
+  ? createWorkspaceIndex({ roots: resolvedIndexRoots, ignorePatterns: indexCfg?.ignore || [], policy, watch: true })
   : null;
 
 const tailnetBridgeHub = opts.bridgeTailnet ? new TailnetMeshHub(hubBaseOptions()) : null;
@@ -257,7 +264,7 @@ function collectEnrichedContext() {
   const base = collectMachineContext();
   const idx = turboEngine?.getIndexStats?.();
   return idx
-    ? { ...base, indexedFiles: idx.fileCount, indexedSymbols: idx.symbolCount, nativeEngine: idx.engine }
+    ? { ...base, indexedFiles: idx.fileCount, indexedSymbols: idx.symbolCount, indexTruncated: Boolean(idx.truncated), nativeEngine: idx.engine }
     : { ...base, nativeEngine: findNativeBinary() ? "rust-native" : "node-async" };
 }
 
@@ -306,7 +313,7 @@ function reportDevice(creds, { tsNode = null, hubHandle = null } = {}) {
   const ctx = collectEnrichedContext();
   logLine("info", "━━━━━━━━━━━━━━━━ PCC TURBO READY ━━━━━━━━━━━━━━━━━");
   logLine("info", `Computer: ${opts.deviceName} | User: ${ctx.username || os.userInfo().username} | OS: ${process.platform}/${process.arch} | Node: ${process.version}`);
-  logLine("info", `Workspace: ${ctx.cwd}${ctx.gitBranch ? ` (git: ${ctx.gitBranch})` : ""}${ctx.indexedFiles ? ` | Index: ${ctx.indexedFiles} files, ${ctx.indexedSymbols || 0} symbols (${ctx.nativeEngine})` : ""}`);
+  logLine("info", `Workspace: ${ctx.cwd}${ctx.gitBranch ? ` (git: ${ctx.gitBranch})` : ""}${ctx.indexedFiles ? ` | Index: ${ctx.indexedFiles} files, ${ctx.indexedSymbols || 0} symbols (${ctx.nativeEngine}${ctx.indexTruncated ? ", TRUNCATED" : ""})` : ""}`);
   if (creds?.deviceId) {
     logLine("info", `Gemini / Cloud MCP URL: ${opts.relay}/mcp  (OAuth Client ID/Secret: leave blank)`);
     logLine("info", `Device ID: ${creds.deviceId}`);
@@ -605,11 +612,16 @@ function summarizeTailscale(ts) {
 function baseDiagSnapshot() {
   const creds = saved();
   const e2eeSaved = readSavedE2eeKey();
+  const nativeBinPath = findNativeBinary();
+  const cargoAvailable = hasCargo();
+  const nativeHint = !nativeBinPath && cargoAvailable
+    ? "Cargo detected; run `npx --yes @juexibobi/private-desktop-mcp@latest build-native` (or `pcc build-native`) to compile the ~1ms Rust accelerator."
+    : null;
   return {
     creds,
     version: PKG_VERSION,
     runtime: { node: process.version, platform: process.platform, arch: process.arch },
-    turbo: { enabled: opts.turboEnabled, ripgrep: hasRipgrep(), nativeRust: Boolean(findNativeBinary()) },
+    turbo: { enabled: opts.turboEnabled, ripgrep: hasRipgrep(), nativeRust: Boolean(nativeBinPath), nativeBinaryPath: nativeBinPath || null, cargoAvailable, ...(nativeHint ? { nativeHint } : {}) },
     e2ee: { enabled: opts.e2ee, required: opts.e2eeRequired, configured: Boolean(e2eeSaved), publicKey: e2eeSaved?.publicKey || null },
     relay: opts.relay,
     paired: Boolean(creds?.deviceId),
@@ -649,7 +661,8 @@ async function runDoctor() {
     console.log(JSON.stringify({ ok: healthy, ...pub, transport: opts.transport, proxy: proxyInfo, relayStatus, recommendedTransports, localPort: opts.port, localPortOccupied }, null, 2));
   } else {
     console.log(`Private Desktop MCP Doctor (v${PKG_VERSION})\n${"─".repeat(48)}`);
-    console.log(`Node.js: ${process.version} (${process.platform}/${process.arch}) | Turbo: ${opts.turboEnabled ? (hasRipgrep() ? "ripgrep+native" : "native-async") : "disabled"}`);
+    console.log(`Node.js: ${process.version} (${process.platform}/${process.arch}) | Turbo: ${opts.turboEnabled ? (base.turbo.nativeRust ? "rust-native" : hasRipgrep() ? "ripgrep+node-async" : "node-async") : "disabled"}`);
+    if (base.turbo.nativeHint) console.log(`💡 Native Rust: ${base.turbo.nativeHint}`);
     console.log(`Relay: ${opts.relay} | Proxy: ${proxyInfo.mode} (${proxyInfo.source})`);
     if (!relayStatus.skipped) console.log(relayStatus.ok ? `Relay Status: OK (HTTP ${relayStatus.httpStatus}, ${relayStatus.latencyMs}ms, worker v${relayStatus.workerVersion})` : `Relay Status: UNREACHABLE - ${relayStatus.error || relayStatus.httpStatus}`);
     console.log(ts.running ? `Tailscale: RUNNING (${ts.self?.dnsName || ts.self?.ipv4}, HTTPS=${ts.httpsEnabled ? "ON" : "OFF"}, peers=${ts.sameUserOnlinePeersCount}/${ts.onlinePeersCount})` : `Tailscale: ${ts.installed ? `NOT RUNNING (${ts.backendState})` : "not installed"}`);
@@ -1046,6 +1059,57 @@ async function runE2eeProxy() {
   await new Promise((r) => proxyServer.close(() => r()));
 }
 
+async function runBuildNative() {
+  const manifestPath = path.join(root, "native", "pcc-native", "Cargo.toml");
+  if (!fs.existsSync(manifestPath)) {
+    const msg = `Rust crate manifest not found at ${manifestPath}`;
+    if (opts.json) console.log(JSON.stringify({ ok: false, error: msg }, null, 2));
+    else console.error("❌ " + msg);
+    process.exitCode = 1;
+    return;
+  }
+  if (!hasCargo()) {
+    const msg = "Rust toolchain (`cargo`) not found in PATH. Install from https://rustup.rs and re-run `pcc build-native`.";
+    if (opts.json) console.log(JSON.stringify({ ok: false, error: msg }, null, 2));
+    else console.error("❌ " + msg);
+    process.exitCode = 1;
+    return;
+  }
+  const t0 = Date.now();
+  const tmpTargetDir = await fsp.mkdtemp(path.join(os.tmpdir(), "pcc-native-build-"));
+  const exe = process.platform === "win32" ? "pcc-native.exe" : "pcc-native";
+  const destPath = defaultNativeInstallPath();
+  try {
+    if (!opts.json) logLine("info", "🦀 Compiling zero-dependency Rust accelerator (pcc-native)...");
+    const res = spawnSync("cargo", ["build", "--release", "--manifest-path", manifestPath, "--target-dir", tmpTargetDir], {
+      encoding: "utf8",
+      timeout: 180000,
+      windowsHide: true
+    });
+    if (res.error || res.status !== 0) {
+      throw new Error(sanitizeText((res.stderr || res.error?.message || "cargo build failed").trim(), 400));
+    }
+    const builtBin = path.join(tmpTargetDir, "release", exe);
+    await fsp.mkdir(path.dirname(destPath), { recursive: true, mode: 0o700 });
+    const tmpDest = `${destPath}.tmp-${process.pid}`;
+    await fsp.copyFile(builtBin, tmpDest);
+    if (process.platform !== "win32") await fsp.chmod(tmpDest, 0o755);
+    await fsp.rename(tmpDest, destPath);
+    resetNativeBinaryCache();
+    const ver = spawnSync(destPath, ["version"], { encoding: "utf8", timeout: 2000, windowsHide: true });
+    const elapsedMs = Date.now() - t0;
+    const out = { ok: true, binaryPath: destPath, version: String(ver.stdout || "").trim(), elapsedMs };
+    if (opts.json) console.log(JSON.stringify(out, null, 2));
+    else console.log(`✅ Built and installed native Rust accelerator in ${formatElapsed(elapsedMs)} → ${destPath}\n   All future \`pcc\` and \`npx\` sessions will automatically use rust-native (<1ms indexing).`);
+  } catch (err) {
+    if (opts.json) console.log(JSON.stringify({ ok: false, error: err?.message || String(err) }, null, 2));
+    else console.error("❌ Native build failed: " + (err?.message || err));
+    process.exitCode = 1;
+  } finally {
+    await fsp.rm(tmpTargetDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 const HELP_TEXT = `Private Desktop MCP v${PKG_VERSION} (bin: pcc | private-desktop-mcp)
 Fastest start: run \`pcc\` (or \`npx @juexibobi/private-desktop-mcp\`) inside any folder!
 Subcommands:
@@ -1053,6 +1117,7 @@ Subcommands:
   connect                      Pair & connect to Cloudflare relay (or --tailscale / --hybrid)
   serve                        Serve this desktop over Tailscale P2P (add --cloud for hybrid)
   hub                          Multi-device Tailnet Mesh Hub (auto-discovers Tailscale nodes)
+  build-native [--json]        Compile & install the zero-dependency Rust accelerator into ~/.config/PrivateDesktopMCP/bin/
   keygen [--json]              Generate or inspect local X25519 E2EE keypair (zero-knowledge blind relay)
   e2ee-proxy                   Local loopback E2EE proxy (127.0.0.1:8722/mcp) encrypting all traffic to Cloudflare relay
   bench [--json]               Live benchmark comparing Turbo Engine vs legacy HTTP hop
@@ -1062,6 +1127,7 @@ Subcommands:
 Key Options:
   --cloud | --cloud-only | --tailscale-only | --hybrid | --tailscale | --transport <mode>
   --e2ee | --e2ee-required | --e2ee-port <n> | --pub-key <pcc_pub_...> | --device <name>
+  --index-dir <dir> (repeatable; or ~/.config/PrivateDesktopMCP/index.json)
   --bridge-tailnet | --with-hub | --with-dc | --no-turbo | --fast-only | --with-local | --expose-tailscale
   --relay <url> | --port <n> | --hub-port <n> | --ts-https-port <n> | --ts-port <n> | --ts-direct
   --peer <[name=]url> | --peer-tag <tag> | --allow-ts-user <login> | --allow-ts-tag <tag>
@@ -1072,6 +1138,8 @@ Default relay: ${DEFAULT_RELAY} | Approval: ${opts.relay}/admin/devices`;
 
 if (opts.command === "help") {
   console.log(HELP_TEXT);
+} else if (opts.command === "build-native") {
+  await runBuildNative();
 } else if (opts.command === "keygen") {
   await runKeygen();
 } else if (opts.command === "e2ee-proxy") {
