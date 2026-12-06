@@ -143,7 +143,7 @@ https://private-desktop-device-relay.ljx2043979076.workers.dev/mcp
 ## Pairing devices
 
 1. On a machine with Node.js 20.18.1+ run `private-desktop-mcp connect`.
-2. If the hub runs with `--token`, pass the same `--token` to `connect` so pairing requests carry the Bearer token; relay pairing also enforces the hub's Tailscale identity allowlist (`--allow-ts-user` / `--allow-ts-tag`).
+2. If the hub runs with `--token`, pass the same `--token` to `connect` so pairing requests carry the Bearer token; relay pairing also enforces the hub's Tailscale identity allowlist (`--allow-ts-user` / `--allow-ts-tag`). That token is a tailnet secret, so it is only attached to relays reached over loopback or a `*.ts.net` / `100.64.0.0/10` address — never to the public Cloudflare Worker. A relay outside the tailnet must opt in with `--relay-token <secret>` (`PCC_RELAY_TOKEN`).
 3. The first run prints an expiring pairing code and opens (or prints) the Access-protected approval URL.
 4. Sign into Cloudflare Access and approve the **matching code** in `/admin/devices`.
 5. The device saves its scoped credential in `PrivateDesktopMCP/device.json` and connects via WebSocket. Never commit or share that credential.

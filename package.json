@@ -21,6 +21,7 @@
     "bin/tailscale-node.mjs",
     "bin/tailscale-hub.mjs",
     "bin/client-setup.mjs",
+    "bin/relay-auth.mjs",
     "core/mcp-hub.mjs",
     "gateway.mjs",
     "skills/private-desktop-mcp/SKILL.md",
@@ -35,7 +36,7 @@
   },
   "homepage": "https://github.com/KFCheems/private-desktop-mcp",
   "scripts": {
-    "test": "node --check core/mcp-hub.mjs && node --check bin/cli.mjs && node --check bin/local-bridge.mjs && node --check bin/tailscale.mjs && node --check bin/tailscale-node.mjs && node --check bin/tailscale-hub.mjs && node --check bin/policy.mjs && node --check bin/client-setup.mjs && node --check bin/proxy.mjs && node --check gateway.mjs && node --check worker/index.mjs && node --check worker/auth.mjs && node --test tests/*.test.mjs"
+    "test": "node --check core/mcp-hub.mjs && node --check bin/cli.mjs && node --check bin/local-bridge.mjs && node --check bin/tailscale.mjs && node --check bin/tailscale-node.mjs && node --check bin/tailscale-hub.mjs && node --check bin/policy.mjs && node --check bin/client-setup.mjs && node --check bin/relay-auth.mjs && node --check bin/proxy.mjs && node --check gateway.mjs && node --check worker/index.mjs && node --check worker/auth.mjs && node --test tests/*.test.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/client": "2.3.1",
