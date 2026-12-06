@@ -9,6 +9,7 @@ import WebSocket from "ws";
 import { ProxyAgent } from "undici";
 import { HttpsProxyAgent } from "https-proxy-agent";
 import { resolveProxyForUrl } from "./proxy.mjs";
+import { relayAcceptsSharedToken } from "./relay-auth.mjs";
 import { logLine, sanitizeText, setStdoutMode } from "./logging.mjs";
 import { shortCallId, formatElapsed, loggingOptions } from "./activity.mjs";
 import { createPolicy } from "./policy.mjs";
@@ -63,6 +64,7 @@ function parseArgs(argv) {
   let allowAllTailnetPeers = false;
   let defaultDevice = process.env.PCC_DEFAULT_DEVICE || "";
   let sharedToken = process.env.PCC_TAILSCALE_TOKEN || "";
+  let relayToken = process.env.PCC_RELAY_TOKEN || "";
   let peerToken = process.env.PCC_PEER_TOKEN || "";
   let serverName = "";
   let deviceName = os.hostname();
@@ -121,6 +123,7 @@ function parseArgs(argv) {
     else if (flag === "--allow-all-tailnet-peers") allowAllTailnetPeers = true;
     else if (flag === "--default-device") defaultDevice = nextVal();
     else if (flag === "--token") sharedToken = nextVal();
+    else if (flag === "--relay-token") relayToken = nextVal();
     else if (flag === "--peer-token") peerToken = nextVal();
     else if (flag === "--server-name") serverName = nextVal();
     else if (flag === "--name") deviceName = nextVal();
@@ -175,6 +178,7 @@ function parseArgs(argv) {
     allowAllTailnetPeers,
     defaultDevice,
     sharedToken,
+    relayToken,
     peerToken: peerToken || sharedToken,
     serverName,
     deviceName: deviceName || "Desktop",
@@ -272,7 +276,7 @@ const localBridge = createLocalBridge({
   localGatewayToken,
   policy,
   isGatewayHealthy: () => gatewayHealthy,
-  getExtraSecrets: () => [activeCreds?.token || "", opts.sharedToken || "", opts.peerToken || ""],
+  getExtraSecrets: () => [activeCreds?.token || "", opts.sharedToken || "", opts.relayToken || "", opts.peerToken || ""],
   debug,
   trace,
   inflightControllers,
@@ -366,10 +370,27 @@ function reportDevice(creds, { tsNode = null } = {}) {
   logLine("info", "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
 }
 
+let relayTokenWithheldNoticed = false;
+
+// The Tailscale bearer token is only attached to relays that can actually
+// verify it (Tailnet Hub / loopback). The public Cloudflare Worker never asks
+// for it, so forwarding it there would leak a tailnet secret; a relay outside
+// the tailnet must opt in explicitly with --relay-token.
 function relayAuthHeaders(extra = {}) {
   const headers = { ...extra };
-  const token = String(opts.sharedToken || "").trim();
+  const relayToken = String(opts.relayToken || "").trim();
+  const sharedToken = String(opts.sharedToken || "").trim();
+  const token = relayToken || (relayAcceptsSharedToken(opts.relay) ? sharedToken : "");
   if (token) headers.authorization = "Bearer " + token;
+  else if (sharedToken && !relayToken && !relayTokenWithheldNoticed) {
+    relayTokenWithheldNoticed = true;
+    logLine(
+      "warn",
+      "Tailscale bearer token withheld: " +
+        opts.relay +
+        " is not on the tailnet. Pass --relay-token if this relay requires a bearer."
+    );
+  }
   return headers;
 }
 
@@ -1238,7 +1259,8 @@ if (opts.command === "help") {
       "  --ts-direct                  Bind directly to Tailnet IPv4 with WhoIs auth instead of `tailscale serve`\n" +
       "  --allow-ts-user <login>      Allowed Tailscale user login (defaults to local Tailscale owner)\n" +
       "  --allow-ts-tag <tag>         Allowed Tailscale caller ACL tag (repeatable)\n" +
-      "  --token <secret>             Optional defense-in-depth Bearer token for Tailscale node/hub\n" +
+      "  --token <secret>             Defense-in-depth Bearer token for Tailscale node/hub (sent only to tailnet/loopback relays)\n" +
+      "  --relay-token <secret>       Bearer token for a relay outside the tailnet that requires one (env: PCC_RELAY_TOKEN)\n" +
       "  --peer-token <secret>        Bearer token sent by `hub` to `--token`-protected peers\n" +
       "  --default-device <name>      Default target device name/ID for `hub`\n" +
       "  --no-discover                Disable automatic Tailscale peer discovery in `hub`\n" +
