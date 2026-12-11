@@ -62,7 +62,7 @@ function parseArgs(argv) {
     includeSelf: false, discoverTailscale: true, allowAllTailnetPeers: false,
     defaultDevice: process.env.PCC_DEFAULT_DEVICE || "", sharedToken: process.env.PCC_TAILSCALE_TOKEN || "",
     relayToken: process.env.PCC_RELAY_TOKEN || "", peerToken: process.env.PCC_PEER_TOKEN || "",
-    serverName: "", deviceName: os.hostname(), readonly: envFlag("PCC_READONLY"), dlp: envFlag("PCC_DLP", true),
+    serverName: "", deviceName: os.hostname(), sessionId: process.env.PCC_SESSION_ID || "", readonly: envFlag("PCC_READONLY"), dlp: envFlag("PCC_DLP", true),
     autoOpen: true, json: false, dryRun: false, targetClient: "", clientConfigPath: "",
     serversConfig: process.env.PCC_MCP_CONFIG || "",
     allowDirs: String(process.env.PCC_ALLOW_DIRS || "").split(path.delimiter).map((s) => s.trim()).filter(Boolean),
@@ -87,6 +87,7 @@ function parseArgs(argv) {
     "--default-device": "defaultDevice", "--device": "targetDevice", "--pub-key": "e2eePubKey",
     "--token": "sharedToken", "--relay-token": "relayToken",
     "--peer-token": "peerToken", "--server-name": "serverName", "--name": "deviceName",
+    "--session": "sessionId", "--tag": "sessionId",
     "--client": "targetClient", "--config": "clientConfigPath", "--servers": "serversConfig"
   };
   const CSV = { "--allow-tools": "allowTools", "--deny-tools": "denyTools", "--allow-ts-user": "allowTsUsers", "--allow-ts-tag": "allowTsTags", "--peer-tag": "peerTags" };
@@ -130,6 +131,8 @@ function parseArgs(argv) {
   if (o.e2eeRequired) o.e2ee = true;
   o.peerToken = o.peerToken || o.sharedToken;
   o.deviceName = o.deviceName || "Desktop";
+  const cleanSess = String(o.sessionId || "").replace(/[^a-zA-Z0-9._-]/g, "").slice(0, 24);
+  o.sessionId = cleanSess || crypto.randomBytes(3).toString("hex");
   o.targetClient = o.targetClient || o.subarg;
   return o;
 }
@@ -316,7 +319,7 @@ function reportDevice(creds, { tsNode = null, hubHandle = null } = {}) {
   logLine("info", `Workspace: ${ctx.cwd}${ctx.gitBranch ? ` (git: ${ctx.gitBranch})` : ""}${ctx.indexedFiles ? ` | Index: ${ctx.indexedFiles} files, ${ctx.indexedSymbols || 0} symbols (${ctx.nativeEngine}${ctx.indexTruncated ? ", TRUNCATED" : ""})` : ""}`);
   if (creds?.deviceId) {
     logLine("info", `Gemini / Cloud MCP URL: ${opts.relay}/mcp  (OAuth Client ID/Secret: leave blank)`);
-    logLine("info", `Device ID: ${creds.deviceId}`);
+    logLine("info", `Device ID: ${creds.deviceId} | Session: ${opts.deviceName}#${opts.sessionId}`);
   }
   if (e2eeKeyPair?.publicKey) {
     logLine("info", `E2EE Blind Relay (${opts.e2eeRequired ? "REQUIRED" : "ENABLED"}): ${e2eeKeyPair.publicKey}`);
@@ -478,6 +481,7 @@ async function connectWs(creds, { onHealthy, tsNode = null, hubHandle = null } =
     const ws = new WebSocket(opts.relay.replace(/^https:/, "wss:").replace(/^http:/, "ws:") + "/relay/ws", {
       headers: {
         Authorization: "Bearer " + creds.token, "X-Device-ID": creds.deviceId,
+        "X-Session-ID": opts.sessionId,
         "X-Device-Platform": process.platform, "X-Device-Arch": process.arch,
         "X-Device-Node": process.version, "X-Device-Version": PKG_VERSION,
         "X-Device-Mode": policy.readonly ? "READONLY" : "FULL"
@@ -549,7 +553,7 @@ async function connectWs(creds, { onHealthy, tsNode = null, hubHandle = null } =
       try { m = JSON.parse(text); } catch { return; }
       if (m.kind === "pong") { awaitingPong = false; return; }
       if (m.kind === "ping" && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ kind: "pong", id: m.id, uptimeMs: connectedSince ? Date.now() - connectedSince : 0, gatewayReady: gatewayHealthy || Boolean(turboEngine), turboReady: Boolean(turboEngine), mode: policy.readonly ? "READONLY" : "FULL", version: PKG_VERSION }));
+        ws.send(JSON.stringify({ kind: "pong", id: m.id, sessionId: opts.sessionId, uptimeMs: connectedSince ? Date.now() - connectedSince : 0, gatewayReady: gatewayHealthy || Boolean(turboEngine), turboReady: Boolean(turboEngine), mode: policy.readonly ? "READONLY" : "FULL", version: PKG_VERSION }));
         return;
       }
       if (m.kind === "cancel" && m.id) {

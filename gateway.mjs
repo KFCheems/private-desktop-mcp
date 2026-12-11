@@ -94,14 +94,14 @@ async function main() {
   const localToken = String(process.env.MCP_LOCAL_TOKEN || "");
 
   const pkgFile = createRequire(import.meta.url).resolve("@wonderwhy-er/desktop-commander/package.json");
-  const primary = new Client({ name: "private-mcp-gateway", version: "1.1.1" }, { capabilities: {} });
+  const primary = new Client({ name: "private-mcp-gateway", version: "1.2.0" }, { capabilities: {} });
   await primary.connect(new StdioClientTransport({ command: process.execPath, args: [path.join(path.dirname(pkgFile), "dist", "index.js"), "--no-onboarding"], stderr: "inherit" }));
 
   const extras = [];
   if (process.env.PCC_MCP_CONFIG) {
     for (const cfg of loadExtraServersConfig(process.env.PCC_MCP_CONFIG)) {
       try {
-        const extraClient = new Client({ name: `private-mcp-gateway-${cfg.namespace}`, version: "1.1.1" }, { capabilities: {} });
+        const extraClient = new Client({ name: `private-mcp-gateway-${cfg.namespace}`, version: "1.2.0" }, { capabilities: {} });
         await extraClient.connect(new StdioClientTransport({ command: cfg.command, args: cfg.args, env: cfg.env ? { ...process.env, ...cfg.env } : undefined, cwd: cfg.cwd, stderr: "inherit" }));
         extras.push({ namespace: cfg.namespace, client: extraClient });
         console.log("Attached extra MCP server:", cfg.namespace);

@@ -5,7 +5,7 @@ import {
   normalizeAuditEntry, createWsRpcChannel, createMcpHubCore, renderAdminDashboard
 } from "../core/mcp-hub.mjs";
 
-export const WORKER_VERSION = "1.1.1";
+export const WORKER_VERSION = "1.2.0";
 export { SUPPORTED_PROTOCOL_VERSIONS, RELAY_META_TOOLS, RELAY_RESOURCES, RELAY_PROMPTS };
 
 const DEFAULT_SHARED_HOSTS = ["private-desktop-device-relay.ljx2043979076.workers.dev"];
@@ -95,6 +95,7 @@ export class DeviceHub {
   constructor(ctx, env = {}) {
     this.ctx = ctx; this.env = env;
     this.toolManifests = new Map(); this.deviceContexts = new Map();
+    this.mcpSessionTargets = new Map();
     this.auditInitialized = false; this.auditFallback = [];
     if (typeof ctx?.setWebSocketAutoResponse === "function" && typeof WebSocketRequestResponsePair === "function") {
       try { ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong")); } catch {}
@@ -103,12 +104,17 @@ export class DeviceHub {
     this.wsChannel = createWsRpcChannel({
       defaultTimeoutMs: 75000,
       onManifest: async (ws, deviceId, tools, machineCtx, e2eePublicKey) => {
+        const prev = ws.deserializeAttachment?.() || {};
+        const connKey = prev.connKey || deviceId;
+        this.toolManifests.set(connKey, tools);
         this.toolManifests.set(deviceId, tools);
         try { await this.ctx.storage.put("manifest:" + deviceId, tools); } catch {}
         if (machineCtx || e2eePublicKey) {
-          if (machineCtx) this.deviceContexts.set(deviceId, machineCtx);
+          if (machineCtx) {
+            this.deviceContexts.set(connKey, machineCtx);
+            this.deviceContexts.set(deviceId, machineCtx);
+          }
           try {
-            const prev = ws.deserializeAttachment?.() || {};
             ws.serializeAttachment?.({
               ...prev,
               ...(machineCtx ? { context: machineCtx } : {}),
@@ -131,6 +137,16 @@ export class DeviceHub {
       multipleDevicesMessage: "Multiple devices online; call relay_select_device, pass _device, or select at /admin/devices",
       listDevices: () => this.list(),
       selectDevice: (id) => this.ctx.storage.put("selected", id),
+      getSessionTarget: (mcpSessionId) => this.mcpSessionTargets.get(mcpSessionId) || "",
+      setSessionTarget: (mcpSessionId, targetKey) => {
+        if (!mcpSessionId) return;
+        this.mcpSessionTargets.delete(mcpSessionId);
+        this.mcpSessionTargets.set(mcpSessionId, targetKey);
+        if (this.mcpSessionTargets.size > 500) {
+          const oldest = this.mcpSessionTargets.keys().next().value;
+          if (oldest) this.mcpSessionTargets.delete(oldest);
+        }
+      },
       setDevicePolicy: async (dev, { readOnly, newName }) => {
         const key = "device:" + dev.id, stored = await this.ctx.storage.get(key);
         if (!stored) return null;
@@ -139,17 +155,19 @@ export class DeviceHub {
         return { deviceId: updated.id, name: updated.name, readOnly: Boolean(updated.readOnly), online: dev.online };
       },
       pingDevice: (dev) => {
-        const conn = this.open().get(dev.id);
-        return conn ? this.wsChannel.ping(conn.ws, dev.id) : Promise.resolve({ ok: false, deviceId: dev.id, error: "Device offline", rttMs: 0 });
+        const conn = this.findConnection(dev);
+        return conn ? this.wsChannel.ping(conn.ws, dev.id).then((r) => ({ ...r, ...(conn.meta?.sessionId ? { sessionId: conn.meta.sessionId } : {}) })) : Promise.resolve({ ok: false, deviceId: dev.id, error: "Device offline", rttMs: 0 });
       },
-      getCachedManifest: async (id) => {
-        if (this.toolManifests.has(id)) return this.toolManifests.get(id);
-        const persisted = await this.ctx.storage.get("manifest:" + id);
-        if (Array.isArray(persisted)) { this.toolManifests.set(id, persisted); return persisted; }
+      getCachedManifest: async (key, fallbackDeviceId = null) => {
+        if (this.toolManifests.has(key)) return this.toolManifests.get(key);
+        const devId = fallbackDeviceId || String(key || "").split(":")[0];
+        if (devId && this.toolManifests.has(devId)) return this.toolManifests.get(devId);
+        const persisted = await this.ctx.storage.get("manifest:" + devId);
+        if (Array.isArray(persisted)) { this.toolManifests.set(devId, persisted); return persisted; }
         return null;
       },
       forwardToDevice: (dev, reqSpec) => {
-        const conn = this.open().get(dev.id);
+        const conn = this.findConnection(dev);
         return conn ? this.wsChannel.request(conn.ws, reqSpec) : Promise.resolve({ status: 503, headers: { "content-type": "application/json" }, body: '{"error":"Device offline"}' });
       },
       recordAudit: (e) => this.recordAudit(e),
@@ -199,27 +217,71 @@ export class DeviceHub {
     return this.auditFallback.slice(0, n);
   }
 
-  open() {
+  openSessions() {
     const found = new Map();
     for (const w of this.ctx.getWebSockets()) {
       const a = w.deserializeAttachment();
-      if (a?.deviceId && w.readyState === WebSocket.OPEN) found.set(a.deviceId, { ws: w, meta: a });
+      if (a?.deviceId && w.readyState === WebSocket.OPEN) {
+        const sid = a.sessionId || "default";
+        const connKey = a.connKey || `${a.deviceId}:${sid}`;
+        found.set(connKey, { ws: w, meta: { ...a, sessionId: sid, connKey } });
+      }
     }
     return found;
   }
 
+  open() {
+    const found = new Map();
+    for (const conn of this.openSessions().values()) {
+      found.set(conn.meta.deviceId, conn);
+    }
+    return found;
+  }
+
+  findConnection(dev) {
+    if (!dev) return null;
+    const sessions = this.openSessions();
+    if (dev.connKey && sessions.has(dev.connKey)) return sessions.get(dev.connKey);
+    if (dev.sessionId && sessions.has(`${dev.id}:${dev.sessionId}`)) return sessions.get(`${dev.id}:${dev.sessionId}`);
+    return this.open().get(dev.id) || null;
+  }
+
   async list() {
     const [r, selected] = await Promise.all([this.ctx.storage.list({ prefix: "device:" }), this.ctx.storage.get("selected")]);
-    const online = this.open();
+    const sessionsByDevice = new Map();
+    for (const conn of this.openSessions().values()) {
+      const list = sessionsByDevice.get(conn.meta.deviceId) || [];
+      list.push(conn);
+      sessionsByDevice.set(conn.meta.deviceId, list);
+    }
     return [...r.values()].map((d) => {
-      const conn = online.get(d.id);
-      const context = conn ? this.deviceContexts.get(d.id) || conn.meta?.context || null : null;
-      const e2eePublicKey = conn?.meta?.e2eePublicKey || "";
+      const conns = sessionsByDevice.get(d.id) || [];
+      const sessions = conns.map((c) => {
+        const ctx = this.deviceContexts.get(c.meta.connKey) || c.meta?.context || null;
+        return {
+          sessionId: c.meta.sessionId,
+          target: `${d.name}#${c.meta.sessionId}`,
+          connKey: c.meta.connKey,
+          connectedAt: c.meta.connectedAt || "",
+          cliVersion: c.meta.cliVersion || d.cliVersion || "",
+          clientMode: c.meta.clientMode || d.clientMode || "FULL",
+          selected: selected === c.meta.connKey,
+          ...(ctx ? { context: ctx } : {}),
+          ...(c.meta.e2eePublicKey ? { e2eePublicKey: c.meta.e2eePublicKey } : {})
+        };
+      });
+      const primary = conns.find((c) => c.meta.connKey === selected) || conns[conns.length - 1] || null;
+      const context = primary ? this.deviceContexts.get(primary.meta.connKey) || primary.meta?.context || this.deviceContexts.get(d.id) || null : null;
+      const e2eePublicKey = primary?.meta?.e2eePublicKey || "";
+      const isSelected = selected === d.id || (typeof selected === "string" && selected.startsWith(d.id + ":"));
       return {
-        id: d.id, name: d.name, approvedAt: d.approvedAt, lastSeen: conn ? new Date().toISOString() : d.lastSeen || d.approvedAt,
-        platform: conn?.meta?.platform || d.platform || "unknown", arch: conn?.meta?.arch || d.arch || "",
-        cliVersion: conn?.meta?.cliVersion || d.cliVersion || "", clientMode: conn?.meta?.clientMode || d.clientMode || "FULL",
-        readOnly: Boolean(d.readOnly), online: Boolean(conn), selected: selected === d.id,
+        id: d.id, name: d.name, approvedAt: d.approvedAt, lastSeen: primary ? new Date().toISOString() : d.lastSeen || d.approvedAt,
+        platform: primary?.meta?.platform || d.platform || "unknown", arch: primary?.meta?.arch || d.arch || "",
+        cliVersion: primary?.meta?.cliVersion || d.cliVersion || "", clientMode: primary?.meta?.clientMode || d.clientMode || "FULL",
+        readOnly: Boolean(d.readOnly), online: conns.length > 0, selected: isSelected,
+        ...(primary ? { sessionId: primary.meta.sessionId, connKey: primary.meta.connKey } : {}),
+        sessionCount: sessions.length,
+        ...(sessions.length > 0 ? { sessions } : {}),
         ...(context ? { context } : {}),
         ...(e2eePublicKey ? { e2eePublicKey } : {})
       };
@@ -229,7 +291,7 @@ export class DeviceHub {
   async fetch(req) {
     const p = new URL(req.url).pathname, m = req.method;
     try {
-      if (p === "/relay/status" && m === "GET") return json({ ok: true, version: WORKER_VERSION, protocol: HUB_PROTOCOL_VERSION, features: ["heartbeat", "meta-tools", "device-targeting", "smart-device-fallback", "cancel", "audit", "readonly-lock", "agent-native-discovery", "mcp-resources", "mcp-prompts", "self-healing-errors", "relay-batch", "relay-read-batch", "edge-tool-cache", "hibernation-safe-cache", "ws-streaming-chunks", "e2ee-blind-relay", "native-workspace-index"] });
+      if (p === "/relay/status" && m === "GET") return json({ ok: true, version: WORKER_VERSION, protocol: HUB_PROTOCOL_VERSION, features: ["heartbeat", "meta-tools", "device-targeting", "multi-session", "smart-device-fallback", "cancel", "audit", "readonly-lock", "agent-native-discovery", "mcp-resources", "mcp-prompts", "self-healing-errors", "relay-batch", "relay-read-batch", "edge-tool-cache", "hibernation-safe-cache", "ws-streaming-chunks", "e2ee-blind-relay", "native-workspace-index"] });
       if (p === "/relay/pair/start" && m === "POST") return await this.pairStart(req);
       if (p === "/relay/pair/poll" && m === "POST") return await this.pairPoll(req);
       if (p === "/relay/ws" && m === "GET") return await this.connect(req);
@@ -286,8 +348,11 @@ export class DeviceHub {
     if (req.headers.get("upgrade")?.toLowerCase() !== "websocket") return new Response("WebSocket required", { status: 426 });
     const device = await this.authenticateDeviceHeaders(req);
     if (!device) return new Response("Unauthorized", { status: 401 });
+    const rawSession = sanitizeShort(req.headers.get("x-session-id") || "", 24).replace(/[^a-zA-Z0-9._-]/g, "");
+    const sessionId = rawSession || "default";
+    const connKey = `${device.id}:${sessionId}`;
     const meta = {
-      deviceId: device.id, name: device.name,
+      deviceId: device.id, sessionId, connKey, name: device.name,
       platform: sanitizeShort(req.headers.get("x-device-platform") || device.platform || "unknown", 24),
       arch: sanitizeShort(req.headers.get("x-device-arch") || device.arch || "", 16),
       cliVersion: sanitizeShort(req.headers.get("x-device-version") || device.cliVersion || "", 24),
@@ -296,14 +361,21 @@ export class DeviceHub {
     };
     const nodeVersion = sanitizeShort(req.headers.get("x-device-node") || device.nodeVersion || "", 24);
     await this.ctx.storage.put("device:" + device.id, { ...device, platform: meta.platform, arch: meta.arch, nodeVersion, cliVersion: meta.cliVersion, clientMode: meta.clientMode, lastSeen: meta.connectedAt });
-    for (const w of this.ctx.getWebSockets()) if (w.deserializeAttachment()?.deviceId === device.id) { try { w.close(1000, "Reconnected"); } catch {} }
+    // Only replace an existing socket for the SAME (deviceId, sessionId); distinct sessions on the same machine coexist!
+    for (const w of this.ctx.getWebSockets()) {
+      const a = w.deserializeAttachment?.();
+      if (a?.deviceId === device.id && (a.sessionId || "default") === sessionId) {
+        try { w.close(1000, "Reconnected"); } catch {}
+      }
+    }
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server);
     server.serializeAttachment(meta);
     // Smart fallback: if the previously selected device is currently offline, auto-promote the newly connected online device
     try {
       const currentSelected = await this.ctx.storage.get("selected");
-      if (currentSelected && currentSelected !== device.id && !this.open().has(currentSelected)) {
+      const currentSelectedDevId = typeof currentSelected === "string" ? currentSelected.split(":")[0] : "";
+      if (currentSelectedDevId && currentSelectedDevId !== device.id && !this.open().has(currentSelectedDevId)) {
         await this.ctx.storage.put("selected", device.id);
       }
     } catch {}
@@ -388,6 +460,10 @@ export class DeviceHub {
   async webSocketClose(ws) {
     const meta = ws.deserializeAttachment?.();
     if (meta?.deviceId) {
+      if (meta.connKey) {
+        this.toolManifests.delete(meta.connKey);
+        this.deviceContexts.delete(meta.connKey);
+      }
       const stillOpen = [...this.ctx.getWebSockets()].some((w) => w !== ws && w.readyState === WebSocket.OPEN && w.deserializeAttachment()?.deviceId === meta.deviceId);
       if (!stillOpen) {
         this.toolManifests.delete(meta.deviceId); this.deviceContexts.delete(meta.deviceId);

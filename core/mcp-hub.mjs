@@ -1,6 +1,6 @@
 export const HUB_PROTOCOL_VERSION = 4;
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
-export const DEFAULT_HUB_VERSION = "1.1.1";
+export const DEFAULT_HUB_VERSION = "1.2.0";
 export const WS_CHUNK_SIZE = 256 * 1024;
 const MAX_REASSEMBLED_BYTES = 16 * 1024 * 1024;
 
@@ -44,14 +44,16 @@ const metaTool = (name, description, properties = {}, required = [], annotations
 });
 
 export const RELAY_META_TOOLS = [
-  metaTool("relay_list_devices", "List paired or discovered remote desktop devices, online status, transport, platform, version, read-only lock, and active selection."),
-  metaTool("relay_select_device", "Select the active target desktop device for subsequent tool calls by exact device_id or unambiguous device_name.", {
-    device_id: { type: "string", description: "Exact paired or discovered device ID" },
-    device_name: { type: "string", description: "Case-insensitive device name or Tailscale hostname" }
+  metaTool("relay_list_devices", "List paired or discovered remote desktop devices, active per-connection sessions (sessionId, cwd, mode), online status, transport, platform, version, read-only lock, and active selection."),
+  metaTool("relay_select_device", "Select the active target desktop device or specific PCC session for subsequent tool calls (scoped to this MCP chat session when Mcp-Session-Id is present). Accepts device_id, device_name, session_id, or 'deviceName#sessionId'.", {
+    device_id: { type: "string", description: "Exact paired or discovered device ID (or deviceId:sessionId)" },
+    device_name: { type: "string", description: "Case-insensitive device name, Tailscale hostname, or 'deviceName#sessionId'" },
+    session_id: { type: "string", description: "Optional PCC connection session ID (e.g. 'a3f9c2' or custom --session tag)" }
   }, [], MUT_IDEM_ANN),
-  metaTool("relay_ping_device", "Ping an online device over the active transport (Cloudflare WebSocket or Tailscale P2P) and return RTT latency and gateway health.", {
-    device_id: { type: "string", description: "Optional target device ID" },
-    device_name: { type: "string", description: "Optional target device name" }
+  metaTool("relay_ping_device", "Ping an online device or specific PCC session over the active transport (Cloudflare WebSocket or Tailscale P2P) and return RTT latency and gateway health.", {
+    device_id: { type: "string", description: "Optional target device ID (or deviceId:sessionId)" },
+    device_name: { type: "string", description: "Optional target device name or 'deviceName#sessionId'" },
+    session_id: { type: "string", description: "Optional PCC connection session ID" }
   }),
   metaTool("relay_set_device_policy", "Configure hub governance on a device: toggle read-only lock (blocking write/shell tools at the hub) or rename the device.", {
     device_id: { type: "string", description: "Target device ID" },
@@ -105,7 +107,7 @@ export const RELAY_PROMPTS = [
 
 export const RELAY_META_NAMES = new Set(RELAY_META_TOOLS.map((t) => t.name));
 export const RELAY_PROMPT_NAMES = new Set(RELAY_PROMPTS.map((p) => p.name));
-export const DEVICE_PARAM_SCHEMA = { type: "string", description: "Optional target device ID or name for this single call (overrides currently selected device)." };
+export const DEVICE_PARAM_SCHEMA = { type: "string", description: "Optional target device or PCC session for this single call: device ID, name, session ID (e.g. 'a3f9c2'), or 'deviceName#sessionId' (overrides currently selected target)." };
 
 export const escHtml = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 export const jsonResponse = (v, s = 200, extraHeaders = {}) => new Response(JSON.stringify(v), { status: s, headers: { "content-type": "application/json", "cache-control": "no-store", ...extraHeaders } });
@@ -190,18 +192,24 @@ export function buildRelayInstructions(devices = [], { version = DEFAULT_HUB_VER
   const summary = devices.length
     ? devices.map((d) => {
         const tags = [d.online ? "ONLINE" : "offline", d.platform || "unknown", d.transport || "", d.readOnly || d.clientMode === "READONLY" ? "READONLY" : "", d.e2eePublicKey ? "E2EE" : "", d.selected ? "SELECTED" : ""].filter(Boolean);
+        if (Array.isArray(d.sessions) && d.sessions.length > 1) {
+          const sessList = d.sessions.map((s) => `#${s.sessionId}${s.context?.cwd ? ` [cwd=${s.context.cwd}]` : ""}`).join(", ");
+          return `${d.name} (${String(d.id).slice(0, 8)}…: ${tags.join(", ")}, ${d.sessions.length} sessions: ${sessList})`;
+        }
         const c = d.context;
         const cp = c ? [c.username && `user=${c.username}`, c.shell && `shell=${c.shell}`, c.cwd && `cwd=${c.cwd}`, c.gitBranch && `git=${c.gitBranch}`, c.indexedFiles && `idx=${c.indexedFiles}f/${c.indexedSymbols || 0}s${c.indexTruncated ? " TRUNCATED" : ""}`].filter(Boolean) : [];
-        return `${d.name} (${String(d.id).slice(0, 8)}…: ${tags.join(", ")})${cp.length ? ` [${cp.join(", ")}]` : ""}`;
+        const sessSuffix = d.online && d.sessionId && d.sessionId !== "default" ? `#${d.sessionId}` : "";
+        return `${d.name}${sessSuffix} (${String(d.id).slice(0, 8)}…: ${tags.join(", ")})${cp.length ? ` [${cp.join(", ")}]` : ""}`;
       }).join("; ")
     : "none connected yet";
+  const activeSessSuffix = activeTarget?.sessionId && activeTarget.sessionId !== "default" ? `#${activeTarget.sessionId}` : "";
   return (
     `[${hubLabel} v${version}] Devices (${online.length}/${devices.length} online): ${summary}. ` +
-    (activeTarget ? `Active target: ${activeTarget.name} (${activeTarget.id})${autoFallback ? " [auto-fallback; previously selected device offline]" : ""}. ` : "") +
+    (activeTarget ? `Active target: ${activeTarget.name}${activeSessSuffix} (${activeTarget.id})${autoFallback ? " [auto-fallback; previously selected device offline]" : ""}. ` : "") +
     "Playbook (minimize cloud round-trips): 1) For read-only exploration, ALWAYS batch with `turbo_read_batch` / `relay_read_batch` (readOnlyHint=true, zero approval prompts); use `turbo_batch` / `relay_batch` when mutating; " +
     "2) Locate files/symbols in <1ms via `turbo_locate` (supports `path_prefix`), `turbo_symbol`, `turbo_tree` (supports multi-path `paths[]`), `turbo_search` (use ripgrep if index is TRUNCATED), `turbo_read_files`; " +
     "3) Edit via `turbo_edit` / `turbo_write_file` / `turbo_fs`; 4) Run via `turbo_exec` (auto-promotes long cmds -> `turbo_job`); " +
-    "5) Multi-device: `relay_list_devices`, `relay_select_device`, `relay_ping_device`, `relay_set_device_policy`, `_device`. " +
+    "5) Multi-device / multi-session: `relay_list_devices`, `relay_select_device`, `relay_ping_device`, `relay_set_device_policy`, `_device` (accepts device name, session ID, or `deviceName#sessionId`). " +
     "Resources `relay://devices`, `relay://status`, `relay://audit` are always available." + (extraHint ? ` ${extraHint}` : "")
   );
 }
@@ -260,22 +268,78 @@ export const injectRelayPromptsIntoBody = (bodyText, ct = "") =>
       : null
   );
 
+function bindDeviceSession(device, session) {
+  if (!session) return device;
+  return {
+    ...device,
+    sessionId: session.sessionId,
+    connKey: session.connKey || `${device.id}:${session.sessionId}`,
+    online: true,
+    ...(session.context ? { context: session.context } : {}),
+    ...(session.clientMode ? { clientMode: session.clientMode } : {}),
+    ...(session.cliVersion ? { cliVersion: session.cliVersion } : {}),
+    ...(session.e2eePublicKey ? { e2eePublicKey: session.e2eePublicKey } : {})
+  };
+}
+
 export function resolveDeviceFromList(devices = [], query = "") {
   const q = String(query || "").trim();
   if (!q) return { error: "Empty device target", status: 400 };
+
+  // 1. Exact connKey (<deviceId>:<sessionId>) match
+  for (const d of devices) {
+    const sess = Array.isArray(d.sessions) ? d.sessions.find((s) => s.connKey === q || `${d.id}:${s.sessionId}` === q) : null;
+    if (sess) return { device: bindDeviceSession(d, sess) };
+  }
+
+  // 2. Explicit "<device>#<sessionId>" or "<device>:<sessionId>" match
+  const hashIdx = q.indexOf("#");
+  const colonIdx = hashIdx === -1 ? q.lastIndexOf(":") : -1;
+  const splitIdx = hashIdx > 0 ? hashIdx : colonIdx > 0 ? colonIdx : -1;
+  if (splitIdx > 0) {
+    const devPart = q.slice(0, splitIdx).trim();
+    const sessPart = q.slice(splitIdx + 1).trim();
+    if (devPart && sessPart) {
+      const base = resolveDeviceFromList(devices, devPart);
+      if (base.device) {
+        const sessLower = sessPart.toLowerCase();
+        const sessions = Array.isArray(base.device.sessions) ? base.device.sessions : [];
+        const matched = sessions.find((s) => String(s.sessionId || "").toLowerCase() === sessLower);
+        if (matched) return { device: bindDeviceSession(base.device, matched) };
+        return { error: `Session "${sessPart}" is not online on device "${base.device.name}"`, status: 404 };
+      }
+    }
+  }
+
+  // 3. Exact deviceId match
   const byId = devices.find((d) => d.id === q);
   if (byId) return { device: byId };
+
+  // 4. Case-insensitive device name match
   const lower = q.toLowerCase();
   const byName = devices.filter((d) => String(d.name || "").toLowerCase() === lower);
   if (byName.length === 1) return { device: byName[0] };
   if (byName.length > 1) return { error: `Ambiguous device name "${q}" matches ${byName.length} devices; specify device_id instead`, status: 409 };
+
+  // 5. Tailscale host/dns match
   const byHost = devices.filter((d) => {
     const dns = String(d.dnsName || "").toLowerCase(), host = String(d.hostName || "").toLowerCase(), shortDns = dns ? dns.split(".")[0] : "";
     return (dns && dns === lower) || (host && host === lower) || (shortDns && shortDns === lower);
   });
   if (byHost.length === 1) return { device: byHost[0] };
   if (byHost.length > 1) return { error: `Ambiguous device host "${q}" matches ${byHost.length} devices; specify device_id instead`, status: 409 };
-  return { error: `Unknown device "${q}"`, status: 404 };
+
+  // 6. Standalone sessionId match across all online sessions (e.g. "a3f9c2" or "game")
+  const bySess = [];
+  for (const d of devices) {
+    for (const s of Array.isArray(d.sessions) ? d.sessions : []) {
+      if (String(s.sessionId || "").toLowerCase() === lower) bySess.push(bindDeviceSession(d, s));
+    }
+  }
+  if (bySess.length === 1) return { device: bySess[0] };
+  if (bySess.length > 1) return { error: `Ambiguous session "${q}" matches ${bySess.length} devices; specify "<device_name>#${q}" instead`, status: 409 };
+
+  return { error: `Unknown device or session "${q}"`, status: 404 };
 }
 
 export function buildEdgeInitializePayload(rpc, devices = [], { serverName = "private-desktop-mcp-relay", version = DEFAULT_HUB_VERSION, hubLabel = "Private Desktop MCP Relay", extraHint = "" } = {}) {
@@ -508,33 +572,65 @@ export function createMcpHubCore(adapter) {
     if (name === "relay_list_devices") {
       const devices = await adapter.listDevices({ refresh: true, force: true });
       const { target: eff, autoFallback } = resolveEffectiveTargetDevice(devices);
+      const mcpSessionId = String(headers?.["mcp-session-id"] || "").trim();
+      const mcpSessionTarget = mcpSessionId && adapter.getSessionTarget ? adapter.getSessionTarget(mcpSessionId) : "";
+      const onlineSessions = devices.reduce((sum, d) => sum + (Array.isArray(d.sessions) ? d.sessions.length : (d.online ? 1 : 0)), 0);
       audit({ status: 200, ok: true });
       return okJson(jsonRpcPayload(rpc.id, {
         ...(adapter.hubMode ? { hubMode: adapter.hubMode } : {}),
         workerVersion: hubMeta.version,
         onlineCount: devices.filter((d) => d.online).length,
+        onlineSessions,
         selectedDeviceId: devices.find((d) => d.selected)?.id || null,
+        ...(mcpSessionTarget ? { mcpSessionTarget } : {}),
         effectiveTargetDeviceId: eff?.online ? eff.id : null,
         autoFallback,
         devices
       }));
     }
     if (name === "relay_select_device") {
-      const resolved = resolveDeviceFromList(await adapter.listDevices({ refresh: true }), args.device_id || args.device_name || "");
+      const rawDev = String(args.device_id || args.device_name || "").trim();
+      const rawSess = String(args.session_id || "").trim();
+      const query = rawDev && rawSess && !rawDev.includes("#") && !rawDev.includes(":") ? `${rawDev}#${rawSess}` : (rawDev || rawSess);
+      const resolved = resolveDeviceFromList(await adapter.listDevices({ refresh: true }), query);
       if (resolved.error) { audit({ status: resolved.status, ok: false, error: resolved.error }); return okJson(jsonRpcPayload(rpc.id, { error: resolved.error }, true)); }
-      await adapter.selectDevice(resolved.device.id);
+      const targetKey = resolved.device.connKey || resolved.device.id;
+      const mcpSessionId = String(headers?.["mcp-session-id"] || "").trim();
+      if (mcpSessionId && adapter.setSessionTarget) {
+        adapter.setSessionTarget(mcpSessionId, targetKey);
+        if (!rawSess && !query.includes("#") && !query.includes(":")) await adapter.selectDevice(resolved.device.id);
+      } else {
+        await adapter.selectDevice(targetKey);
+      }
       audit({ deviceId: resolved.device.id, deviceName: resolved.device.name, status: 200, ok: true });
-      return okJson(jsonRpcPayload(rpc.id, { selected: resolved.device.id, name: resolved.device.name, ...(resolved.device.transport ? { transport: resolved.device.transport } : {}), online: resolved.device.online, readOnly: resolved.device.readOnly }));
+      return okJson(jsonRpcPayload(rpc.id, {
+        selected: resolved.device.id,
+        ...(resolved.device.sessionId ? { sessionId: resolved.device.sessionId, target: `${resolved.device.name}#${resolved.device.sessionId}` } : {}),
+        ...(mcpSessionId ? { scopedToChatSession: true } : {}),
+        name: resolved.device.name,
+        ...(resolved.device.transport ? { transport: resolved.device.transport } : {}),
+        online: resolved.device.online,
+        readOnly: resolved.device.readOnly
+      }));
     }
     if (name === "relay_ping_device") {
       const devices = await adapter.listDevices({ refresh: true });
+      const rawDev = String(args.device_id || args.device_name || "").trim();
+      const rawSess = String(args.session_id || "").trim();
+      const query = rawDev && rawSess && !rawDev.includes("#") && !rawDev.includes(":") ? `${rawDev}#${rawSess}` : (rawDev || rawSess);
+      const mcpSessionId = String(headers?.["mcp-session-id"] || "").trim();
       let target = null;
-      if (args.device_id || args.device_name) {
-        const r = resolveDeviceFromList(devices, args.device_id || args.device_name);
+      if (query) {
+        const r = resolveDeviceFromList(devices, query);
         if (r.error) return okJson(jsonRpcPayload(rpc.id, { error: r.error }, true));
         target = r.device;
       } else {
-        target = resolveEffectiveTargetDevice(devices).target;
+        const mcpTarget = mcpSessionId && adapter.getSessionTarget ? adapter.getSessionTarget(mcpSessionId) : "";
+        if (mcpTarget) {
+          const r = resolveDeviceFromList(devices, mcpTarget);
+          if (r.device?.online) target = r.device;
+        }
+        if (!target) target = resolveEffectiveTargetDevice(devices).target;
       }
       if (!target?.online) return okJson(jsonRpcPayload(rpc.id, { ok: false, error: "Target device is offline or unselected" }, true));
       const pingRes = await adapter.pingDevice(target);
@@ -634,16 +730,24 @@ export function createMcpHubCore(adapter) {
     }
 
     let targetDevice = null;
+    const mcpSessionId = String(headers?.["mcp-session-id"] || "").trim();
     if (forcedId) targetDevice = devices.find((d) => d.id === forcedId) || null;
     else if (targetQuery) {
       const r = resolveDeviceFromList(devices, targetQuery);
       if (r.error) { adapter.recordAudit({ actor, mcpMethod, mcpName, status: r.status, durationMs: Date.now() - started, ok: false, error: r.error }); return selfHeal(rpc, devices, "DEVICE_TARGET_ERROR", r.error, r.status); }
       targetDevice = r.device;
     } else {
-      const { target, autoFallback } = resolveEffectiveTargetDevice(devices);
-      targetDevice = target;
-      if (autoFallback && targetDevice?.online && adapter.selectDevice) {
-        try { await adapter.selectDevice(targetDevice.id); } catch {}
+      const mcpTarget = mcpSessionId && adapter.getSessionTarget ? adapter.getSessionTarget(mcpSessionId) : "";
+      if (mcpTarget) {
+        const r = resolveDeviceFromList(devices, mcpTarget);
+        if (r.device?.online) targetDevice = r.device;
+      }
+      if (!targetDevice) {
+        const { target, autoFallback } = resolveEffectiveTargetDevice(devices);
+        targetDevice = target;
+        if (autoFallback && targetDevice?.online && adapter.selectDevice) {
+          try { await adapter.selectDevice(targetDevice.id); } catch {}
+        }
       }
     }
 
@@ -669,7 +773,7 @@ export function createMcpHubCore(adapter) {
     }
 
     if (mcpMethod === "tools/list" && headers["x-no-cache"] !== "1" && adapter.getCachedManifest) {
-      const cachedTools = await adapter.getCachedManifest(targetDevice.id);
+      const cachedTools = await adapter.getCachedManifest(targetDevice.connKey || targetDevice.id, targetDevice.id);
       if (Array.isArray(cachedTools)) {
         const filtered = targetDevice.readOnly ? cachedTools.filter((t) => READONLY_UPSTREAM_TOOLS.has(t?.name)) : cachedTools;
         const merged = injectMetaToolsIntoBody(JSON.stringify({ jsonrpc: "2.0", id: rpc?.id ?? null, result: { tools: filtered } }), "application/json");
@@ -693,7 +797,7 @@ export function createMcpHubCore(adapter) {
     const ct = res.headers?.["content-type"] || "";
     if (!isE2ee && responseBody && res.status >= 200 && res.status < 300) {
       if (mcpMethod === "tools/list") {
-        if (adapter.setCachedManifest) { try { const p = JSON.parse(responseBody); if (Array.isArray(p?.result?.tools)) await adapter.setCachedManifest(targetDevice.id, p.result.tools.slice(0, 250)); } catch {} }
+        if (adapter.setCachedManifest) { try { const p = JSON.parse(responseBody); if (Array.isArray(p?.result?.tools)) await adapter.setCachedManifest(targetDevice.connKey || targetDevice.id, p.result.tools.slice(0, 250)); } catch {} }
         responseBody = injectMetaToolsIntoBody(responseBody, ct);
       } else if (mcpMethod === "initialize" || mcpMethod === "server/discover") responseBody = enrichInitializeBody(responseBody, ct, devices, hubMeta);
       else if (mcpMethod === "resources/list") responseBody = injectRelayResourcesIntoBody(responseBody, ct);

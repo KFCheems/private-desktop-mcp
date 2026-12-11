@@ -487,7 +487,7 @@ test("Ceiling 3: Zero-Knowledge E2EE (X25519+HKDF+AES-256-GCM) blind-relays ciph
     // /relay/status advertises v1.1.0 protocol 4 and all three ceilings
     const statusRes = await worker.fetch(new Request(`${base}/relay/status`), { HUB: { getByName: () => hub } });
     const statusJson = await statusRes.json();
-    assert.equal(statusJson.version, "1.1.1");
+    assert.equal(statusJson.version, "1.2.0");
     assert.equal(statusJson.protocol, 4);
     assert.ok(statusJson.features.includes("ws-streaming-chunks"));
     assert.ok(statusJson.features.includes("e2ee-blind-relay"));
@@ -833,5 +833,119 @@ test("v1.1.x: index.json protectedFileExceptions, inline image reading, multi-pa
     engine.shutdown();
     idx.close();
     fs.rmSync(baseTmp, { recursive: true, force: true });
+  }
+});
+
+test("v1.2.0: Multi-session same-device coexistence, per-session routing & Mcp-Session-Id chat isolation", async () => {
+  const { hub, restore } = createHubEnv();
+  const base = "https://private-desktop-device-relay.ljx2043979076.workers.dev";
+  try {
+    // Pair a single machine ("Workstation") and open TWO concurrent PCC sessions ("game" and "mcp")
+    const makeHandler = (label) => (raw, ws) => {
+      const m = JSON.parse(raw);
+      if (m.kind === "ping") {
+        hub.webSocketMessage(ws, JSON.stringify({ kind: "pong", id: m.id, sessionId: label, uptimeMs: 50, gatewayReady: true, mode: "FULL", version: "1.2.0" }));
+      } else if (m.kind === "request") {
+        const rpc = JSON.parse(m.body || "{}");
+        hub.webSocketMessage(ws, JSON.stringify({
+          kind: "response", id: m.id, status: 200, headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: `handled-by-${label}` }], isError: false } })
+        }));
+      }
+    };
+
+    const startRes = await hub.fetch(new Request(`${base}/relay/pair/start`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name: "Workstation" }) }));
+    const { pairId, proof } = await startRes.json();
+    await hub.fetch(new Request(`${base}/admin/approve`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: `id=${pairId}` }));
+    const pollRes = await hub.fetch(new Request(`${base}/relay/pair/poll`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ pairId, proof }) }));
+    const { deviceId, token } = await pollRes.json();
+
+    const connectSession = async (sessionId, cwd) => {
+      await hub.fetch(new Request(`${base}/relay/ws`, {
+        headers: { upgrade: "websocket", authorization: `Bearer ${token}`, "x-device-id": deviceId, "x-session-id": sessionId, "x-device-platform": "linux", "x-device-version": "1.2.0" }
+      }));
+      const ws = hub.ctx.getWebSockets().find((w) => w.deserializeAttachment()?.sessionId === sessionId);
+      assert.ok(ws, `socket for session ${sessionId} should be open`);
+      ws.onSend = (raw) => makeHandler(sessionId)(raw, ws);
+      await hub.webSocketMessage(ws, JSON.stringify({ kind: "manifest", tools: [{ name: "turbo_sysinfo", inputSchema: { type: "object", properties: {} } }], context: { cwd, username: "kfcheems" } }));
+      return ws;
+    };
+
+    const wsGame = await connectSession("game", "/home/kfcheems/workspace/game");
+    const wsMcp = await connectSession("mcp", "/home/kfcheems/workspace/private-desktop-mcp");
+
+    // 1. Both sessions on the same deviceId MUST stay open simultaneously
+    assert.equal(wsGame.readyState, 1);
+    assert.equal(wsMcp.readyState, 1);
+    assert.equal(hub.openSessions().size, 2);
+
+    // 2. relay_list_devices reports 1 online device, 2 online sessions with independent contexts
+    const listRes = await hub.fetch(new Request(`${base}/mcp`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "relay_list_devices", arguments: {} } })
+    }));
+    const listJson = (await listRes.json()).result.structuredContent;
+    assert.equal(listJson.onlineCount, 1);
+    assert.equal(listJson.onlineSessions, 2);
+    assert.equal(listJson.devices[0].sessionCount, 2);
+    assert.deepEqual(listJson.devices[0].sessions.map((s) => s.sessionId).sort(), ["game", "mcp"]);
+
+    // 3. Reconnecting SAME sessionId ("game") replaces only wsGame and keeps wsMcp alive
+    const wsGame2 = await connectSession("game", "/home/kfcheems/workspace/game-v2");
+    assert.equal(wsGame.readyState, 3);
+    assert.equal(wsGame2.readyState, 1);
+    assert.equal(wsMcp.readyState, 1);
+
+    // 4. Explicit _device targeting by standalone sessionId and "name#sessionId"
+    const callGame = await hub.fetch(new Request(`${base}/mcp`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "turbo_sysinfo", arguments: { _device: "game" } } })
+    }));
+    assert.equal((await callGame.json()).result.content[0].text, "handled-by-game");
+
+    const callMcp = await hub.fetch(new Request(`${base}/mcp`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "turbo_sysinfo", arguments: { _device: "Workstation#mcp" } } })
+    }));
+    assert.equal((await callMcp.json()).result.content[0].text, "handled-by-mcp");
+
+    // 5. Two concurrent cloud chats with distinct Mcp-Session-Id headers select different sessions without clobbering each other
+    await hub.fetch(new Request(`${base}/mcp`, {
+      method: "POST", headers: { "content-type": "application/json", "mcp-session-id": "chat-A" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "relay_select_device", arguments: { session_id: "game" } } })
+    }));
+    await hub.fetch(new Request(`${base}/mcp`, {
+      method: "POST", headers: { "content-type": "application/json", "mcp-session-id": "chat-B" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "relay_select_device", arguments: { device_name: "Workstation#mcp" } } })
+    }));
+
+    const [resA, resB] = await Promise.all([
+      hub.fetch(new Request(`${base}/mcp`, {
+        method: "POST", headers: { "content-type": "application/json", "mcp-session-id": "chat-A" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "turbo_sysinfo", arguments: {} } })
+      })),
+      hub.fetch(new Request(`${base}/mcp`, {
+        method: "POST", headers: { "content-type": "application/json", "mcp-session-id": "chat-B" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "turbo_sysinfo", arguments: {} } })
+      }))
+    ]);
+    assert.equal((await resA.json()).result.content[0].text, "handled-by-game");
+    assert.equal((await resB.json()).result.content[0].text, "handled-by-mcp");
+
+    // 6. Turn-0 instructions list both active sessions with their cwds
+    const instr = buildRelayInstructions(await hub.list());
+    assert.ok(instr.includes("2 sessions"));
+    assert.ok(instr.includes("#game"));
+    assert.ok(instr.includes("#mcp"));
+
+    // 7. Closing one session keeps device online with the remaining session
+    wsGame2.close();
+    await hub.webSocketClose(wsGame2);
+    const afterClose = await hub.list();
+    assert.equal(afterClose[0].online, true);
+    assert.equal(afterClose[0].sessionCount, 1);
+    assert.equal(afterClose[0].sessionId, "mcp");
+  } finally {
+    restore();
   }
 });
