@@ -5,7 +5,7 @@ import {
   normalizeAuditEntry, createWsRpcChannel, createMcpHubCore, renderAdminDashboard
 } from "../core/mcp-hub.mjs";
 
-export const WORKER_VERSION = "1.2.0";
+export const WORKER_VERSION = "1.2.1";
 export { SUPPORTED_PROTOCOL_VERSIONS, RELAY_META_TOOLS, RELAY_RESOURCES, RELAY_PROMPTS };
 
 const DEFAULT_SHARED_HOSTS = ["private-desktop-device-relay.ljx2043979076.workers.dev"];

@@ -62,7 +62,9 @@ function parseArgs(argv) {
     includeSelf: false, discoverTailscale: true, allowAllTailnetPeers: false,
     defaultDevice: process.env.PCC_DEFAULT_DEVICE || "", sharedToken: process.env.PCC_TAILSCALE_TOKEN || "",
     relayToken: process.env.PCC_RELAY_TOKEN || "", peerToken: process.env.PCC_PEER_TOKEN || "",
-    serverName: "", deviceName: os.hostname(), sessionId: process.env.PCC_SESSION_ID || "", readonly: envFlag("PCC_READONLY"), dlp: envFlag("PCC_DLP", true),
+    serverName: "", deviceName: os.hostname(), sessionId: process.env.PCC_SESSION_ID || "",
+    workspaceDir: process.env.PCC_WORKSPACE_DIR || "", newWorkspace: false, keepCwd: false,
+    readonly: envFlag("PCC_READONLY"), dlp: envFlag("PCC_DLP", true),
     autoOpen: true, json: false, dryRun: false, targetClient: "", clientConfigPath: "",
     serversConfig: process.env.PCC_MCP_CONFIG || "",
     allowDirs: String(process.env.PCC_ALLOW_DIRS || "").split(path.delimiter).map((s) => s.trim()).filter(Boolean),
@@ -80,6 +82,7 @@ function parseArgs(argv) {
     "--no-discover": ["discoverTailscale", false], "--allow-all-tailnet-peers": ["allowAllTailnetPeers", true],
     "--readonly": ["readonly", true], "--no-dlp": ["dlp", false], "--no-open": ["autoOpen", false],
     "--e2ee": ["e2ee", true], "--e2ee-required": ["e2eeRequired", true],
+    "--new-workspace": ["newWorkspace", true], "--ephemeral": ["newWorkspace", true], "--keep-cwd": ["keepCwd", true],
     "--json": ["json", true], "--dry-run": ["dryRun", true]
   };
   const NUM = { "--port": "port", "--hub-port": "hubPort", "--e2ee-port": "e2eePort", "--ts-https-port": "tsHttpsPort", "--ts-port": "tsDirectPort" };
@@ -87,7 +90,7 @@ function parseArgs(argv) {
     "--default-device": "defaultDevice", "--device": "targetDevice", "--pub-key": "e2eePubKey",
     "--token": "sharedToken", "--relay-token": "relayToken",
     "--peer-token": "peerToken", "--server-name": "serverName", "--name": "deviceName",
-    "--session": "sessionId", "--tag": "sessionId",
+    "--session": "sessionId", "--tag": "sessionId", "--workspace": "workspaceDir", "--cwd": "workspaceDir",
     "--client": "targetClient", "--config": "clientConfigPath", "--servers": "serversConfig"
   };
   const CSV = { "--allow-tools": "allowTools", "--deny-tools": "denyTools", "--allow-ts-user": "allowTsUsers", "--allow-ts-tag": "allowTsTags", "--peer-tag": "peerTags" };
@@ -219,12 +222,46 @@ async function loadOrCreateE2eeKeyPair() {
   return created;
 }
 
+function isGenericLaunchDir(dirPath) {
+  const resolved = path.resolve(dirPath || process.cwd());
+  const home = path.resolve(os.homedir());
+  const rootDir = path.parse(resolved).root;
+  const tmp = path.resolve(os.tmpdir());
+  const norm = (p) => (process.platform === "win32" ? p.toLowerCase() : p);
+  const r = norm(resolved);
+  if (r === norm(home) || r === norm(rootDir) || r === norm(tmp)) return true;
+  if (process.platform === "win32" && r.endsWith("\\windows\\system32")) return true;
+  return false;
+}
+
 const isDaemonCommand = ["up", "serve", "connect"].includes(opts.command) || (opts.command === "hub" && opts.withLocal);
+let autoWorkspaceCreated = false;
+if (isDaemonCommand) {
+  let targetWorkspace = "";
+  if (opts.workspaceDir) {
+    targetWorkspace = path.resolve(opts.workspaceDir.replace(/^~(?=$|[\\/])/, os.homedir()));
+  } else if (opts.newWorkspace || (!opts.keepCwd && policy.allowDirs.length === 0 && isGenericLaunchDir(process.cwd()))) {
+    targetWorkspace = path.join(os.homedir(), ".pcc", "workspaces", `ws-${opts.sessionId}`);
+    autoWorkspaceCreated = true;
+  }
+  if (targetWorkspace) {
+    try {
+      fs.mkdirSync(targetWorkspace, { recursive: true });
+      process.chdir(targetWorkspace);
+    } catch (err) {
+      logLine("warn", `⚠️ Could not switch to workspace ${targetWorkspace}: ${sanitizeText(err?.message || err, 120)}`);
+      autoWorkspaceCreated = false;
+    }
+  }
+}
+
 const e2eeKeyPair = opts.e2ee && isDaemonCommand ? await loadOrCreateE2eeKeyPair() : null;
 const indexCfg = isDaemonCommand ? loadIndexConfig(indexConfigPath) : null;
 const resolvedIndexRoots = opts.indexDirs.length > 0
   ? opts.indexDirs
-  : (indexCfg?.roots?.length > 0 ? indexCfg.roots : (policy.allowDirs.length > 0 ? policy.allowDirs : [process.cwd()]));
+  : (indexCfg?.roots?.length > 0
+    ? [...indexCfg.roots, ...(autoWorkspaceCreated ? [process.cwd()] : [])]
+    : (policy.allowDirs.length > 0 ? policy.allowDirs : [process.cwd()]));
 const workspaceIndex = opts.turboEnabled && isDaemonCommand
   ? createWorkspaceIndex({ roots: resolvedIndexRoots, ignorePatterns: indexCfg?.ignore || [], policy, watch: true })
   : null;
@@ -316,7 +353,7 @@ function reportDevice(creds, { tsNode = null, hubHandle = null } = {}) {
   const ctx = collectEnrichedContext();
   logLine("info", "━━━━━━━━━━━━━━━━ PCC TURBO READY ━━━━━━━━━━━━━━━━━");
   logLine("info", `Computer: ${opts.deviceName} | User: ${ctx.username || os.userInfo().username} | OS: ${process.platform}/${process.arch} | Node: ${process.version}`);
-  logLine("info", `Workspace: ${ctx.cwd}${ctx.gitBranch ? ` (git: ${ctx.gitBranch})` : ""}${ctx.indexedFiles ? ` | Index: ${ctx.indexedFiles} files, ${ctx.indexedSymbols || 0} symbols (${ctx.nativeEngine}${ctx.indexTruncated ? ", TRUNCATED" : ""})` : ""}`);
+  logLine("info", `Workspace: ${ctx.cwd}${autoWorkspaceCreated ? " (auto-created)" : ""}${ctx.gitBranch ? ` (git: ${ctx.gitBranch})` : ""}${ctx.indexedFiles ? ` | Index: ${ctx.indexedFiles} files, ${ctx.indexedSymbols || 0} symbols (${ctx.nativeEngine}${ctx.indexTruncated ? ", TRUNCATED" : ""})` : ""}`);
   if (creds?.deviceId) {
     logLine("info", `Gemini / Cloud MCP URL: ${opts.relay}/mcp  (OAuth Client ID/Secret: leave blank)`);
     logLine("info", `Device ID: ${creds.deviceId} | Session: ${opts.deviceName}#${opts.sessionId}`);
