@@ -311,7 +311,8 @@ test("Ceiling 2: Streaming WS Frame Chunking breaks Cloudflare 1 MiB ceiling (1.
     assert.equal(readRes.status, 200);
     const readJson = await readRes.json();
     assert.equal(readJson.result.isError, false);
-    assert.equal(readJson.result.structuredContent.files[0].content.length, bigPayload.length);
+    assert.equal(readJson.result.structuredContent.files[0].bytes, bigPayload.length);
+    assert.ok(readJson.result.content[0].text.includes(bigPayload));
     assert.ok(observedResFrames.some((f) => f.kind === "response_start"));
     assert.ok(observedResFrames.filter((f) => f.kind === "response_chunk").length >= 5);
     assert.ok(observedResFrames.every((f) => f.bytes < 512 * 1024), "Every WS response frame stays far below 1 MiB Cloudflare limit");
@@ -487,7 +488,7 @@ test("Ceiling 3: Zero-Knowledge E2EE (X25519+HKDF+AES-256-GCM) blind-relays ciph
     // /relay/status advertises v1.1.0 protocol 4 and all three ceilings
     const statusRes = await worker.fetch(new Request(`${base}/relay/status`), { HUB: { getByName: () => hub } });
     const statusJson = await statusRes.json();
-    assert.equal(statusJson.version, "1.2.1");
+    assert.equal(statusJson.version, "1.3.0");
     assert.equal(statusJson.protocol, 4);
     assert.ok(statusJson.features.includes("ws-streaming-chunks"));
     assert.ok(statusJson.features.includes("e2ee-blind-relay"));
@@ -947,5 +948,89 @@ test("v1.2.0: Multi-session same-device coexistence, per-session routing & Mcp-S
     assert.equal(afterClose[0].sessionId, "mcp");
   } finally {
     restore();
+  }
+});
+
+test("v1.3.0: Same-session batch coalescing (N calls -> 1 WS frame), lean >16KiB turbo_read_files, turbo_screenshot RO & CLI workspaces/service", async () => {
+  const { hub, restore } = createHubEnv();
+  const base = "https://private-desktop-device-relay.ljx2043979076.workers.dev";
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pcc-v130-"));
+  const bigFile = path.join(tmpDir, "big.txt");
+  fs.writeFileSync(bigFile, "A".repeat(20000) + "\n", "utf8");
+  const engine = createTurboEngine({ policy: createPolicy({ dlp: true }) });
+  try {
+    // 1. Lean structuredContent deduplication for >16KiB turbo_read_files
+    const bigRead = await engine.executeTool("turbo_read_files", { paths: [bigFile] });
+    assert.equal(bigRead.isError, false);
+    assert.equal(bigRead.structuredContent.leanStructured, true);
+    assert.equal(bigRead.structuredContent.files[0].contentOmittedInStructured, true);
+    assert.equal(bigRead.structuredContent.files[0].content, undefined);
+    assert.ok(bigRead.content[0].text.includes("A".repeat(1000)));
+
+    // 2. Same-session relay_read_batch coalesces 3 turbo calls into 1 single WS request frame
+    let wsRequestFrames = 0;
+    let lastInnerTool = "";
+    const dev = await pairAndConnect(hub, "CoalesceBox", (raw, ws) => {
+      const m = JSON.parse(raw);
+      if (m.kind === "request") {
+        wsRequestFrames++;
+        const rpc = JSON.parse(m.body || "{}");
+        lastInnerTool = rpc.params?.name || "";
+        const innerCalls = rpc.params?.arguments?.calls || [];
+        hub.webSocketMessage(ws, JSON.stringify({
+          kind: "response", id: m.id, status: 200, headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0", id: rpc.id,
+            result: {
+              content: [{ type: "text", text: "ok" }, { type: "image", data: "AAAA", mimeType: "image/png" }],
+              structuredContent: {
+                count: innerCalls.length, okCount: innerCalls.length, errorCount: 0,
+                results: innerCalls.map((c, idx) => ({ index: idx, tool: c.tool, ok: true, elapsedMs: 1, structuredContent: { echoed: c.tool } }))
+              },
+              isError: false
+            }
+          })
+        }));
+      }
+    });
+    assert.ok(dev);
+    const batchRes = await hub.fetch(new Request(`${base}/mcp`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0", id: 99, method: "tools/call",
+        params: {
+          name: "relay_read_batch",
+          arguments: {
+            calls: [
+              { tool: "turbo_sysinfo", arguments: {} },
+              { tool: "turbo_git", arguments: { action: "status" } },
+              { tool: "turbo_screenshot", arguments: {} }
+            ]
+          }
+        }
+      })
+    }));
+    const batchJson = await batchRes.json();
+    assert.equal(wsRequestFrames, 1, "3 same-session calls must coalesce into 1 WS frame");
+    assert.equal(lastInnerTool, "turbo_read_batch");
+    assert.equal(batchJson.result.structuredContent.okCount, 3);
+    assert.equal(batchJson.result.structuredContent.coalescedFrames, 1);
+    assert.equal(batchJson.result.structuredContent.results[2].structuredContent.echoed, "turbo_screenshot");
+    assert.ok(batchJson.result.content.some((c) => c.type === "image" && c.mimeType === "image/png"));
+
+    // 3. CLI workspaces list --json & service install --dry-run --json
+    const { spawnSync } = await import("node:child_process");
+    const wsCli = spawnSync(process.execPath, ["bin/cli.mjs", "workspaces", "list", "--json"], { encoding: "utf8", timeout: 5000 });
+    assert.equal(wsCli.status, 0);
+    assert.equal(JSON.parse(wsCli.stdout).ok, true);
+    const svcCli = spawnSync(process.execPath, ["bin/cli.mjs", "service", "install", "--dry-run", "--json"], { encoding: "utf8", timeout: 5000 });
+    assert.equal(svcCli.status, 0);
+    const svcJson = JSON.parse(svcCli.stdout);
+    assert.equal(svcJson.dryRun, true);
+    assert.equal(svcJson.sessionId, "main");
+  } finally {
+    engine.shutdown();
+    restore();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

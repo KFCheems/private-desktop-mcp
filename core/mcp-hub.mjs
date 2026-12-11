@@ -1,6 +1,6 @@
 export const HUB_PROTOCOL_VERSION = 4;
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
-export const DEFAULT_HUB_VERSION = "1.2.1";
+export const DEFAULT_HUB_VERSION = "1.3.0";
 export const WS_CHUNK_SIZE = 256 * 1024;
 const MAX_REASSEMBLED_BYTES = 16 * 1024 * 1024;
 
@@ -9,7 +9,7 @@ export const READONLY_UPSTREAM_TOOLS = new Set([
   "start_search", "get_more_search_results", "list_searches", "stop_search",
   "list_processes", "list_sessions", "read_process_output",
   "get_config", "get_usage_stats", "get_recent_tool_calls", "get_prompts",
-  "turbo_read_files", "turbo_search", "turbo_sysinfo", "turbo_tree", "turbo_git",
+  "turbo_read_files", "turbo_search", "turbo_sysinfo", "turbo_tree", "turbo_git", "turbo_screenshot",
   "turbo_locate", "turbo_symbol", "turbo_tailnet_peers", "turbo_read_batch", "turbo_batch"
 ]);
 
@@ -661,34 +661,132 @@ export function createMcpHubCore(adapter) {
       if (calls.length === 0 || calls.length > 20) return okJson(jsonRpcPayload(rpc.id, { error: `${name} requires 1 to 20 calls` }, true));
       const READONLY_META_TOOLS = new Set(["relay_list_devices", "relay_ping_device", "relay_recent_activity"]);
       const preloadedDevices = await adapter.listDevices({ refresh: true });
-      const subHeaders = { "content-type": "application/json", accept: "application/json", ...(headers?.["mcp-session-id"] ? { "mcp-session-id": headers["mcp-session-id"] } : {}), ...(headers?.["mcp-protocol-version"] ? { "mcp-protocol-version": headers["mcp-protocol-version"] } : {}) };
-      const results = await Promise.all(calls.map(async (sub, index) => {
-        const subStart = Date.now(), subTool = String(sub?.tool || "").trim(), subDevice = typeof sub?.device === "string" ? sub.device.trim() : "";
+      const mcpSessionId = String(headers?.["mcp-session-id"] || "").trim();
+      const mcpTarget = mcpSessionId && adapter.getSessionTarget ? adapter.getSessionTarget(mcpSessionId) : "";
+      const defaultResolved = (mcpTarget && resolveDeviceFromList(preloadedDevices, mcpTarget).device) || resolveEffectiveTargetDevice(preloadedDevices).target;
+      const subHeaders = { "content-type": "application/json", accept: "application/json", ...(mcpSessionId ? { "mcp-session-id": mcpSessionId } : {}), ...(headers?.["mcp-protocol-version"] ? { "mcp-protocol-version": headers["mcp-protocol-version"] } : {}) };
+
+      const results = new Array(calls.length);
+      const forwardedImages = [];
+      const singleIndices = [];
+      const coalescedGroups = new Map();
+
+      // Partition sub-calls: coalesce >=2 upstream Turbo calls targeting the same online session into 1 WS frame
+      const prepared = calls.map((sub, index) => {
+        const subTool = String(sub?.tool || "").trim();
+        const subDevice = typeof sub?.device === "string" ? sub.device.trim() : "";
         const subArgs = sub?.arguments && typeof sub.arguments === "object" ? { ...sub.arguments } : {};
-        if (!subTool || subTool === "relay_batch" || subTool === "relay_read_batch") return { index, tool: subTool, device: subDevice || null, ok: false, error: `Invalid or nested ${name} tool`, elapsedMs: 0 };
+        return { index, subTool, subDevice, subArgs };
+      });
+
+      for (const item of prepared) {
+        const { index, subTool, subDevice, subArgs } = item;
+        if (!subTool || subTool === "relay_batch" || subTool === "relay_read_batch") {
+          results[index] = { index, tool: subTool, device: subDevice || null, ok: false, error: `Invalid or nested ${name} tool`, elapsedMs: 0 };
+          continue;
+        }
         if (readOnlyStrict) {
           const allowedRo = READONLY_META_TOOLS.has(subTool) || (!RELAY_META_NAMES.has(subTool) && isCallPermittedUnderReadOnlyLock(subTool, subArgs, 0));
           if (!allowedRo) {
-            return { index, tool: subTool, device: subDevice || null, ok: false, status: 403, error: `Blocked by relay_read_batch: "${subTool}" is not a read-only tool; use relay_batch for mutating operations.`, elapsedMs: 0 };
+            results[index] = { index, tool: subTool, device: subDevice || null, ok: false, status: 403, error: `Blocked by relay_read_batch: "${subTool}" is not a read-only tool; use relay_batch for mutating operations.`, elapsedMs: 0 };
+            continue;
           }
         }
-        if (subDevice && !Object.hasOwn(subArgs, "_device")) subArgs._device = subDevice;
-        try {
-          const subRes = await handleMcp({ method: "POST", headers: subHeaders, body: JSON.stringify({ jsonrpc: "2.0", id: `batch-${index}-${crypto.randomUUID()}`, method: "tools/call", params: { name: subTool, arguments: subArgs } }), actor, signal, preloadedDevices });
-          let parsed = null;
-          try { parsed = JSON.parse(subRes.body || "{}"); } catch {}
-          const isErr = (subRes.status || 500) >= 400 || Boolean(parsed?.error) || Boolean(parsed?.result?.isError);
-          return {
-            index, tool: subTool, device: subDevice || null, ok: !isErr, status: subRes.status || 200, elapsedMs: Date.now() - subStart,
-            ...(parsed?.result?.structuredContent !== undefined ? { structuredContent: parsed.result.structuredContent } : { text: parsed?.result?.content?.[0]?.text || parsed?.error?.message || String(subRes.body || "").slice(0, 4000) })
-          };
-        } catch (err) {
-          return { index, tool: subTool, device: subDevice || null, ok: false, error: String(err?.message || err), elapsedMs: Date.now() - subStart };
+        const canCoalesceTool = !RELAY_META_NAMES.has(subTool) && subTool.startsWith("turbo_") && subTool !== "turbo_batch" && subTool !== "turbo_read_batch";
+        const explicitTarget = subDevice || (typeof subArgs._device === "string" ? subArgs._device.trim() : "");
+        const resolvedDev = explicitTarget ? resolveDeviceFromList(preloadedDevices, explicitTarget).device : defaultResolved;
+        if (canCoalesceTool && resolvedDev?.online && !resolvedDev.e2eePublicKey) {
+          const groupKey = resolvedDev.connKey || resolvedDev.id;
+          const group = coalescedGroups.get(groupKey) || { targetKey: groupKey, items: [] };
+          group.items.push(item);
+          coalescedGroups.set(groupKey, group);
+        } else {
+          singleIndices.push(item);
         }
-      }));
-      const okCount = results.filter((r) => r.ok).length;
+      }
+
+      let coalescedFrames = 0;
+      const execTasks = [];
+
+      for (const group of coalescedGroups.values()) {
+        if (group.items.length < 2) {
+          singleIndices.push(...group.items);
+          continue;
+        }
+        coalescedFrames++;
+        execTasks.push((async () => {
+          const grpStart = Date.now();
+          const innerBatchTool = readOnlyStrict ? "turbo_read_batch" : "turbo_batch";
+          const innerCalls = group.items.map((it) => {
+            const cleanArgs = { ...it.subArgs };
+            delete cleanArgs._device;
+            return { tool: it.subTool, arguments: cleanArgs };
+          });
+          try {
+            const batchRes = await handleMcp({
+              method: "POST", headers: subHeaders,
+              body: JSON.stringify({ jsonrpc: "2.0", id: `coalesce-${crypto.randomUUID()}`, method: "tools/call", params: { name: innerBatchTool, arguments: { _device: group.targetKey, calls: innerCalls } } }),
+              actor, signal, preloadedDevices
+            });
+            let parsed = null;
+            try { parsed = JSON.parse(batchRes.body || "{}"); } catch {}
+            for (const blk of parsed?.result?.content || []) {
+              if (blk?.type === "image" && blk.data && blk.mimeType) forwardedImages.push(blk);
+            }
+            const innerResults = parsed?.result?.structuredContent?.results;
+            if (Array.isArray(innerResults) && innerResults.length === group.items.length) {
+              for (let i = 0; i < group.items.length; i++) {
+                const it = group.items[i], r = innerResults[i];
+                results[it.index] = {
+                  index: it.index, tool: it.subTool, device: it.subDevice || null, ok: Boolean(r?.ok), status: r?.ok ? 200 : 500, elapsedMs: r?.elapsedMs ?? (Date.now() - grpStart),
+                  ...(r?.structuredContent !== undefined ? { structuredContent: r.structuredContent } : r?.error ? { error: r.error } : { text: r?.text || "" })
+                };
+              }
+              return;
+            }
+            // Fallback to individual execution if device doesn't support inner turbo batch
+            await Promise.all(group.items.map(async (it) => {
+              const subStart = Date.now();
+              if (it.subDevice && !Object.hasOwn(it.subArgs, "_device")) it.subArgs._device = it.subDevice;
+              const subRes = await handleMcp({ method: "POST", headers: subHeaders, body: JSON.stringify({ jsonrpc: "2.0", id: `batch-${it.index}-${crypto.randomUUID()}`, method: "tools/call", params: { name: it.subTool, arguments: it.subArgs } }), actor, signal, preloadedDevices });
+              let p2 = null; try { p2 = JSON.parse(subRes.body || "{}"); } catch {}
+              const isErr = (subRes.status || 500) >= 400 || Boolean(p2?.error) || Boolean(p2?.result?.isError);
+              results[it.index] = { index: it.index, tool: it.subTool, device: it.subDevice || null, ok: !isErr, status: subRes.status || 200, elapsedMs: Date.now() - subStart, ...(p2?.result?.structuredContent !== undefined ? { structuredContent: p2.result.structuredContent } : { text: p2?.result?.content?.[0]?.text || p2?.error?.message || String(subRes.body || "").slice(0, 4000) }) };
+            }));
+          } catch (err) {
+            for (const it of group.items) results[it.index] = { index: it.index, tool: it.subTool, device: it.subDevice || null, ok: false, error: String(err?.message || err), elapsedMs: Date.now() - grpStart };
+          }
+        })());
+      }
+
+      for (const it of singleIndices) {
+        execTasks.push((async () => {
+          const subStart = Date.now();
+          if (it.subDevice && !Object.hasOwn(it.subArgs, "_device")) it.subArgs._device = it.subDevice;
+          try {
+            const subRes = await handleMcp({ method: "POST", headers: subHeaders, body: JSON.stringify({ jsonrpc: "2.0", id: `batch-${it.index}-${crypto.randomUUID()}`, method: "tools/call", params: { name: it.subTool, arguments: it.subArgs } }), actor, signal, preloadedDevices });
+            let parsed = null;
+            try { parsed = JSON.parse(subRes.body || "{}"); } catch {}
+            for (const blk of parsed?.result?.content || []) {
+              if (blk?.type === "image" && blk.data && blk.mimeType) forwardedImages.push(blk);
+            }
+            const isErr = (subRes.status || 500) >= 400 || Boolean(parsed?.error) || Boolean(parsed?.result?.isError);
+            results[it.index] = {
+              index: it.index, tool: it.subTool, device: it.subDevice || null, ok: !isErr, status: subRes.status || 200, elapsedMs: Date.now() - subStart,
+              ...(parsed?.result?.structuredContent !== undefined ? { structuredContent: parsed.result.structuredContent } : { text: parsed?.result?.content?.[0]?.text || parsed?.error?.message || String(subRes.body || "").slice(0, 4000) })
+            };
+          } catch (err) {
+            results[it.index] = { index: it.index, tool: it.subTool, device: it.subDevice || null, ok: false, error: String(err?.message || err), elapsedMs: Date.now() - subStart };
+          }
+        })());
+      }
+
+      await Promise.all(execTasks);
+      const okCount = results.filter((r) => r?.ok).length;
       audit({ status: 200, ok: okCount > 0 || results.length === 0 });
-      return okJson(jsonRpcPayload(rpc.id, { count: results.length, okCount, errorCount: results.length - okCount, readOnly: readOnlyStrict, elapsedMs: Date.now() - started, results }, okCount === 0 && results.length > 0));
+      const payload = jsonRpcPayload(rpc.id, { count: results.length, okCount, errorCount: results.length - okCount, readOnly: readOnlyStrict, ...(coalescedFrames > 0 ? { coalescedFrames } : {}), elapsedMs: Date.now() - started, results }, okCount === 0 && results.length > 0);
+      if (forwardedImages.length > 0) payload.result.content.push(...forwardedImages);
+      return okJson(payload);
     }
     return okJson(jsonRpcPayload(rpc.id, { error: "Unknown relay tool" }, true));
   }

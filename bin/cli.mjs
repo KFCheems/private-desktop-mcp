@@ -235,14 +235,19 @@ function isGenericLaunchDir(dirPath) {
 }
 
 const isDaemonCommand = ["up", "serve", "connect"].includes(opts.command) || (opts.command === "hub" && opts.withLocal);
+const autoWorkspacesRoot = path.join(os.homedir(), ".pcc", "workspaces");
+const tailscaleLockPath = path.join(configDir, "tailscale-node.lock");
 let autoWorkspaceCreated = false;
+let autoWorkspacePath = "";
+let ownsTailscaleLock = false;
 if (isDaemonCommand) {
   let targetWorkspace = "";
   if (opts.workspaceDir) {
     targetWorkspace = path.resolve(opts.workspaceDir.replace(/^~(?=$|[\\/])/, os.homedir()));
   } else if (opts.newWorkspace || (!opts.keepCwd && policy.allowDirs.length === 0 && isGenericLaunchDir(process.cwd()))) {
-    targetWorkspace = path.join(os.homedir(), ".pcc", "workspaces", `ws-${opts.sessionId}`);
+    targetWorkspace = path.join(autoWorkspacesRoot, `ws-${opts.sessionId}`);
     autoWorkspaceCreated = true;
+    autoWorkspacePath = targetWorkspace;
   }
   if (targetWorkspace) {
     try {
@@ -251,8 +256,54 @@ if (isDaemonCommand) {
     } catch (err) {
       logLine("warn", `⚠️ Could not switch to workspace ${targetWorkspace}: ${sanitizeText(err?.message || err, 120)}`);
       autoWorkspaceCreated = false;
+      autoWorkspacePath = "";
     }
   }
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (e) { return e?.code === "EPERM"; }
+}
+
+function readTailscaleLock() {
+  try { return JSON.parse(fs.readFileSync(tailscaleLockPath, "utf8")); } catch { return null; }
+}
+
+function acquireTailscaleLock() {
+  const existing = readTailscaleLock();
+  if (existing && existing.pid !== process.pid && isPidAlive(existing.pid)) {
+    return { acquired: false, owner: existing };
+  }
+  try {
+    writeFileAtomic(tailscaleLockPath, JSON.stringify({ pid: process.pid, sessionId: opts.sessionId, port: opts.tsHttpsPort, startedAt: new Date().toISOString() }, null, 2));
+    ownsTailscaleLock = true;
+  } catch {}
+  return { acquired: true, owner: null };
+}
+
+function releaseTailscaleLock() {
+  if (!ownsTailscaleLock) return;
+  ownsTailscaleLock = false;
+  try {
+    const existing = readTailscaleLock();
+    if (!existing || existing.pid === process.pid) fs.rmSync(tailscaleLockPath, { force: true });
+  } catch {}
+}
+
+function cleanupEmptyAutoWorkspace() {
+  if (!autoWorkspaceCreated || !autoWorkspacePath) return false;
+  try {
+    const entries = fs.readdirSync(autoWorkspacePath);
+    if (entries.length === 0) {
+      try { process.chdir(os.homedir()); } catch {}
+      fs.rmdirSync(autoWorkspacePath);
+      logLine("info", `🧹 Removed empty auto workspace: ${autoWorkspacePath}`);
+      autoWorkspaceCreated = false;
+      return true;
+    }
+  } catch {}
+  return false;
 }
 
 const e2eeKeyPair = opts.e2ee && isDaemonCommand ? await loadOrCreateE2eeKeyPair() : null;
@@ -882,14 +933,31 @@ async function startTailscaleTransport({ optional = false } = {}) {
     if (optional) { logLine("info", `ℹ️ Tailscale not active (${tsStatus?.backendState || "NotInstalled"}); continuing with Cloudflare relay only.`); return null; }
     throw new Error(`Tailscale is not running (state=${tsStatus?.backendState || "unknown"}${tsStatus?.error ? ": " + tsStatus.error : ""}). Run \`tailscale up\` first.`);
   }
-  const handle = await startTailscaleNodeServer({
-    tsStatus, localBridge, deviceName: opts.deviceName, cliVersion: PKG_VERSION,
-    policyMode: policy.readonly ? "READONLY" : "FULL", machineContext: collectEnrichedContext(),
-    e2eePublicKey: e2eeKeyPair?.publicKey || "",
-    isGatewayHealthy: () => gatewayHealthy || Boolean(turboEngine), preferDirect: opts.tsDirect,
-    httpsPort: opts.tsHttpsPort, directPort: opts.tsDirectPort, allowedUsers: opts.allowTsUsers,
-    allowedTags: opts.allowTsTags, sharedToken: opts.sharedToken
-  });
+  if (optional) {
+    const lock = acquireTailscaleLock();
+    if (!lock.acquired) {
+      logLine("info", `ℹ️ Another PCC instance (pid=${lock.owner.pid}, session=#${lock.owner.sessionId || "default"}) already owns Tailscale Serve; running session #${opts.sessionId} over Cloudflare relay only.`);
+      return null;
+    }
+  }
+  let handle;
+  try {
+    handle = await startTailscaleNodeServer({
+      tsStatus, localBridge, deviceName: opts.deviceName, cliVersion: PKG_VERSION,
+      policyMode: policy.readonly ? "READONLY" : "FULL", machineContext: collectEnrichedContext(),
+      e2eePublicKey: e2eeKeyPair?.publicKey || "",
+      isGatewayHealthy: () => gatewayHealthy || Boolean(turboEngine), preferDirect: opts.tsDirect,
+      httpsPort: opts.tsHttpsPort, directPort: opts.tsDirectPort, allowedUsers: opts.allowTsUsers,
+      allowedTags: opts.allowTsTags, sharedToken: opts.sharedToken
+    });
+  } catch (err) {
+    releaseTailscaleLock();
+    if (optional) {
+      logLine("warn", `⚠️ Tailscale Serve unavailable (${sanitizeText(err?.message || err, 120)}); continuing with Cloudflare relay only.`);
+      return null;
+    }
+    throw err;
+  }
   tailscaleNodeHandle = handle;
   logLine("info", `🔒 Tailscale node ready (${handle.mode}): ${handle.endpointUrl}`);
   if (opts.json) console.log(JSON.stringify({ event: "tailscale_node_ready", mode: handle.mode, deviceName: handle.name, nodeId: handle.nodeId, endpointUrl: handle.endpointUrl, turbo: Boolean(turboEngine), policy: policy.readonly ? "READONLY" : "FULL" }));
@@ -968,8 +1036,10 @@ async function runNodeDaemon({ mode, autoTailscale = false }) {
   } finally {
     await tailnetHubHandle?.close().catch(() => {}); tailnetHubHandle = null;
     await tailscaleNodeHandle?.close().catch(() => {}); tailscaleNodeHandle = null;
+    releaseTailscaleLock();
     await tailnetBridgeHub?.destroy?.().catch(() => {});
     stopGateway();
+    cleanupEmptyAutoWorkspace();
   }
 }
 
@@ -1000,7 +1070,9 @@ function stop() {
   logLine("info", "Disconnecting PCC...");
   try { socket?.close(1000, "Manual disconnect"); } catch {}
   Promise.allSettled([tailscaleNodeHandle?.close(), tailnetHubHandle?.close(), tailnetBridgeHub?.destroy?.()]).finally(() => {
+    releaseTailscaleLock();
     stopGateway();
+    cleanupEmptyAutoWorkspace();
     setTimeout(() => process.exit(0), 200).unref();
   });
 }
@@ -1177,8 +1249,144 @@ Key Options:
   --no-open | --dry-run | --config <path> | --json | --safe | --debug | --trace
 Default relay: ${DEFAULT_RELAY} | Approval: ${opts.relay}/admin/devices`;
 
+async function runWorkspaces() {
+  const action = String(opts.subarg || "list").toLowerCase();
+  const maxAgeDays = 7;
+  const now = Date.now();
+  let items = [];
+  if (fs.existsSync(autoWorkspacesRoot)) {
+    for (const d of fs.readdirSync(autoWorkspacesRoot, { withFileTypes: true })) {
+      if (!d.isDirectory() || !d.name.startsWith("ws-")) continue;
+      const full = path.join(autoWorkspacesRoot, d.name);
+      try {
+        const st = fs.statSync(full);
+        const files = fs.readdirSync(full);
+        const ageDays = Math.round(((now - st.mtimeMs) / 86400000) * 10) / 10;
+        items.push({ name: d.name, path: full, fileCount: files.length, empty: files.length === 0, ageDays });
+      } catch {}
+    }
+  }
+  if (action === "clean" || action === "prune") {
+    const removed = [];
+    for (const item of items) {
+      if (item.empty || item.ageDays >= maxAgeDays) {
+        if (!opts.dryRun) {
+          try { fs.rmSync(item.path, { recursive: true, force: true }); } catch {}
+        }
+        removed.push(item);
+      }
+    }
+    const payload = { ok: true, action: "clean", dryRun: opts.dryRun, root: autoWorkspacesRoot, removedCount: removed.length, keptCount: items.length - removed.length, removed };
+    if (opts.json) console.log(JSON.stringify(payload, null, 2));
+    else console.log(`${opts.dryRun ? "[dry-run] Would remove" : "Removed"} ${removed.length} workspace(s), kept ${payload.keptCount} in ${autoWorkspacesRoot}`);
+    return;
+  }
+  const payload = { ok: true, action: "list", root: autoWorkspacesRoot, count: items.length, workspaces: items };
+  if (opts.json) console.log(JSON.stringify(payload, null, 2));
+  else if (items.length === 0) console.log(`No auto workspaces found in ${autoWorkspacesRoot}`);
+  else console.log(`Auto workspaces (${items.length}) in ${autoWorkspacesRoot}:\n` + items.map((i) => `  - ${i.name} (${i.fileCount} item(s), ${i.ageDays}d old)`).join("\n"));
+}
+
+async function runService() {
+  const action = String(opts.subarg || "status").toLowerCase();
+  const sessionTag = process.argv.some((a) => a === "--session" || a.startsWith("--session=") || a === "--tag" || a.startsWith("--tag=")) ? opts.sessionId : "main";
+  const cliEntry = path.join(root, "bin", "cli.mjs");
+  const argsList = [cliEntry, "up", "--session", sessionTag, ...(opts.workspaceDir ? ["--workspace", opts.workspaceDir] : ["--keep-cwd"])];
+
+  if (process.platform === "linux") {
+    const unitDir = path.join(os.homedir(), ".config", "systemd", "user");
+    const unitPath = path.join(unitDir, "pcc.service");
+    const unitBody = [
+      "[Unit]",
+      "Description=Private Desktop MCP (PCC) Persistent Node",
+      "After=network-online.target",
+      "",
+      "[Service]",
+      "Type=simple",
+      `ExecStart=${process.execPath} ${argsList.map((a) => (/\s/.test(a) ? `"${a}"` : a)).join(" ")}`,
+      "Restart=on-failure",
+      "RestartSec=5",
+      `Environment=PATH=${process.env.PATH || "/usr/local/bin:/usr/bin:/bin"}`,
+      "",
+      "[Install]",
+      "WantedBy=default.target",
+      ""
+    ].join("\n");
+
+    if (action === "install") {
+      if (!opts.dryRun) {
+        fs.mkdirSync(unitDir, { recursive: true });
+        writeFileAtomic(unitPath, unitBody);
+        spawnSync("systemctl", ["--user", "daemon-reload"], { encoding: "utf8", timeout: 5000 });
+        spawnSync("systemctl", ["--user", "enable", "--now", "pcc.service"], { encoding: "utf8", timeout: 10000 });
+      }
+      const payload = { ok: true, platform: "linux", manager: "systemd-user", action: "install", dryRun: opts.dryRun, unitPath, sessionId: sessionTag, unitBody };
+      if (opts.json) console.log(JSON.stringify(payload, null, 2));
+      else console.log(`${opts.dryRun ? "[dry-run] Would install" : "Installed & started"} systemd user service at ${unitPath} (session #${sessionTag})`);
+      return;
+    }
+    if (action === "uninstall" || action === "remove") {
+      if (!opts.dryRun) {
+        spawnSync("systemctl", ["--user", "disable", "--now", "pcc.service"], { encoding: "utf8", timeout: 10000 });
+        try { fs.rmSync(unitPath, { force: true }); } catch {}
+        spawnSync("systemctl", ["--user", "daemon-reload"], { encoding: "utf8", timeout: 5000 });
+      }
+      const payload = { ok: true, platform: "linux", manager: "systemd-user", action: "uninstall", dryRun: opts.dryRun, unitPath };
+      if (opts.json) console.log(JSON.stringify(payload, null, 2));
+      else console.log(`${opts.dryRun ? "[dry-run] Would remove" : "Stopped & removed"} ${unitPath}`);
+      return;
+    }
+    const installed = fs.existsSync(unitPath);
+    const active = installed ? spawnSync("systemctl", ["--user", "is-active", "pcc.service"], { encoding: "utf8", timeout: 3000 }).stdout.trim() : "not-installed";
+    const payload = { ok: true, platform: "linux", manager: "systemd-user", action: "status", installed, active: active || "inactive", unitPath };
+    if (opts.json) console.log(JSON.stringify(payload, null, 2));
+    else console.log(`systemd --user service: ${payload.active} (${unitPath})`);
+    return;
+  }
+
+  if (process.platform === "darwin") {
+    const plistDir = path.join(os.homedir(), "Library", "LaunchAgents");
+    const plistPath = path.join(plistDir, "com.privatedesktopmcp.pcc.plist");
+    const plistBody = `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>\n  <key>Label</key><string>com.privatedesktopmcp.pcc</string>\n  <key>ProgramArguments</key><array>${[process.execPath, ...argsList].map((a) => `<string>${a}</string>`).join("")}</array>\n  <key>RunAtLoad</key><true/>\n  <key>KeepAlive</key><true/>\n</dict></plist>\n`;
+    if (action === "install") {
+      if (!opts.dryRun) {
+        fs.mkdirSync(plistDir, { recursive: true });
+        writeFileAtomic(plistPath, plistBody);
+        spawnSync("launchctl", ["load", "-w", plistPath], { encoding: "utf8", timeout: 8000 });
+      }
+      const payload = { ok: true, platform: "darwin", manager: "launchd", action: "install", dryRun: opts.dryRun, plistPath, sessionId: sessionTag };
+      if (opts.json) console.log(JSON.stringify(payload, null, 2));
+      else console.log(`${opts.dryRun ? "[dry-run] Would install" : "Installed & loaded"} launchd agent at ${plistPath} (session #${sessionTag})`);
+      return;
+    }
+    if (action === "uninstall" || action === "remove") {
+      if (!opts.dryRun) {
+        spawnSync("launchctl", ["unload", "-w", plistPath], { encoding: "utf8", timeout: 8000 });
+        try { fs.rmSync(plistPath, { force: true }); } catch {}
+      }
+      const payload = { ok: true, platform: "darwin", manager: "launchd", action: "uninstall", dryRun: opts.dryRun, plistPath };
+      if (opts.json) console.log(JSON.stringify(payload, null, 2));
+      else console.log(`${opts.dryRun ? "[dry-run] Would remove" : "Unloaded & removed"} ${plistPath}`);
+      return;
+    }
+    const installed = fs.existsSync(plistPath);
+    const payload = { ok: true, platform: "darwin", manager: "launchd", action: "status", installed, plistPath };
+    if (opts.json) console.log(JSON.stringify(payload, null, 2));
+    else console.log(`launchd agent: ${installed ? "installed" : "not-installed"} (${plistPath})`);
+    return;
+  }
+
+  const payload = { ok: false, platform: process.platform, error: "Automatic service install is currently supported on Linux (systemd --user) and macOS (launchd)." };
+  if (opts.json) console.log(JSON.stringify(payload, null, 2));
+  else console.log(payload.error);
+}
+
 if (opts.command === "help") {
   console.log(HELP_TEXT);
+} else if (opts.command === "workspaces") {
+  await runWorkspaces();
+} else if (opts.command === "service") {
+  await runService();
 } else if (opts.command === "build-native") {
   await runBuildNative();
 } else if (opts.command === "keygen") {

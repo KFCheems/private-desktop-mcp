@@ -83,6 +83,11 @@ export const TURBO_TOOLS = [
     path: S("Repository directory path (defaults to workspace cwd)"),
     stat_only: B("For diff: show --stat summary only (default false)"),
     max_lines: I("Max output lines (default 120)", 1, 500)
+  }, [], RO),
+  toolDef("turbo_screenshot", "Capture a desktop or active-window screenshot and return it directly as an inline MCP image block (auto-compressed under max_bytes).", {
+    mode: { type: "string", enum: ["screen", "window"], description: "Capture full screen (default) or active window" },
+    display: S("Optional X11 DISPLAY override on Linux (default env DISPLAY or ':0')"),
+    max_bytes: I("Max returned image size in bytes (default 1572864, max 4194304)", 65536, 4194304)
   }, [], RO)
 ];
 
@@ -617,7 +622,15 @@ export function createTurboEngine({
           return r;
         });
         const compact = files.map((f) => f.ok ? (f.image ? `=== ${f.path} (${f.mimeType}, ${f.bytes} bytes) ===\n${f.content}` : `=== ${f.path} (${f.startLine || 1}-${f.endLine || 0}/${f.totalLines || 0}${f.truncated ? ", truncated" : ""}) ===\n${f.content}`) : `=== ${f.path} [ERROR: ${f.error}] ===`).join("\n\n");
-        const res = formatToolResult({ count: files.length, totalBytes: usedBytes, elapsedMs: Date.now() - started, files }, false, compact);
+        const leanStructured = usedBytes > 16384;
+        const structuredFiles = leanStructured
+          ? files.map((f) => {
+              if (!f.ok || f.image || f.binary) return f;
+              const { content: _omitText, ...metaOnly } = f;
+              return { ...metaOnly, contentOmittedInStructured: true };
+            })
+          : files;
+        const res = formatToolResult({ count: files.length, totalBytes: usedBytes, ...(leanStructured ? { leanStructured: true } : {}), elapsedMs: Date.now() - started, files: structuredFiles }, false, compact);
         if (imageBlocks.length > 0) res.content.push(...imageBlocks);
         return res;
       }
@@ -911,6 +924,88 @@ export function createTurboEngine({
         const truncated = rawLines.length > maxLines;
         const text = rawLines.slice(0, maxLines).join("\n") || "(clean)";
         return formatToolResult({ ok: out.ok, action, path: repoDir, lineCount: rawLines.length, truncated, output: text, elapsedMs: Date.now() - started }, !out.ok, `[git ${action} ${repoDir}${truncated ? ", truncated" : ""}]\n${text}`);
+      }
+
+      if (name === "turbo_screenshot") {
+        const mode = String(args.mode || "screen").toLowerCase() === "window" ? "window" : "screen";
+        const maxBytes = Math.min(MAX_IMAGE_BYTES, Math.max(65536, Number(args.max_bytes) || 1572864));
+        const tmpBase = path.join(os.tmpdir(), `pcc-shot-${process.pid}-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`);
+        const pngOut = `${tmpBase}.png`;
+        const jpgOut = `${tmpBase}.jpg`;
+        const runCmd = (cmd, cmdArgs, extraEnv = {}) => new Promise((resolve) => {
+          execFile(cmd, cmdArgs, { env: { ...process.env, ...extraEnv }, timeout: 8000, windowsHide: true }, (err, _stdout, stderr) => {
+            resolve({ ok: !err, err: err?.code || err?.message || "", stderr: String(stderr || "").trim() });
+          });
+        });
+        try {
+          let captured = false;
+          let toolUsed = "";
+          const tried = [];
+          if (platform === "darwin") {
+            const r = await runCmd("screencapture", mode === "window" ? ["-x", "-w", pngOut] : ["-x", pngOut]);
+            tried.push(`screencapture:${r.ok ? "ok" : r.err}`);
+            if (r.ok && fs.existsSync(pngOut)) { captured = true; toolUsed = "screencapture"; }
+          } else if (platform === "win32") {
+            const ps = `Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b=[System.Windows.Forms.SystemInformation]::VirtualScreen; $bmp=New-Object System.Drawing.Bitmap($b.Width,$b.Height); $g=[System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Left,$b.Top,0,0,$bmp.Size); $bmp.Save('${pngOut.replace(/'/g, "''")}',[System.Drawing.Imaging.ImageFormat]::Png); $g.Dispose(); $bmp.Dispose()`;
+            const r = await runCmd("powershell.exe", ["-NoProfile", "-Command", ps]);
+            tried.push(`powershell:${r.ok ? "ok" : r.err}`);
+            if (r.ok && fs.existsSync(pngOut)) { captured = true; toolUsed = "powershell"; }
+          } else {
+            const dispEnv = { DISPLAY: String(args.display || process.env.DISPLAY || ":0") };
+            const candidates = process.env.WAYLAND_DISPLAY
+              ? [
+                  ["grim", [pngOut]],
+                  ["spectacle", mode === "window" ? ["-b", "-n", "-a", "-o", pngOut] : ["-b", "-n", "-f", "-o", pngOut]],
+                  ["gnome-screenshot", mode === "window" ? ["-w", "-f", pngOut] : ["-f", pngOut]]
+                ]
+              : [
+                  ["scrot", mode === "window" ? ["-u", "-o", pngOut] : ["-o", pngOut]],
+                  ["xfce4-screenshooter", mode === "window" ? ["-w", "-s", pngOut] : ["-f", "-s", pngOut]],
+                  ["import", mode === "window" ? ["-window", "root", pngOut] : ["-window", "root", pngOut]],
+                  ["gnome-screenshot", mode === "window" ? ["-w", "-f", pngOut] : ["-f", pngOut]],
+                  ["spectacle", mode === "window" ? ["-b", "-n", "-a", "-o", pngOut] : ["-b", "-n", "-f", "-o", pngOut]]
+                ];
+            for (const [cmd, cArgs] of candidates) {
+              const r = await runCmd(cmd, cArgs, dispEnv);
+              tried.push(`${cmd}:${r.ok ? "ok" : r.err}`);
+              if (r.ok && fs.existsSync(pngOut) && fs.statSync(pngOut).size > 0) { captured = true; toolUsed = cmd; break; }
+            }
+          }
+          if (!captured) {
+            return formatToolResult({ ok: false, error: `Screenshot failed (tried: ${tried.join(", ")})`, elapsedMs: Date.now() - started }, true);
+          }
+          let finalBuf = await fsp.readFile(pngOut);
+          let mimeType = "image/png";
+          let compressed = false;
+          if (finalBuf.length > maxBytes) {
+            const conv = platform === "darwin"
+              ? await runCmd("sips", ["-s", "format", "jpeg", "-s", "formatOptions", "75", "-Z", "1600", pngOut, "--out", jpgOut])
+              : await runCmd("ffmpeg", ["-y", "-i", pngOut, "-vf", "scale='min(1600,iw)':-1", "-q:v", "5", jpgOut]);
+            if (conv.ok && fs.existsSync(jpgOut)) {
+              const jBuf = await fsp.readFile(jpgOut);
+              if (jBuf.length > 0 && jBuf.length < finalBuf.length) { finalBuf = jBuf; mimeType = "image/jpeg"; compressed = true; }
+            } else if (platform !== "darwin") {
+              const magick = await runCmd("convert", [pngOut, "-resize", "1600x1600>", "-quality", "75", jpgOut]);
+              if (magick.ok && fs.existsSync(jpgOut)) {
+                const jBuf = await fsp.readFile(jpgOut);
+                if (jBuf.length > 0 && jBuf.length < finalBuf.length) { finalBuf = jBuf; mimeType = "image/jpeg"; compressed = true; }
+              }
+            }
+          }
+          if (finalBuf.length > MAX_IMAGE_BYTES) {
+            return formatToolResult({ ok: false, error: `Captured screenshot (${finalBuf.length} bytes) exceeds ${MAX_IMAGE_BYTES} byte limit`, elapsedMs: Date.now() - started }, true);
+          }
+          const res = formatToolResult(
+            { ok: true, mode, tool: toolUsed, mimeType, bytes: finalBuf.length, compressed, elapsedMs: Date.now() - started },
+            false,
+            `[Screenshot captured via ${toolUsed} (${mode}, ${mimeType}, ${finalBuf.length} bytes${compressed ? ", compressed" : ""})]`
+          );
+          res.content.push({ type: "image", data: finalBuf.toString("base64"), mimeType });
+          return res;
+        } finally {
+          try { fs.rmSync(pngOut, { force: true }); } catch {}
+          try { fs.rmSync(jpgOut, { force: true }); } catch {}
+        }
       }
 
       if (name === "turbo_batch" || name === "turbo_read_batch") {
