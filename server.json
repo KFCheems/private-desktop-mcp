@@ -3,7 +3,7 @@
     "name":  "io.github.kfcheems/private-desktop-mcp",
     "title":  "Private Desktop MCP",
     "description":  "Private Cloudflare Access-protected multi-device remote Desktop Commander server",
-    "version":  "1.3.0",
+    "version":  "1.4.0",
     "remotes":  [
                     {
                         "type":  "streamable-http",

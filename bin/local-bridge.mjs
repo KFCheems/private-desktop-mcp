@@ -1,4 +1,4 @@
-import { DEFAULT_HUB_VERSION, SUPPORTED_PROTOCOL_VERSIONS, transformRpcJsonOrSse } from "../core/mcp-hub.mjs";
+import { DEFAULT_HUB_VERSION, SUPPORTED_PROTOCOL_VERSIONS, transformRpcJsonOrSse, createLaneRegistry } from "../core/mcp-hub.mjs";
 import { E2EE_VERSION, E2EE_HEADER, isEncryptedEnvelope, encryptEnvelope, decryptEnvelope, isValidPublicKey } from "../core/e2ee.mjs";
 import {
   callInfoFromRpc,
@@ -21,7 +21,14 @@ import {
   buildPolicyBlockedResponse
 } from "./policy.mjs";
 
-const FORWARDED_REQ_HEADERS = ["accept", "content-type", "mcp-session-id", "mcp-protocol-version", "last-event-id", "mcp-method", "mcp-name"];
+const FORWARDED_REQ_HEADERS = ["accept", "content-type", "mcp-session-id", "mcp-protocol-version", "last-event-id", "mcp-method", "mcp-name", "x-pcc-lane"];
+const LANE_ANSI_COLORS = ["\x1b[36m", "\x1b[32m", "\x1b[33m", "\x1b[35m", "\x1b[34m", "\x1b[96m"];
+function formatLaneTag(lane) {
+  const raw = `[${lane.id}]`;
+  if (!process.stdout?.isTTY || process.env.NO_COLOR) return raw;
+  const color = LANE_ANSI_COLORS[(Math.max(1, lane.slot || 1) - 1) % LANE_ANSI_COLORS.length];
+  return `${color}${raw}\x1b[0m`;
+}
 const FORWARDED_RES_HEADERS = ["content-type", "mcp-session-id", "mcp-protocol-version"];
 
 function headerVal(headers, key) {
@@ -73,6 +80,7 @@ export function createLocalBridge({
   if (!policy) throw new Error("createLocalBridge requires policy");
 
   let cachedGatewayTools = null;
+  const laneRegistry = createLaneRegistry();
 
   function logAndReturn({ callId, name, prefix, started, status, headers, finalBody, result, redactedCount, isTurbo }) {
     const elapsedMs = Date.now() - started;
@@ -182,12 +190,26 @@ export function createLocalBridge({
     const call = callInfoFromRpc(parsedRpc, reqId);
     const callId = shortCallId(call.requestId);
     const name = call.label;
-    const common = { callId, name, prefix: isE2eeReq ? `${prefix}🔐 ` : prefix, started, maxBytes };
+    const incomingLane = headerVal(incomingHeaders, "x-pcc-lane").trim();
+    const mcpSessionId = headerVal(incomingHeaders, "mcp-session-id").trim();
+    const callCwd = typeof parsedRpc?.params?.arguments?.cwd === "string" ? parsedRpc.params.arguments.cwd : "";
+    const { lane, allocated: laneAllocated, activeCount: activeLaneCount } = laneRegistry.acquire({
+      key: mcpSessionId,
+      preferredLaneId: incomingLane,
+      tool: name,
+      cwd: callCwd
+    });
+    const laneTag = formatLaneTag(lane);
+    const common = { callId, name, prefix: `${laneTag} ${isE2eeReq ? `${prefix}🔐 ` : prefix}`, started, maxBytes };
 
+    if (laneAllocated && activeLaneCount > 1) {
+      log("info", `🧵 ${laneTag} Auto-allocated concurrent lane (active lanes: ${activeLaneCount})`);
+    }
     log("info", `🔧 ${common.prefix}[${callId}] ${call.method === "tools/call" ? "Tool: " : "MCP: "}${name} | ${requestBrief(call)}`);
     if (debug) log("debug", "    ↳ Metadata: " + requestDebug(call));
     if (trace) log("warn", "    ↳ Trace args (locally visible): " + safeTraceRequest(call));
 
+    try {
     // 1. Enforce local policy before ANY execution (runs identically after E2EE decryption)
     if (parsedRpc) {
       const verdict = evaluateToolCall(parsedRpc, policy);
@@ -224,7 +246,7 @@ export function createLocalBridge({
             try { onStreamChunk(`data: ${JSON.stringify(note)}\n\n`); } catch {}
           };
         }
-        const toolResult = await turboEngine.executeTool(parsedRpc.params.name, parsedRpc.params?.arguments || {}, { signal: controller.signal, onChunk });
+        const toolResult = await turboEngine.executeTool(parsedRpc.params.name, parsedRpc.params?.arguments || {}, { signal: controller.signal, onChunk, laneId: lane.id });
         const final = finalizeTurboRpcObject({ ...common, rpcObj: { jsonrpc: "2.0", id: parsedRpc.id ?? null, result: toolResult } });
         if (streamStarted) {
           try { onStreamChunk(`data: ${final.body}\n\n`); } catch {}
@@ -315,6 +337,9 @@ export function createLocalBridge({
     }
 
     return wrapE2ee(finalizeTextResponse({ ...common, status, headers: forwardHeaders, body: respBody, isTurbo: false }));
+    } finally {
+      laneRegistry.release(lane.id, { tool: name, cwd: callCwd });
+    }
   }
 
   async function getToolManifest({ refreshFromGateway = false } = {}) {
@@ -350,5 +375,5 @@ export function createLocalBridge({
     try { return JSON.parse(baseBody)?.result?.tools || []; } catch { return []; }
   }
 
-  return { forwardRequest, getToolManifest };
+  return { forwardRequest, getToolManifest, getLanes: () => laneRegistry.list() };
 }

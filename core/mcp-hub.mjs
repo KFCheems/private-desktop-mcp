@@ -1,6 +1,6 @@
 export const HUB_PROTOCOL_VERSION = 4;
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
-export const DEFAULT_HUB_VERSION = "1.3.0";
+export const DEFAULT_HUB_VERSION = "1.4.0";
 export const WS_CHUNK_SIZE = 256 * 1024;
 const MAX_REASSEMBLED_BYTES = 16 * 1024 * 1024;
 
@@ -44,7 +44,7 @@ const metaTool = (name, description, properties = {}, required = [], annotations
 });
 
 export const RELAY_META_TOOLS = [
-  metaTool("relay_list_devices", "List paired or discovered remote desktop devices, active per-connection sessions (sessionId, cwd, mode), online status, transport, platform, version, read-only lock, and active selection."),
+  metaTool("relay_list_devices", "List paired or discovered remote desktop devices, active per-connection sessions (sessionId, cwd, mode), active multiplexed chat lanes, online status, transport, platform, version, read-only lock, and active selection."),
   metaTool("relay_select_device", "Select the active target desktop device or specific PCC session for subsequent tool calls (scoped to this MCP chat session when Mcp-Session-Id is present). Accepts device_id, device_name, session_id, or 'deviceName#sessionId'.", {
     device_id: { type: "string", description: "Exact paired or discovered device ID (or deviceId:sessionId)" },
     device_name: { type: "string", description: "Case-insensitive device name, Tailscale hostname, or 'deviceName#sessionId'" },
@@ -413,7 +413,7 @@ export function createWsRpcChannel({ defaultTimeoutMs = 75000, onManifest = null
   function request(ws, { method, headers, body, signal, timeoutMs = defaultTimeoutMs, allowStream = false }) {
     const reqId = crypto.randomUUID();
     const cleanHeaders = {};
-    for (const k of ["accept", "content-type", "mcp-session-id", "mcp-protocol-version", "last-event-id", "mcp-method", "mcp-name", "x-pcc-e2ee", "x-pcc-stream"]) {
+    for (const k of ["accept", "content-type", "mcp-session-id", "mcp-protocol-version", "last-event-id", "mcp-method", "mcp-name", "x-pcc-e2ee", "x-pcc-stream", "x-pcc-lane"]) {
       if (headers?.[k]) cleanHeaders[k] = headers[k];
     }
     return new Promise((resolve) => {
@@ -556,8 +556,179 @@ export function createWsRpcChannel({ defaultTimeoutMs = 75000, onManifest = null
   return { inflight, pings, request, ping, handleMessage, handleDisconnect };
 }
 
+export function createLaneRegistry({ idleTtlMs = 30 * 60 * 1000, maxLanes = 64 } = {}) {
+  const lanes = new Map();
+  const keyToLaneId = new Map();
+
+  function prune(now = Date.now()) {
+    for (const [id, lane] of lanes) {
+      if (lane.inflight === 0 && now - lane.lastActiveAt > idleTtlMs) {
+        lanes.delete(id);
+        if (lane.key) keyToLaneId.delete(lane.key);
+      }
+    }
+  }
+
+  function nextFreeSlot() {
+    for (let n = 1; n <= maxLanes + lanes.size + 1; n++) {
+      if (!lanes.has(`lane-${n}`)) return n;
+    }
+    return lanes.size + 1;
+  }
+
+  function evictOldestIdleIfFull() {
+    if (lanes.size < maxLanes) return;
+    let oldestId = "";
+    let oldestTs = Infinity;
+    for (const [id, lane] of lanes) {
+      if (lane.inflight === 0 && lane.lastActiveAt < oldestTs) {
+        oldestTs = lane.lastActiveAt;
+        oldestId = id;
+      }
+    }
+    if (oldestId) {
+      const dead = lanes.get(oldestId);
+      lanes.delete(oldestId);
+      if (dead?.key) keyToLaneId.delete(dead.key);
+    }
+  }
+
+  function acquire({ key = "", preferredLaneId = "", tool = "", cwd = "" } = {}) {
+    const now = Date.now();
+    prune(now);
+    const cleanKey = String(key || "").trim();
+    const cleanPref = String(preferredLaneId || "").trim();
+    let lane = null;
+    let allocated = false;
+
+    if (cleanPref && lanes.has(cleanPref)) {
+      lane = lanes.get(cleanPref);
+      if (cleanKey && !lane.key) {
+        lane.key = cleanKey;
+        lane.anonymous = false;
+        lane.sessionTag = `chat-${cleanKey.slice(-6)}`;
+        keyToLaneId.set(cleanKey, lane.id);
+      }
+    } else if (cleanPref) {
+      evictOldestIdleIfFull();
+      const slotMatch = /^lane-(\d+)$/.exec(cleanPref);
+      lane = {
+        id: cleanPref,
+        slot: slotMatch ? Number(slotMatch[1]) : nextFreeSlot(),
+        key: cleanKey,
+        anonymous: !cleanKey,
+        sessionTag: cleanKey ? `chat-${cleanKey.slice(-6)}` : "",
+        inflight: 0,
+        calls: 0,
+        lastTool: "",
+        lastCwd: "",
+        createdAt: now,
+        lastActiveAt: now
+      };
+      lanes.set(lane.id, lane);
+      if (cleanKey) keyToLaneId.set(cleanKey, lane.id);
+      allocated = true;
+    } else if (cleanKey) {
+      const existingId = keyToLaneId.get(cleanKey);
+      if (existingId && lanes.has(existingId)) {
+        lane = lanes.get(existingId);
+      } else {
+        evictOldestIdleIfFull();
+        const slot = nextFreeSlot();
+        lane = {
+          id: `lane-${slot}`,
+          slot,
+          key: cleanKey,
+          anonymous: false,
+          sessionTag: `chat-${cleanKey.slice(-6)}`,
+          inflight: 0,
+          calls: 0,
+          lastTool: "",
+          lastCwd: "",
+          createdAt: now,
+          lastActiveAt: now
+        };
+        lanes.set(lane.id, lane);
+        keyToLaneId.set(cleanKey, lane.id);
+        allocated = true;
+      }
+    } else {
+      for (const candidate of lanes.values()) {
+        if (candidate.anonymous && candidate.inflight === 0) {
+          lane = candidate;
+          break;
+        }
+      }
+      if (!lane) {
+        evictOldestIdleIfFull();
+        const slot = nextFreeSlot();
+        lane = {
+          id: `lane-${slot}`,
+          slot,
+          key: "",
+          anonymous: true,
+          sessionTag: "",
+          inflight: 0,
+          calls: 0,
+          lastTool: "",
+          lastCwd: "",
+          createdAt: now,
+          lastActiveAt: now
+        };
+        lanes.set(lane.id, lane);
+        allocated = true;
+      }
+    }
+
+    lane.inflight += 1;
+    lane.calls += 1;
+    lane.lastActiveAt = now;
+    if (tool) lane.lastTool = String(tool);
+    if (cwd) lane.lastCwd = String(cwd);
+    return { lane, allocated, activeCount: lanes.size };
+  }
+
+  function release(laneId, { tool = "", cwd = "" } = {}) {
+    const lane = lanes.get(laneId);
+    if (!lane) return;
+    lane.inflight = Math.max(0, lane.inflight - 1);
+    lane.lastActiveAt = Date.now();
+    if (tool) lane.lastTool = String(tool);
+    if (cwd) lane.lastCwd = String(cwd);
+  }
+
+  function list() {
+    prune();
+    return [...lanes.values()]
+      .sort((a, b) => a.slot - b.slot || a.createdAt - b.createdAt)
+      .map((l) => ({
+        laneId: l.id,
+        busy: l.inflight > 0,
+        inflight: l.inflight,
+        calls: l.calls,
+        ...(l.lastTool ? { lastTool: l.lastTool } : {}),
+        ...(l.lastCwd ? { lastCwd: l.lastCwd } : {}),
+        ...(l.sessionTag ? { chatSession: l.sessionTag } : {}),
+        createdAt: new Date(l.createdAt).toISOString(),
+        lastActiveAt: new Date(l.lastActiveAt).toISOString()
+      }));
+  }
+
+  return { acquire, release, list, size: () => { prune(); return lanes.size; } };
+}
+
 export function createMcpHubCore(adapter) {
   const hubMeta = { serverName: adapter.serverName, version: adapter.version || DEFAULT_HUB_VERSION, hubLabel: adapter.hubLabel, extraHint: adapter.extraHint || "" };
+  const deviceLanes = new Map();
+  const getDeviceLaneRegistry = (connKey) => {
+    const k = String(connKey || "default");
+    let reg = deviceLanes.get(k);
+    if (!reg) {
+      reg = createLaneRegistry();
+      deviceLanes.set(k, reg);
+    }
+    return reg;
+  };
   const okJson = (payload, extraHeaders = {}) => ({ status: 200, headers: { "content-type": "application/json", "cache-control": "no-store", ...extraHeaders }, body: JSON.stringify(payload) });
   const selfHeal = (rpc, devices, reasonCode, humanMessage, status) => {
     const { status: st, payload } = buildSelfHealingErrorObj({ rpc, devices, reasonCode, humanMessage, status, connectCommand: adapter.connectCommand });
@@ -570,17 +741,38 @@ export function createMcpHubCore(adapter) {
     const audit = (extra) => adapter.recordAudit({ actor, mcpMethod: "tools/call", mcpName: name, durationMs: Date.now() - started, ...extra });
 
     if (name === "relay_list_devices") {
-      const devices = await adapter.listDevices({ refresh: true, force: true });
+      const rawDevices = await adapter.listDevices({ refresh: true, force: true });
+      const devices = rawDevices.map((d) => {
+        if (!d.online) return d;
+        const sessions = Array.isArray(d.sessions)
+          ? d.sessions.map((s) => {
+              const sLanes = deviceLanes.get(s.connKey || d.id)?.list() || [];
+              return { ...s, activeLanes: sLanes.length, ...(sLanes.length > 0 ? { lanes: sLanes } : {}) };
+            })
+          : undefined;
+        const primaryLanes = deviceLanes.get(d.connKey || d.id)?.list() || [];
+        const allLanes = sessions && sessions.length > 0
+          ? sessions.flatMap((s) => s.lanes || [])
+          : primaryLanes;
+        return {
+          ...d,
+          ...(sessions ? { sessions } : {}),
+          activeLanes: allLanes.length,
+          ...(allLanes.length > 0 ? { lanes: allLanes } : {})
+        };
+      });
       const { target: eff, autoFallback } = resolveEffectiveTargetDevice(devices);
       const mcpSessionId = String(headers?.["mcp-session-id"] || "").trim();
       const mcpSessionTarget = mcpSessionId && adapter.getSessionTarget ? adapter.getSessionTarget(mcpSessionId) : "";
       const onlineSessions = devices.reduce((sum, d) => sum + (Array.isArray(d.sessions) ? d.sessions.length : (d.online ? 1 : 0)), 0);
+      const activeLanes = devices.reduce((sum, d) => sum + (Number(d.activeLanes) || 0), 0);
       audit({ status: 200, ok: true });
       return okJson(jsonRpcPayload(rpc.id, {
         ...(adapter.hubMode ? { hubMode: adapter.hubMode } : {}),
         workerVersion: hubMeta.version,
         onlineCount: devices.filter((d) => d.online).length,
         onlineSessions,
+        activeLanes,
         selectedDeviceId: devices.find((d) => d.selected)?.id || null,
         ...(mcpSessionTarget ? { mcpSessionTarget } : {}),
         effectiveTargetDeviceId: eff?.online ? eff.id : null,
@@ -881,7 +1073,21 @@ export function createMcpHubCore(adapter) {
     }
 
     const allowStream = isE2ee || mcpMethod === "tools/call";
-    const res = await adapter.forwardToDevice(targetDevice, { method, headers, body: forwardedBody, mcpMethod, signal, allowStream });
+    const laneKey = targetDevice.connKey || targetDevice.id;
+    const laneReg = getDeviceLaneRegistry(laneKey);
+    const { lane: assignedLane } = laneReg.acquire({
+      key: mcpSessionId,
+      preferredLaneId: String(headers?.["x-pcc-lane"] || "").trim(),
+      tool: mcpName || mcpMethod,
+      cwd: typeof callArgs?.cwd === "string" ? callArgs.cwd : ""
+    });
+    const forwardedHeaders = { ...headers, "x-pcc-lane": assignedLane.id };
+    let res;
+    try {
+      res = await adapter.forwardToDevice(targetDevice, { method, headers: forwardedHeaders, body: forwardedBody, mcpMethod, signal, allowStream });
+    } finally {
+      laneReg.release(assignedLane.id, { tool: mcpName || mcpMethod });
+    }
     const outHeaders = { "cache-control": "no-store" };
     for (const k of ["content-type", "mcp-session-id", "mcp-protocol-version", "x-pcc-e2ee"]) if (res.headers?.[k]) outHeaders[k] = res.headers[k];
 

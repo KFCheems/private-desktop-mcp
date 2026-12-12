@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import worker, { DeviceHub, RELAY_META_TOOLS } from "../worker/index.mjs";
-import { sendChunkedWsFrame, WS_CHUNK_SIZE, buildRelayInstructions, sanitizeContext } from "../core/mcp-hub.mjs";
+import { sendChunkedWsFrame, WS_CHUNK_SIZE, buildRelayInstructions, sanitizeContext, createLaneRegistry } from "../core/mcp-hub.mjs";
 import {
   E2EE_VERSION,
   E2EE_HEADER,
@@ -488,7 +488,7 @@ test("Ceiling 3: Zero-Knowledge E2EE (X25519+HKDF+AES-256-GCM) blind-relays ciph
     // /relay/status advertises v1.1.0 protocol 4 and all three ceilings
     const statusRes = await worker.fetch(new Request(`${base}/relay/status`), { HUB: { getByName: () => hub } });
     const statusJson = await statusRes.json();
-    assert.equal(statusJson.version, "1.3.0");
+    assert.equal(statusJson.version, "1.4.0");
     assert.equal(statusJson.protocol, 4);
     assert.ok(statusJson.features.includes("ws-streaming-chunks"));
     assert.ok(statusJson.features.includes("e2ee-blind-relay"));
@@ -1032,5 +1032,150 @@ test("v1.3.0: Same-session batch coalescing (N calls -> 1 WS frame), lean >16KiB
     engine.shutdown();
     restore();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v1.4.0: Single-PCC multi-lane auto-allocation, unified tagged console logs, per-lane turbo_job isolation & relay_list_devices lanes", async () => {
+  // 1. LaneRegistry: distinct Mcp-Session-Id -> distinct lanes; busy anonymous lane -> auto-allocate new lane
+  const reg = createLaneRegistry();
+  const a1 = reg.acquire({ key: "chat-session-alpha", tool: "turbo_search" });
+  assert.equal(a1.lane.id, "lane-1");
+  assert.equal(a1.allocated, true);
+  const b1 = reg.acquire({ key: "chat-session-beta", tool: "turbo_exec" });
+  assert.equal(b1.lane.id, "lane-2");
+  assert.equal(b1.allocated, true);
+  reg.release(a1.lane.id);
+  const a2 = reg.acquire({ key: "chat-session-alpha", tool: "turbo_read_files" });
+  assert.equal(a2.lane.id, "lane-1");
+  assert.equal(a2.allocated, false);
+  reg.release(a2.lane.id);
+  reg.release(b1.lane.id);
+
+  // Anonymous concurrent overlap: busy lane-3 -> auto-allocates lane-4; once idle, reuses lane-3
+  const anon1 = reg.acquire({ tool: "turbo_sysinfo" });
+  assert.equal(anon1.lane.id, "lane-3");
+  const anon2 = reg.acquire({ tool: "turbo_sysinfo" });
+  assert.equal(anon2.lane.id, "lane-4");
+  reg.release(anon1.lane.id);
+  reg.release(anon2.lane.id);
+  const anon3 = reg.acquire({ tool: "turbo_sysinfo" });
+  assert.equal(anon3.lane.id, "lane-3");
+  reg.release(anon3.lane.id);
+
+  // 2. End-to-end Hub -> Single WS -> LocalBridge -> TurboEngine with 2 cloud chats
+  const { hub, restore } = createHubEnv();
+  const base = "https://private-desktop-device-relay.ljx2043979076.workers.dev";
+  const engine = createTurboEngine({ policy: createPolicy({ dlp: false }) });
+  const logs = [];
+  const bridge = createLocalBridge({
+    localBaseUrl: "http://127.0.0.1:1/mcp",
+    policy: createPolicy({ dlp: false }),
+    isGatewayHealthy: () => false,
+    turboEngine: engine,
+    log: (_lvl, msg) => logs.push(msg)
+  });
+
+  try {
+    const seenLaneHeaders = [];
+    const dev = await pairAndConnect(hub, "SinglePccHost", async (raw, ws) => {
+      const m = JSON.parse(raw);
+      if (m.kind === "request") {
+        seenLaneHeaders.push(m.headers?.["x-pcc-lane"] || "");
+        const res = await bridge.forwardRequest({ id: m.id, method: m.method, headers: m.headers || {}, body: m.body || "" });
+        hub.webSocketMessage(ws, JSON.stringify({ kind: "response", id: m.id, status: res.status, headers: res.headers, body: res.body }));
+      }
+    });
+    assert.ok(dev);
+
+    // Chat A starts a background job on lane-1
+    const chatAExec = await hub.fetch(new Request(`${base}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "mcp-session-id": "cloud-chat-AAAAAA" },
+      body: JSON.stringify({
+        jsonrpc: "2.0", id: 101, method: "tools/call",
+        params: { name: "turbo_exec", arguments: { command: "sleep 3", background: true } }
+      })
+    }));
+    const chatAExecJson = await chatAExec.json();
+    const jobAId = chatAExecJson.result.structuredContent.jobId;
+    assert.ok(jobAId);
+
+    // Chat B runs turbo_job(list) on lane-2 -> should NOT see Chat A's job unless all_lanes=true
+    const chatBList = await hub.fetch(new Request(`${base}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "mcp-session-id": "cloud-chat-BBBBBB" },
+      body: JSON.stringify({
+        jsonrpc: "2.0", id: 102, method: "tools/call",
+        params: { name: "turbo_job", arguments: { action: "list" } }
+      })
+    }));
+    const chatBListJson = await chatBList.json();
+    assert.equal(chatBListJson.result.structuredContent.laneId, "lane-2");
+    assert.equal(chatBListJson.result.structuredContent.count, 0);
+    assert.equal(chatBListJson.result.structuredContent.totalActiveJobs, 1);
+
+    // Chat B with all_lanes=true sees Chat A's job
+    const chatBAll = await hub.fetch(new Request(`${base}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "mcp-session-id": "cloud-chat-BBBBBB" },
+      body: JSON.stringify({
+        jsonrpc: "2.0", id: 103, method: "tools/call",
+        params: { name: "turbo_job", arguments: { action: "list", all_lanes: true } }
+      })
+    }));
+    const chatBAllJson = await chatBAll.json();
+    assert.equal(chatBAllJson.result.structuredContent.count, 1);
+    assert.equal(chatBAllJson.result.structuredContent.jobs[0].laneId, "lane-1");
+
+    // Chat A lists its own lane -> sees jobAId
+    const chatAList = await hub.fetch(new Request(`${base}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "mcp-session-id": "cloud-chat-AAAAAA" },
+      body: JSON.stringify({
+        jsonrpc: "2.0", id: 104, method: "tools/call",
+        params: { name: "turbo_job", arguments: { action: "list" } }
+      })
+    }));
+    const chatAListJson = await chatAList.json();
+    assert.equal(chatAListJson.result.structuredContent.laneId, "lane-1");
+    assert.equal(chatAListJson.result.structuredContent.count, 1);
+
+    // Kill jobAId cleanly
+    await hub.fetch(new Request(`${base}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "mcp-session-id": "cloud-chat-AAAAAA" },
+      body: JSON.stringify({
+        jsonrpc: "2.0", id: 105, method: "tools/call",
+        params: { name: "turbo_job", arguments: { action: "kill", job_id: jobAId } }
+      })
+    }));
+
+    // Verify cloud passed x-pcc-lane matching lane-1 and lane-2
+    assert.deepEqual(seenLaneHeaders, ["lane-1", "lane-2", "lane-2", "lane-1", "lane-1"]);
+    // Verify unified console logs contain [lane-1] and [lane-2] tags and auto-allocation notice
+    assert.ok(logs.some((l) => l.includes("[lane-1]")));
+    assert.ok(logs.some((l) => l.includes("[lane-2]")));
+    assert.ok(logs.some((l) => l.includes("Auto-allocated concurrent lane")));
+
+    // Verify relay_list_devices exposes activeLanes & lanes
+    const listRes = await hub.fetch(new Request(`${base}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0", id: 106, method: "tools/call",
+        params: { name: "relay_list_devices", arguments: {} }
+      })
+    }));
+    const listJson = await listRes.json();
+    const sc = listJson.result.structuredContent;
+    assert.equal(sc.activeLanes, 2);
+    const singleDev = sc.devices.find((d) => d.name === "SinglePccHost");
+    assert.equal(singleDev.activeLanes, 2);
+    assert.deepEqual(singleDev.lanes.map((l) => l.laneId), ["lane-1", "lane-2"]);
+    assert.equal(singleDev.lanes[0].chatSession, "chat-AAAAAA");
+    assert.equal(singleDev.lanes[1].chatSession, "chat-BBBBBB");
+  } finally {
+    engine.shutdown();
+    restore();
   }
 });

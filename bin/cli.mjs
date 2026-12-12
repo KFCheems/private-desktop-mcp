@@ -244,7 +244,7 @@ if (isDaemonCommand) {
   let targetWorkspace = "";
   if (opts.workspaceDir) {
     targetWorkspace = path.resolve(opts.workspaceDir.replace(/^~(?=$|[\\/])/, os.homedir()));
-  } else if (opts.newWorkspace || (!opts.keepCwd && policy.allowDirs.length === 0 && isGenericLaunchDir(process.cwd()))) {
+  } else if (opts.newWorkspace) {
     targetWorkspace = path.join(autoWorkspacesRoot, `ws-${opts.sessionId}`);
     autoWorkspaceCreated = true;
     autoWorkspacePath = targetWorkspace;

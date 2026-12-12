@@ -73,7 +73,7 @@ export const TURBO_TOOLS = [
   }, ["command"], EXEC_ANN),
   toolDef("turbo_job", "Manage background jobs started by turbo_exec: list, wait for completion, read output, send stdin input, or kill.", {
     action: { type: "string", enum: ["list", "wait", "output", "input", "kill"], description: "Job action" },
-    job_id: S("Target job ID (wait, output, input, kill)"), wait_ms: I("Max ms to wait (default 20000)", 100, 50000), input: S("Stdin text for 'input' action"), offset: I("Character offset into stdout/stderr", 0)
+    job_id: S("Target job ID (wait, output, input, kill)"), wait_ms: I("Max ms to wait (default 20000)", 100, 50000), input: S("Stdin text for 'input' action"), offset: I("Character offset into stdout/stderr", 0), all_lanes: B("For list: include background jobs across all concurrent lanes (default false, scoped to current lane)")
   }, ["action"], WR),
   toolDef("turbo_sysinfo", "Instant sub-millisecond machine telemetry snapshot: OS, CPU cores/load, RAM, uptime, cwd, network/Tailscale IPs, workspace index stats, optional disk and GPU stats (NVIDIA, AMD ROCm, Linux DRM AMD/Intel).", {
     include_disk: B("Include disk usage summary (default true)"), include_gpu: B("Probe GPU telemetry via nvidia-smi, rocm-smi, or Linux /sys/class/drm (default false)")
@@ -522,7 +522,7 @@ export function createTurboEngine({
     ...(res.stderr ? ["--- stderr ---\n" + res.stderr.trimEnd()] : [])
   ].join("\n");
 
-  async function runShellExecWithPromotion({ command, cwd, yieldAfterMs = defaultYieldAfterMs, timeoutMs = 600000, background = false, maxOutputBytes = 262144, env, signal, onChunk = null }) {
+  async function runShellExecWithPromotion({ command, cwd, yieldAfterMs = defaultYieldAfterMs, timeoutMs = 600000, background = false, maxOutputBytes = 262144, env, signal, onChunk = null, laneId = "" }) {
     pruneOldJobs();
     const activeCount = [...jobs.values()].filter((j) => j.status === "running").length;
     if (activeCount >= MAX_ACTIVE_JOBS) {
@@ -541,7 +541,7 @@ export function createTurboEngine({
 
     const jobId = `job_${crypto.randomBytes(4).toString("hex")}`;
     const job = {
-      id: jobId, command: command.slice(0, 240), cwd: resolvedCwd, pid: child.pid || null, child,
+      id: jobId, laneId: String(laneId || ""), command: command.slice(0, 240), cwd: resolvedCwd, pid: child.pid || null, child,
       status: "running", exitCode: null, signal: null, stdout: "", stderr: "", truncated: false,
       timedOut: false, aborted: false, startedAt: started, finishedAt: null, hardTimer: null, waiters: new Set()
     };
@@ -587,7 +587,7 @@ export function createTurboEngine({
     return { ok: job.exitCode === 0 && !job.timedOut && !job.aborted, status: job.status, exitCode: job.exitCode, signal: job.signal, stdout: job.stdout, stderr: job.stderr, truncated: job.truncated, timedOut: job.timedOut, aborted: job.aborted, durationMs: Date.now() - started };
   }
 
-  async function executeTool(name, args = {}, { signal = null, onChunk = null } = {}) {
+  async function executeTool(name, args = {}, { signal = null, onChunk = null, laneId = "" } = {}) {
     const started = Date.now();
     try {
       if (name === "turbo_read_files") {
@@ -830,7 +830,7 @@ export function createTurboEngine({
           timeoutMs: Math.min(3600000, Math.max(100, Number(args.timeout_ms) || 600000)),
           background: Boolean(args.background),
           maxOutputBytes: Math.min(2 * 1024 * 1024, Math.max(1024, Number(args.max_output_bytes) || 256 * 1024)),
-          env: args.env, signal, onChunk
+          env: args.env, signal, onChunk, laneId
         });
         return formatToolResult(res, !res.ok, formatExecCompactText(res));
       }
@@ -839,8 +839,21 @@ export function createTurboEngine({
         pruneOldJobs();
         const action = String(args.action || "").trim();
         if (action === "list") {
-          const list = [...jobs.values()].map((j) => ({ jobId: j.id, status: j.status, pid: j.pid, exitCode: j.exitCode, command: j.command, cwd: j.cwd, elapsedMs: (j.finishedAt || Date.now()) - j.startedAt, stdoutBytes: j.stdout.length, stderrBytes: j.stderr.length }));
-          return formatToolResult({ count: list.length, jobs: list });
+          const allJobs = [...jobs.values()];
+          const filtered = laneId && !args.all_lanes
+            ? allJobs.filter((j) => !j.laneId || j.laneId === laneId)
+            : allJobs;
+          const list = filtered.map((j) => ({
+            jobId: j.id, ...(j.laneId ? { laneId: j.laneId } : {}), status: j.status, pid: j.pid, exitCode: j.exitCode,
+            command: j.command, cwd: j.cwd, elapsedMs: (j.finishedAt || Date.now()) - j.startedAt,
+            stdoutBytes: j.stdout.length, stderrBytes: j.stderr.length
+          }));
+          return formatToolResult({
+            ...(laneId ? { laneId } : {}),
+            count: list.length,
+            totalActiveJobs: allJobs.filter((j) => j.status === "running").length,
+            jobs: list
+          });
         }
         const jobId = String(args.job_id || "").trim();
         const job = jobs.get(jobId);
@@ -889,6 +902,7 @@ export function createTurboEngine({
           cwd: defaultWorkDir(), nodeVersion: process.version, cpuCount: os.cpus().length, loadAvg: os.loadavg(),
           memoryMB: { total: Math.round(os.totalmem() / 1048576), free: Math.round(os.freemem() / 1048576), used: Math.round((os.totalmem() - os.freemem()) / 1048576) },
           uptimeSec: Math.round(os.uptime()), activeJobs: [...jobs.values()].filter((j) => j.status === "running").length,
+          ...(laneId ? { laneId } : {}),
           ripgrepAvailable: hasRipgrep(), network: nets
         };
         if (args.include_disk !== false && platform !== "win32") {
@@ -1029,7 +1043,7 @@ export function createTurboEngine({
           }
           try {
             if (canHandleTool(subTool, subArgs)) {
-              const res = await executeTool(subTool, subArgs, { signal });
+              const res = await executeTool(subTool, subArgs, { signal, laneId });
               const txt = res.content?.[0]?.text || "";
               for (const blk of res.content || []) {
                 if (blk?.type === "image" && blk.data && blk.mimeType) forwardedImages.push(blk);
