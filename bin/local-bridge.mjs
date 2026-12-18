@@ -272,12 +272,21 @@ export function createLocalBridge({
     if (!gwReady && turboEngine && parsedRpc) {
       const m = parsedRpc.method;
       if (m === "initialize" || m === "server/discover") {
-        const reqVer = parsedRpc.params?.protocolVersion;
+        const reqVer = parsedRpc.params?.protocolVersion || headerVal(incomingHeaders, "mcp-protocol-version");
         const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(reqVer) ? reqVer : SUPPORTED_PROTOCOL_VERSIONS[0];
         return wrapE2ee(finalizeTurboRpcObject({
           ...common,
           headers: { "content-type": "application/json", "mcp-protocol-version": protocolVersion },
-          rpcObj: { jsonrpc: "2.0", id: parsedRpc.id ?? null, result: { protocolVersion, capabilities: { tools: { listChanged: true }, resources: {}, prompts: {} }, serverInfo: { name: "private-desktop-mcp-turbo", version } } }
+          rpcObj: {
+            jsonrpc: "2.0",
+            id: parsedRpc.id ?? null,
+            result: {
+              protocolVersion,
+              ...(m === "server/discover" ? { supportedProtocolVersions: SUPPORTED_PROTOCOL_VERSIONS } : {}),
+              capabilities: { tools: { listChanged: true }, resources: {}, prompts: {}, extensions: { tasks: { list: true, get: true, result: true, cancel: true } } },
+              serverInfo: { name: "private-desktop-mcp-turbo", version }
+            }
+          }
         }));
       }
       if (m === "notifications/initialized") {

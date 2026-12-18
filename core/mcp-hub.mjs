@@ -1,8 +1,27 @@
 export const HUB_PROTOCOL_VERSION = 4;
-export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
-export const DEFAULT_HUB_VERSION = "1.4.0";
+export const SUPPORTED_PROTOCOL_VERSIONS = ["2026-07-28", "2025-06-18", "2025-03-26", "2024-11-05"];
+export const DEFAULT_HUB_VERSION = "1.5.0";
 export const WS_CHUNK_SIZE = 256 * 1024;
 const MAX_REASSEMBLED_BYTES = 16 * 1024 * 1024;
+
+export const LIST_CACHE_HINTS = {
+  "tools/list": { ttlMs: 30000, cacheScope: "private" },
+  "resources/list": { ttlMs: 60000, cacheScope: "public" },
+  "prompts/list": { ttlMs: 60000, cacheScope: "public" },
+  "resources/read:relay://devices": { ttlMs: 5000, cacheScope: "private" },
+  "resources/read:relay://status": { ttlMs: 5000, cacheScope: "private" },
+  "resources/read:relay://audit": { ttlMs: 2000, cacheScope: "private" }
+};
+
+export function computeWeakEtag(text) {
+  const s = String(text ?? "");
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return `W/"${h.toString(16).padStart(8, "0")}-${s.length.toString(16)}"`;
+}
 
 export const READONLY_UPSTREAM_TOOLS = new Set([
   "read_file", "read_multiple_files", "list_directory", "get_file_info",
@@ -240,31 +259,46 @@ export function injectMetaToolsIntoBody(bodyText, contentType = "") {
       return Object.hasOwn(props, "_device") ? tool : { ...tool, inputSchema: { ...schema, type: schema.type || "object", properties: { ...props, _device: DEVICE_PARAM_SCHEMA } } };
     });
     const existing = new Set(augmented.map((t) => t?.name));
-    return { ...obj, result: { ...obj.result, tools: [...augmented, ...RELAY_META_TOOLS.filter((t) => !existing.has(t.name))] } };
+    return { ...obj, result: { ...obj.result, tools: [...augmented, ...RELAY_META_TOOLS.filter((t) => !existing.has(t.name))], ...LIST_CACHE_HINTS["tools/list"] } };
   });
 }
 
-export function enrichInitializeBody(bodyText, contentType = "", devices = [], meta = {}) {
+export function enrichInitializeBody(bodyText, contentType = "", devices = [], meta = {}, isDiscover = false) {
   const relayNote = buildRelayInstructions(devices, meta);
   return transformRpcJsonOrSse(bodyText, contentType, (obj) => {
     if (!obj?.result || typeof obj.result !== "object") return null;
     const prev = typeof obj.result.instructions === "string" ? obj.result.instructions.trim() : "";
     const cap = obj.result.capabilities && typeof obj.result.capabilities === "object" ? obj.result.capabilities : {};
-    return { ...obj, result: { ...obj.result, capabilities: { ...cap, tools: cap.tools || {}, resources: cap.resources || {}, prompts: cap.prompts || {} }, instructions: prev ? `${relayNote}\n\n${prev}` : relayNote } };
+    const exts = cap.extensions && typeof cap.extensions === "object" ? cap.extensions : {};
+    return {
+      ...obj,
+      result: {
+        ...obj.result,
+        ...(isDiscover ? { supportedProtocolVersions: SUPPORTED_PROTOCOL_VERSIONS } : {}),
+        capabilities: {
+          ...cap,
+          tools: cap.tools || {},
+          resources: cap.resources || {},
+          prompts: cap.prompts || {},
+          extensions: { ...exts, tasks: { list: true, get: true, result: true, cancel: true } }
+        },
+        instructions: prev ? `${relayNote}\n\n${prev}` : relayNote
+      }
+    };
   });
 }
 
 export const injectRelayResourcesIntoBody = (bodyText, ct = "") =>
   transformRpcJsonOrSse(bodyText, ct, (obj) =>
     Array.isArray(obj?.result?.resources)
-      ? { ...obj, result: { ...obj.result, resources: [...RELAY_RESOURCES, ...obj.result.resources.filter((r) => r && !RELAY_RESOURCES.some((rr) => rr.uri === r.uri))] } }
+      ? { ...obj, result: { ...obj.result, resources: [...RELAY_RESOURCES, ...obj.result.resources.filter((r) => r && !RELAY_RESOURCES.some((rr) => rr.uri === r.uri))], ...LIST_CACHE_HINTS["resources/list"] } }
       : null
   );
 
 export const injectRelayPromptsIntoBody = (bodyText, ct = "") =>
   transformRpcJsonOrSse(bodyText, ct, (obj) =>
     Array.isArray(obj?.result?.prompts)
-      ? { ...obj, result: { ...obj.result, prompts: [...RELAY_PROMPTS, ...obj.result.prompts.filter((p) => p && !RELAY_PROMPT_NAMES.has(p.name))] } }
+      ? { ...obj, result: { ...obj.result, prompts: [...RELAY_PROMPTS, ...obj.result.prompts.filter((p) => p && !RELAY_PROMPT_NAMES.has(p.name))], ...LIST_CACHE_HINTS["prompts/list"] } }
       : null
   );
 
@@ -342,14 +376,21 @@ export function resolveDeviceFromList(devices = [], query = "") {
   return { error: `Unknown device or session "${q}"`, status: 404 };
 }
 
-export function buildEdgeInitializePayload(rpc, devices = [], { serverName = "private-desktop-mcp-relay", version = DEFAULT_HUB_VERSION, hubLabel = "Private Desktop MCP Relay", extraHint = "" } = {}) {
-  const reqVer = rpc?.params?.protocolVersion;
+export function buildEdgeInitializePayload(rpc, devices = [], { serverName = "private-desktop-mcp-relay", version = DEFAULT_HUB_VERSION, hubLabel = "Private Desktop MCP Relay", extraHint = "", headerProtocolVersion = "" } = {}) {
+  const reqVer = rpc?.params?.protocolVersion || headerProtocolVersion;
+  const isDiscover = rpc?.method === "server/discover";
   return {
     jsonrpc: "2.0",
     id: rpc?.id ?? null,
     result: {
       protocolVersion: SUPPORTED_PROTOCOL_VERSIONS.includes(reqVer) ? reqVer : SUPPORTED_PROTOCOL_VERSIONS[0],
-      capabilities: { tools: { listChanged: false }, resources: {}, prompts: {} },
+      ...(isDiscover ? { supportedProtocolVersions: SUPPORTED_PROTOCOL_VERSIONS } : {}),
+      capabilities: {
+        tools: { listChanged: false },
+        resources: {},
+        prompts: {},
+        extensions: { tasks: { list: true, get: true, result: true, cancel: true } }
+      },
       serverInfo: { name: serverName, version },
       instructions: buildRelayInstructions(devices, { version, hubLabel, extraHint })
     }
@@ -999,7 +1040,9 @@ export function createMcpHubCore(adapter) {
         : uri === "relay://audit" ? (() => { const entries = adapter.listAudit(30); return { count: entries.length, entries }; })() : null;
       if (payload) {
         adapter.recordAudit({ actor, mcpMethod: "resources/read", mcpName: uri, status: 200, durationMs: Date.now() - started, ok: true });
-        return okJson({ jsonrpc: "2.0", id: rpc?.id ?? null, result: { contents: [{ uri, mimeType: "application/json", text: JSON.stringify(payload, null, 2) }] } });
+        const cacheHint = LIST_CACHE_HINTS[`resources/read:${uri}`] || { ttlMs: 5000, cacheScope: "private" };
+        const bodyStr = JSON.stringify({ jsonrpc: "2.0", id: rpc?.id ?? null, result: { contents: [{ uri, mimeType: "application/json", text: JSON.stringify(payload, null, 2) }], ...cacheHint } });
+        return { status: 200, headers: { "content-type": "application/json", "cache-control": "no-store", etag: computeWeakEtag(bodyStr) }, body: bodyStr };
       }
     }
     if (mcpMethod === "prompts/get" && RELAY_PROMPT_NAMES.has(String(rpc?.params?.name || ""))) {
@@ -1017,6 +1060,8 @@ export function createMcpHubCore(adapter) {
       const cleanedArgs = { ...rpc.params.arguments };
       delete cleanedArgs._device;
       forwardedBody = JSON.stringify({ ...rpc, params: { ...rpc.params, arguments: cleanedArgs } });
+    } else if (!forcedId && mcpMethod.startsWith("tasks/") && typeof rpc?.params?._device === "string") {
+      targetQuery = rpc.params._device.trim();
     }
 
     let targetDevice = null;
@@ -1042,11 +1087,23 @@ export function createMcpHubCore(adapter) {
     }
 
     if (!targetDevice || !targetDevice.online) {
-      if (mcpMethod === "initialize" || mcpMethod === "server/discover") { adapter.recordAudit({ actor, mcpMethod, mcpName, status: 200, durationMs: Date.now() - started, ok: true }); return okJson(buildEdgeInitializePayload(rpc, devices, hubMeta)); }
+      if (mcpMethod === "initialize" || mcpMethod === "server/discover") {
+        adapter.recordAudit({ actor, mcpMethod, mcpName, status: 200, durationMs: Date.now() - started, ok: true });
+        const initObj = buildEdgeInitializePayload(rpc, devices, { ...hubMeta, headerProtocolVersion: headers["mcp-protocol-version"] || "" });
+        return { status: 200, headers: { "content-type": "application/json", "cache-control": "no-store", "mcp-protocol-version": initObj.result.protocolVersion }, body: JSON.stringify(initObj) };
+      }
       if (mcpMethod === "notifications/initialized") { adapter.recordAudit({ actor, mcpMethod, mcpName: "", status: 202, durationMs: Date.now() - started, ok: true }); return { status: 202, headers: { "cache-control": "no-store" }, body: "" }; }
       if (mcpMethod === "ping") return okJson({ jsonrpc: "2.0", id: rpc?.id ?? null, result: {} });
-      const fallbackLists = { "tools/list": { tools: RELAY_META_TOOLS }, "resources/list": { resources: RELAY_RESOURCES }, "prompts/list": { prompts: RELAY_PROMPTS } };
-      if (fallbackLists[mcpMethod]) { adapter.recordAudit({ actor, mcpMethod, mcpName, status: 200, durationMs: Date.now() - started, ok: true }); return okJson({ jsonrpc: "2.0", id: rpc?.id ?? null, result: fallbackLists[mcpMethod] }); }
+      const fallbackLists = {
+        "tools/list": { tools: RELAY_META_TOOLS, ...LIST_CACHE_HINTS["tools/list"] },
+        "resources/list": { resources: RELAY_RESOURCES, ...LIST_CACHE_HINTS["resources/list"] },
+        "prompts/list": { prompts: RELAY_PROMPTS, ...LIST_CACHE_HINTS["prompts/list"] }
+      };
+      if (fallbackLists[mcpMethod]) {
+        adapter.recordAudit({ actor, mcpMethod, mcpName, status: 200, durationMs: Date.now() - started, ok: true });
+        const bodyStr = JSON.stringify({ jsonrpc: "2.0", id: rpc?.id ?? null, result: fallbackLists[mcpMethod] });
+        return { status: 200, headers: { "content-type": "application/json", "cache-control": "no-store", etag: computeWeakEtag(bodyStr) }, body: bodyStr };
+      }
     }
 
     if (targetDevice && !targetDevice.online) { adapter.recordAudit({ actor, deviceId: targetDevice.id, deviceName: targetDevice.name, mcpMethod, mcpName, status: 503, durationMs: Date.now() - started, ok: false, error: "Selected device offline" }); return selfHeal(rpc, devices, "SELECTED_DEVICE_OFFLINE", adapter.offlineMessage(targetDevice), 503); }
@@ -1062,13 +1119,103 @@ export function createMcpHubCore(adapter) {
       return okJson(jsonRpcPayload(rpc?.id ?? null, adapter.readOnlyBlockMessage(targetDevice), true));
     }
 
+    if (mcpMethod === "tasks/list" || mcpMethod === "tasks/get" || mcpMethod === "tasks/result" || mcpMethod === "tasks/cancel") {
+      const taskParams = rpc?.params && typeof rpc.params === "object" ? rpc.params : {};
+      const taskId = typeof taskParams.taskId === "string" ? taskParams.taskId.trim() : "";
+      if (mcpMethod !== "tasks/list" && !taskId) {
+        return okJson({ jsonrpc: "2.0", id: rpc?.id ?? null, error: { code: -32602, message: `${mcpMethod} requires params.taskId` } });
+      }
+      if (mcpMethod === "tasks/cancel" && targetDevice.readOnly) {
+        adapter.recordAudit({ actor, deviceId: targetDevice.id, deviceName: targetDevice.name, mcpMethod, mcpName: taskId, status: 403, durationMs: Date.now() - started, ok: false, error: "Device read-only lock" });
+        return okJson({ jsonrpc: "2.0", id: rpc?.id ?? null, error: { code: -32003, message: adapter.readOnlyBlockMessage(targetDevice) } });
+      }
+      const mapJobStatus = (st, exitCode) => {
+        if (st === "running") return "working";
+        if (st === "killed") return "cancelled";
+        if (st === "exited" && exitCode === 0) return "completed";
+        return "failed";
+      };
+      const jobArgs = mcpMethod === "tasks/list"
+        ? { action: "list", all_lanes: true }
+        : mcpMethod === "tasks/get"
+          ? { action: "output", job_id: taskId }
+          : mcpMethod === "tasks/result"
+            ? { action: "wait", job_id: taskId, ...(Number.isFinite(Number(taskParams.waitMs)) ? { wait_ms: Number(taskParams.waitMs) } : {}) }
+            : { action: "kill", job_id: taskId };
+      const laneKey = targetDevice.connKey || targetDevice.id;
+      const laneReg = getDeviceLaneRegistry(laneKey);
+      const { lane: assignedLane } = laneReg.acquire({ key: mcpSessionId, preferredLaneId: String(headers?.["x-pcc-lane"] || "").trim(), tool: mcpMethod });
+      let jobRes;
+      try {
+        jobRes = await adapter.forwardToDevice(targetDevice, {
+          method: "POST",
+          headers: { ...headers, "content-type": "application/json", accept: "application/json", "mcp-method": "tools/call", "mcp-name": "turbo_job", "x-pcc-lane": assignedLane.id },
+          body: JSON.stringify({ jsonrpc: "2.0", id: rpc?.id ?? `task-${crypto.randomUUID()}`, method: "tools/call", params: { name: "turbo_job", arguments: jobArgs } }),
+          mcpMethod: "tools/call",
+          signal,
+          allowStream: false
+        });
+      } finally {
+        laneReg.release(assignedLane.id, { tool: mcpMethod });
+      }
+      let parsed = null;
+      try { parsed = JSON.parse(jobRes?.body || "{}"); } catch {}
+      const sc = parsed?.result?.structuredContent || {};
+      const isErr = (jobRes?.status || 500) >= 400 || Boolean(parsed?.error) || Boolean(parsed?.result?.isError && sc.error);
+      if (isErr && sc.error) {
+        adapter.recordAudit({ actor, deviceId: targetDevice.id, deviceName: targetDevice.name, mcpMethod, mcpName: taskId, status: 404, durationMs: Date.now() - started, ok: false, error: String(sc.error) });
+        return okJson({ jsonrpc: "2.0", id: rpc?.id ?? null, error: { code: -32602, message: String(sc.error) } });
+      }
+      adapter.recordAudit({ actor, deviceId: targetDevice.id, deviceName: targetDevice.name, mcpMethod, mcpName: taskId, status: 200, durationMs: Date.now() - started, ok: true });
+      if (mcpMethod === "tasks/list") {
+        const tasks = (Array.isArray(sc.jobs) ? sc.jobs : []).map((j) => ({
+          taskId: j.jobId,
+          status: mapJobStatus(j.status, j.exitCode),
+          statusMessage: j.command ? `${j.status}: ${String(j.command).slice(0, 120)}` : String(j.status || "working"),
+          pollInterval: 2000,
+          meta: { pid: j.pid, exitCode: j.exitCode, elapsedMs: j.elapsedMs, cwd: j.cwd, ...(j.laneId ? { laneId: j.laneId } : {}) }
+        }));
+        const bodyStr = JSON.stringify({ jsonrpc: "2.0", id: rpc?.id ?? null, result: { tasks, ttlMs: 2000, cacheScope: "private" } });
+        return { status: 200, headers: { "content-type": "application/json", "cache-control": "no-store", etag: computeWeakEtag(bodyStr) }, body: bodyStr };
+      }
+      if (mcpMethod === "tasks/get") {
+        const status = mapJobStatus(sc.status, sc.exitCode);
+        return okJson({
+          jsonrpc: "2.0",
+          id: rpc?.id ?? null,
+          result: {
+            taskId,
+            status,
+            statusMessage: status === "working" ? `Running (pid ${sc.pid ?? "?"})` : `Finished (${sc.status}, exit=${sc.exitCode ?? "?"})`,
+            ...(status === "working" ? { pollInterval: 2000 } : {}),
+            meta: { pid: sc.pid, exitCode: sc.exitCode, durationMs: sc.durationMs, stdoutLength: sc.stdoutLength, stderrLength: sc.stderrLength }
+          }
+        });
+      }
+      if (mcpMethod === "tasks/cancel") {
+        return okJson({ jsonrpc: "2.0", id: rpc?.id ?? null, result: { taskId, status: "cancelled", statusMessage: "Cancelled via turbo_job kill" } });
+      }
+      const status = mapJobStatus(sc.status, sc.exitCode);
+      return okJson({
+        jsonrpc: "2.0",
+        id: rpc?.id ?? null,
+        result: {
+          taskId,
+          status,
+          content: parsed?.result?.content || [{ type: "text", text: JSON.stringify(sc) }],
+          structuredContent: sc,
+          isError: status === "failed"
+        }
+      });
+    }
+
     if (mcpMethod === "tools/list" && headers["x-no-cache"] !== "1" && adapter.getCachedManifest) {
       const cachedTools = await adapter.getCachedManifest(targetDevice.connKey || targetDevice.id, targetDevice.id);
       if (Array.isArray(cachedTools)) {
         const filtered = targetDevice.readOnly ? cachedTools.filter((t) => READONLY_UPSTREAM_TOOLS.has(t?.name)) : cachedTools;
         const merged = injectMetaToolsIntoBody(JSON.stringify({ jsonrpc: "2.0", id: rpc?.id ?? null, result: { tools: filtered } }), "application/json");
         adapter.recordAudit({ actor, deviceId: targetDevice.id, deviceName: targetDevice.name, mcpMethod, mcpName: "tools/list(cached)", status: 200, durationMs: Date.now() - started, ok: true });
-        return { status: 200, headers: { "content-type": "application/json", "cache-control": "no-store", [adapter.cacheHeaderName || "x-pcc-edge-cache"]: "HIT" }, body: merged };
+        return { status: 200, headers: { "content-type": "application/json", "cache-control": "no-store", etag: computeWeakEtag(merged), [adapter.cacheHeaderName || "x-pcc-edge-cache"]: "HIT" }, body: merged };
       }
     }
 
@@ -1103,9 +1250,16 @@ export function createMcpHubCore(adapter) {
       if (mcpMethod === "tools/list") {
         if (adapter.setCachedManifest) { try { const p = JSON.parse(responseBody); if (Array.isArray(p?.result?.tools)) await adapter.setCachedManifest(targetDevice.connKey || targetDevice.id, p.result.tools.slice(0, 250)); } catch {} }
         responseBody = injectMetaToolsIntoBody(responseBody, ct);
-      } else if (mcpMethod === "initialize" || mcpMethod === "server/discover") responseBody = enrichInitializeBody(responseBody, ct, devices, hubMeta);
-      else if (mcpMethod === "resources/list") responseBody = injectRelayResourcesIntoBody(responseBody, ct);
-      else if (mcpMethod === "prompts/list") responseBody = injectRelayPromptsIntoBody(responseBody, ct);
+        outHeaders.etag = computeWeakEtag(responseBody);
+      } else if (mcpMethod === "initialize" || mcpMethod === "server/discover") {
+        responseBody = enrichInitializeBody(responseBody, ct, devices, hubMeta, mcpMethod === "server/discover");
+      } else if (mcpMethod === "resources/list") {
+        responseBody = injectRelayResourcesIntoBody(responseBody, ct);
+        outHeaders.etag = computeWeakEtag(responseBody);
+      } else if (mcpMethod === "prompts/list") {
+        responseBody = injectRelayPromptsIntoBody(responseBody, ct);
+        outHeaders.etag = computeWeakEtag(responseBody);
+      }
     }
 
     const ok = res.status >= 200 && res.status < 400;

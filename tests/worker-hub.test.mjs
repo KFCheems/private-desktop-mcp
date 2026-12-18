@@ -950,3 +950,108 @@ test("DeviceHub preserves Turn-0 context and edge manifest cache across DO hiber
     restore();
   }
 });
+
+test("v1.5.0: MCP 2026-07-28 server/discover, SEP-2549 ttlMs/cacheScope + ETag & tasks/* extension bridged to turbo_job", async () => {
+  const { hub, restore } = createHubEnv();
+  const base = "https://private-desktop-device-relay.ljx2043979076.workers.dev";
+  try {
+    // 1. Offline server/discover advertises 2026-07-28, supportedProtocolVersions & tasks extension
+    const discRes = await hub.fetch(
+      new Request(`${base}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "mcp-protocol-version": "2026-07-28" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "server/discover" })
+      })
+    );
+    assert.equal(discRes.status, 200);
+    assert.equal(discRes.headers.get("mcp-protocol-version"), "2026-07-28");
+    const discBody = await discRes.json();
+    assert.equal(discBody.result.protocolVersion, "2026-07-28");
+    assert.ok(discBody.result.supportedProtocolVersions.includes("2026-07-28"));
+    assert.deepEqual(discBody.result.capabilities.extensions.tasks, { list: true, get: true, result: true, cancel: true });
+
+    // 2. Offline fallback tools/list & resources/read carry SEP-2549 ttlMs/cacheScope + weak ETag
+    const toolsFallbackRes = await hub.fetch(
+      new Request(`${base}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" })
+      })
+    );
+    assert.match(toolsFallbackRes.headers.get("etag") || "", /^W\/"[0-9a-f]{8}-[0-9a-f]+"$/);
+    const toolsFallbackBody = await toolsFallbackRes.json();
+    assert.equal(toolsFallbackBody.result.ttlMs, 30000);
+    assert.equal(toolsFallbackBody.result.cacheScope, "private");
+
+    const devRes = await hub.fetch(
+      new Request(`${base}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "resources/read", params: { uri: "relay://devices" } })
+      })
+    );
+    assert.match(devRes.headers.get("etag") || "", /^W\/"/);
+    const devBody = await devRes.json();
+    assert.equal(devBody.result.ttlMs, 5000);
+    assert.equal(devBody.result.cacheScope, "private");
+
+    // 3. Online device: tasks/list, tasks/get, tasks/result, tasks/cancel bridge to turbo_job
+    const dev = await pairAndConnect(hub, "Fedora-TaskBox", (raw, serverWs) => {
+      const frame = JSON.parse(raw);
+      if (frame.kind !== "request") return;
+      const rpc = JSON.parse(frame.body);
+      assert.equal(rpc.method, "tools/call");
+      assert.equal(rpc.params.name, "turbo_job");
+      const act = rpc.params.arguments.action;
+      let sc;
+      if (act === "list") {
+        sc = { count: 1, totalActiveJobs: 1, jobs: [{ jobId: "job-42", status: "running", pid: 9001, exitCode: null, command: "cargo build --release", cwd: "/repo", elapsedMs: 1200 }] };
+      } else if (act === "output") {
+        sc = { ok: true, jobId: "job-42", status: "running", pid: 9001, exitCode: null, stdout: "Compiling...", stderr: "", stdoutLength: 12, stderrLength: 0, durationMs: 1500 };
+      } else if (act === "wait") {
+        sc = { ok: true, jobId: "job-42", status: "exited", pid: 9001, exitCode: 0, stdout: "Finished release", stderr: "", stdoutLength: 16, stderrLength: 0, durationMs: 2400 };
+      } else if (act === "kill") {
+        sc = { ok: true, jobId: "job-42", status: "killed", pid: 9001 };
+      }
+      hub.webSocketMessage(serverWs, JSON.stringify({
+        kind: "response",
+        id: frame.id,
+        status: 200,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: JSON.stringify(sc) }], structuredContent: sc, isError: false } })
+      }));
+    });
+
+    const listRes = await hub.fetch(new Request(`${base}/mcp`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 10, method: "tasks/list" }) }));
+    const listBody = await listRes.json();
+    assert.equal(listBody.result.tasks.length, 1);
+    assert.equal(listBody.result.tasks[0].taskId, "job-42");
+    assert.equal(listBody.result.tasks[0].status, "working");
+    assert.equal(listBody.result.ttlMs, 2000);
+    assert.match(listRes.headers.get("etag") || "", /^W\/"/);
+
+    const getRes = await hub.fetch(new Request(`${base}/mcp`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 11, method: "tasks/get", params: { taskId: "job-42" } }) }));
+    const getBody = await getRes.json();
+    assert.equal(getBody.result.taskId, "job-42");
+    assert.equal(getBody.result.status, "working");
+    assert.equal(getBody.result.pollInterval, 2000);
+
+    const resultRes = await hub.fetch(new Request(`${base}/mcp`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 12, method: "tasks/result", params: { taskId: "job-42" } }) }));
+    const resultBody = await resultRes.json();
+    assert.equal(resultBody.result.status, "completed");
+    assert.equal(resultBody.result.structuredContent.exitCode, 0);
+    assert.equal(resultBody.result.isError, false);
+
+    const cancelRes = await hub.fetch(new Request(`${base}/mcp`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 13, method: "tasks/cancel", params: { taskId: "job-42" } }) }));
+    const cancelBody = await cancelRes.json();
+    assert.equal(cancelBody.result.status, "cancelled");
+
+    // Read-only lock must block tasks/cancel
+    await hub.fetch(new Request(`${base}/admin/readonly`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: `id=${encodeURIComponent(dev.creds.deviceId)}` }));
+    const blockedCancel = await hub.fetch(new Request(`${base}/mcp`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 14, method: "tasks/cancel", params: { taskId: "job-42" } }) }));
+    const blockedBody = await blockedCancel.json();
+    assert.equal(blockedBody.error.code, -32003);
+  } finally {
+    restore();
+  }
+});
