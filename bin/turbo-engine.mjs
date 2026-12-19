@@ -69,12 +69,21 @@ export const TURBO_TOOLS = [
     query: S("Symbol name or fragment (optional — omit to list top symbols)"), kind: S("Optional kind filter: function, class, interface, type, fn, struct, enum, trait, def, func, const"), path_prefix: S("Optional relative path prefix filter (e.g. 'bin/' or 'core/')"), max_results: I("Max symbols returned (default 50)", 1, 200)
   }, [], RO),
   toolDef("turbo_exec", "Direct shell execution with smart auto-async promotion: fast commands return in 1 round-trip; long builds/servers auto-promote to a background job_id (manage via turbo_job) so cloud requests NEVER time out.", {
-    command: S("Shell command to execute"), cwd: S("Working directory (defaults to allow-dir root or connector cwd)"), yield_after_ms: I("Auto-promote threshold ms (default 25000)", 100, 55000), timeout_ms: I("Hard wall-clock timeout ms (default 600000)", 100, 3600000), background: B("Immediately return a job_id without waiting"), max_output_bytes: I("Max capture per stream (default 262144)", 1024, 2097152), env: { type: "object", description: "Optional additional env vars" }
+    command: S("Shell command to execute"), cwd: S("Working directory (defaults to allow-dir root or connector cwd)"), yield_after_ms: I("Auto-promote threshold ms (default 25000)", 100, 55000), timeout_ms: I("Hard wall-clock timeout ms (default 600000)", 100, 3600000), background: B("Immediately return a job_id without waiting"), max_output_bytes: I("Max capture per stream (default 262144)", 1024, 2097152), webhook_url: S("Optional http(s) webhook URL to POST completion event JSON when a background/promoted job finishes"), env: { type: "object", description: "Optional additional env vars" }
   }, ["command"], EXEC_ANN),
-  toolDef("turbo_job", "Manage background jobs started by turbo_exec: list, wait for completion, read output, send stdin input, or kill.", {
-    action: { type: "string", enum: ["list", "wait", "output", "input", "kill"], description: "Job action" },
-    job_id: S("Target job ID (wait, output, input, kill)"), wait_ms: I("Max ms to wait (default 20000)", 100, 50000), input: S("Stdin text for 'input' action"), offset: I("Character offset into stdout/stderr", 0), all_lanes: B("For list: include background jobs across all concurrent lanes (default false, scoped to current lane)")
+  toolDef("turbo_job", "Manage background jobs started by turbo_exec: list, wait for completion, read output, send stdin input, subscribe a completion webhook, or kill.", {
+    action: { type: "string", enum: ["list", "wait", "output", "input", "subscribe", "kill"], description: "Job action" },
+    job_id: S("Target job ID (wait, output, input, subscribe, kill)"), wait_ms: I("Max ms to wait (default 20000)", 100, 50000), input: S("Stdin text for 'input' action"), webhook_url: S("http(s) callback URL for 'subscribe' action"), offset: I("Character offset into stdout/stderr", 0), all_lanes: B("For list: include background jobs across all concurrent lanes (default false, scoped to current lane)")
   }, ["action"], WR),
+  toolDef("turbo_file_transfer", "MCP out-of-band file transfer (x-mcp-file / upload_required / download) with streaming SHA-256 verification and Tailscale P2P direct transfer URLs, keeping large binary files out of LLM context.", {
+    action: { type: "string", enum: ["prepare_download", "prepare_upload", "verify_upload"], description: "Transfer action" },
+    path: S("Local file path on this device"),
+    max_inline_bytes: I("For prepare_download: inline base64 threshold bytes (default 262144, max 2097152)", 1024, 2097152),
+    out_of_band: B("For prepare_download: force out-of-band transfer token/URL even for small files"),
+    max_bytes: I("For prepare_upload: maximum accepted upload bytes (default 104857600 / 100 MiB)", 1024, 536870912),
+    expected_sha256: S("For verify_upload: expected lowercase hex SHA-256 digest"),
+    ttl_sec: I("Transfer token expiry in seconds (default 300, max 3600)", 30, 3600)
+  }, ["action", "path"], WR),
   toolDef("turbo_sysinfo", "Instant sub-millisecond machine telemetry snapshot: OS, CPU cores/load, RAM, uptime, cwd, network/Tailscale IPs, workspace index stats, optional disk and GPU stats (NVIDIA, AMD ROCm, Linux DRM AMD/Intel).", {
     include_disk: B("Include disk usage summary (default true)"), include_gpu: B("Probe GPU telemetry via nvidia-smi, rocm-smi, or Linux /sys/class/drm (default false)")
   }, [], RO),
@@ -393,6 +402,60 @@ export function createTurboEngine({
 } = {}) {
   const enableTailnetBridge = Boolean(tailnetBridgeHub);
   const jobs = new Map();
+  const fileTransfers = new Map();
+  let publicBaseUrl = "";
+
+  const pruneFileTransfers = (now = Date.now()) => {
+    for (const [tok, rec] of fileTransfers) if (rec.expiresAt <= now) fileTransfers.delete(tok);
+    while (fileTransfers.size > 128) {
+      const oldest = fileTransfers.keys().next().value;
+      if (!oldest) break;
+      fileTransfers.delete(oldest);
+    }
+  };
+
+  const computeFileSha256 = (filePath) => new Promise((resolve, reject) => {
+    const hash = crypto.createHash("sha256");
+    let size = 0;
+    const rs = fs.createReadStream(filePath);
+    rs.on("data", (chunk) => { size += chunk.length; hash.update(chunk); });
+    rs.on("error", reject);
+    rs.on("end", () => resolve({ sha256: hash.digest("hex"), size }));
+  });
+
+  const validateWebhookUrl = (raw) => {
+    const s = String(raw || "").trim();
+    if (!s) return "";
+    let u;
+    try { u = new URL(s); } catch { throw new Error(`Invalid webhook_url "${s}"`); }
+    if (!["http:", "https:"].includes(u.protocol)) throw new Error("webhook_url must use http:// or https://");
+    return u.href;
+  };
+
+  const dispatchJobWebhooks = (job) => {
+    if (!job.webhooks || job.webhooks.size === 0) return;
+    const payload = JSON.stringify({
+      event: "task.completed",
+      taskId: job.id,
+      jobId: job.id,
+      status: job.status,
+      exitCode: job.exitCode,
+      durationMs: (job.finishedAt || Date.now()) - job.startedAt,
+      cwd: job.cwd,
+      stdoutTail: job.stdout.slice(-4000),
+      stderrTail: job.stderr.slice(-4000),
+      completedAt: new Date(job.finishedAt || Date.now()).toISOString()
+    });
+    for (const url of [...job.webhooks]) {
+      job.webhooks.delete(url);
+      fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-pcc-event": "task.completed" },
+        body: payload,
+        signal: AbortSignal.timeout(5000)
+      }).catch(() => {});
+    }
+  };
 
   // Defense-in-depth path jail: protects even when TurboEngine is invoked directly outside LocalBridge
   const defaultWorkDir = () => (policy?.allowDirs?.length > 0 ? path.resolve(policy.allowDirs[0]) : process.cwd());
@@ -522,12 +585,13 @@ export function createTurboEngine({
     ...(res.stderr ? ["--- stderr ---\n" + res.stderr.trimEnd()] : [])
   ].join("\n");
 
-  async function runShellExecWithPromotion({ command, cwd, yieldAfterMs = defaultYieldAfterMs, timeoutMs = 600000, background = false, maxOutputBytes = 262144, env, signal, onChunk = null, laneId = "" }) {
+  async function runShellExecWithPromotion({ command, cwd, yieldAfterMs = defaultYieldAfterMs, timeoutMs = 600000, background = false, maxOutputBytes = 262144, webhookUrl = "", env, signal, onChunk = null, laneId = "" }) {
     pruneOldJobs();
     const activeCount = [...jobs.values()].filter((j) => j.status === "running").length;
     if (activeCount >= MAX_ACTIVE_JOBS) {
       return { ok: false, status: "error", exitCode: -1, stdout: "", stderr: `Too many active background jobs (${activeCount}/${MAX_ACTIVE_JOBS}). Kill unused jobs with turbo_job.`, durationMs: 0 };
     }
+    const cleanWebhook = webhookUrl ? validateWebhookUrl(webhookUrl) : "";
     const started = Date.now();
     const resolvedCwd = resolveAndCheck(cwd, true);
     const cap = Math.min(MAX_JOB_BUFFER_BYTES, maxOutputBytes);
@@ -543,7 +607,8 @@ export function createTurboEngine({
     const job = {
       id: jobId, laneId: String(laneId || ""), command: command.slice(0, 240), cwd: resolvedCwd, pid: child.pid || null, child,
       status: "running", exitCode: null, signal: null, stdout: "", stderr: "", truncated: false,
-      timedOut: false, aborted: false, startedAt: started, finishedAt: null, hardTimer: null, waiters: new Set()
+      timedOut: false, aborted: false, startedAt: started, finishedAt: null, hardTimer: null, waiters: new Set(),
+      webhooks: cleanWebhook ? new Set([cleanWebhook]) : new Set()
     };
     const notify = () => { for (const fn of [...job.waiters]) { job.waiters.delete(fn); fn(); } };
     const finalize = (code, sig, errMsg = "") => {
@@ -552,6 +617,7 @@ export function createTurboEngine({
       job.status = job.timedOut ? "timeout" : job.aborted ? "killed" : "exited";
       job.exitCode = code; job.signal = sig || null; job.finishedAt = Date.now();
       notify();
+      dispatchJobWebhooks(job);
     };
     job.hardTimer = setTimeout(() => { if (job.status === "running") { job.timedOut = true; killProcessTree(child, platform); } }, timeoutMs);
     job.hardTimer.unref?.();
@@ -830,6 +896,7 @@ export function createTurboEngine({
           timeoutMs: Math.min(3600000, Math.max(100, Number(args.timeout_ms) || 600000)),
           background: Boolean(args.background),
           maxOutputBytes: Math.min(2 * 1024 * 1024, Math.max(1024, Number(args.max_output_bytes) || 256 * 1024)),
+          webhookUrl: args.webhook_url ? String(args.webhook_url) : "",
           env: args.env, signal, onChunk, laneId
         });
         return formatToolResult(res, !res.ok, formatExecCompactText(res));
@@ -871,6 +938,14 @@ export function createTurboEngine({
           job.child.stdin.write(text);
           return formatToolResult({ ok: true, jobId, bytesWritten: Buffer.byteLength(text, "utf8") });
         }
+        if (action === "subscribe") {
+          const webhookUrl = validateWebhookUrl(args.webhook_url);
+          if (!webhookUrl) return formatToolResult({ error: "subscribe requires a valid http(s) webhook_url" }, true);
+          if (!job.webhooks) job.webhooks = new Set();
+          job.webhooks.add(webhookUrl);
+          if (job.status !== "running") dispatchJobWebhooks(job);
+          return formatToolResult({ ok: true, jobId, status: job.status, exitCode: job.exitCode, subscribed: true, webhookUrl });
+        }
         if (action === "wait" && job.status === "running") {
           const waitMs = Math.min(50000, Math.max(100, Number(args.wait_ms) || 20000));
           await new Promise((resolve) => {
@@ -889,6 +964,53 @@ export function createTurboEngine({
           stdoutLength: job.stdout.length, stderrLength: job.stderr.length, truncated: job.truncated, durationMs: (job.finishedAt || Date.now()) - job.startedAt
         };
         return formatToolResult(payload, !payload.ok, formatExecCompactText(payload));
+      }
+
+      if (name === "turbo_file_transfer") {
+        pruneFileTransfers();
+        const action = String(args.action || "").trim().toLowerCase();
+        const target = resolveAndCheck(args.path);
+        const ttlSec = Math.min(3600, Math.max(30, Number(args.ttl_sec) || 300));
+        const expiresAt = Date.now() + ttlSec * 1000;
+        if (action === "prepare_download") {
+          const st = await fsp.stat(target);
+          if (!st.isFile()) return formatToolResult({ error: `Not a regular file: ${target}` }, true);
+          const { sha256, size } = await computeFileSha256(target);
+          const maxInline = Math.min(2 * 1024 * 1024, Math.max(1024, Number(args.max_inline_bytes) || 262144));
+          if (!args.out_of_band && size <= maxInline) {
+            const data = (await fsp.readFile(target)).toString("base64");
+            return formatToolResult({ ok: true, mode: "inline", path: target, filename: path.basename(target), size, sha256, encoding: "base64", data, elapsedMs: Date.now() - started });
+          }
+          const token = `dl_${crypto.randomBytes(16).toString("hex")}`;
+          fileTransfers.set(token, { kind: "download", path: target, filename: path.basename(target), size, sha256, expiresAt });
+          const downloadUrl = publicBaseUrl ? `${publicBaseUrl.replace(/\/+$/, "")}/pcc/files/${token}` : null;
+          return formatToolResult({
+            ok: true, mode: "out_of_band", path: target, filename: path.basename(target), size, sha256,
+            downloadTarget: { ...(downloadUrl ? { url: downloadUrl } : {}), method: "GET", token, sha256, size, filename: path.basename(target), expiresAt: new Date(expiresAt).toISOString() },
+            elapsedMs: Date.now() - started
+          });
+        }
+        if (action === "prepare_upload") {
+          const maxBytes = Math.min(512 * 1024 * 1024, Math.max(1024, Number(args.max_bytes) || 100 * 1024 * 1024));
+          const token = `ul_${crypto.randomBytes(16).toString("hex")}`;
+          const requestState = crypto.randomBytes(12).toString("hex");
+          fileTransfers.set(token, { kind: "upload", path: target, maxBytes, requestState, expiresAt });
+          const uploadUrl = publicBaseUrl ? `${publicBaseUrl.replace(/\/+$/, "")}/pcc/files/${token}` : null;
+          return formatToolResult({
+            ok: true, resultType: "upload_required", path: target, maxBytes,
+            uploadTarget: { ...(uploadUrl ? { url: uploadUrl } : {}), method: "PUT", token, requestState, maxBytes, expiresAt: new Date(expiresAt).toISOString() },
+            elapsedMs: Date.now() - started
+          });
+        }
+        if (action === "verify_upload") {
+          const st = await fsp.stat(target);
+          if (!st.isFile()) return formatToolResult({ error: `Not a regular file: ${target}` }, true);
+          const { sha256, size } = await computeFileSha256(target);
+          const expected = String(args.expected_sha256 || "").trim().toLowerCase();
+          const matched = expected ? sha256 === expected : true;
+          return formatToolResult({ ok: matched, path: target, size, sha256, ...(expected ? { expectedSha256: expected, matched } : {}), elapsedMs: Date.now() - started }, !matched);
+        }
+        return formatToolResult({ error: `Unknown turbo_file_transfer action "${action}"` }, true);
       }
 
       if (name === "turbo_sysinfo") {
@@ -1140,5 +1262,13 @@ export function createTurboEngine({
     }
   }
 
-  return { getAdvertisedTools, canHandleTool, executeTool, shutdown, enableTailnetBridge, getIndexStats: () => activeIndex?.getStats() || null };
+  return {
+    getAdvertisedTools, canHandleTool, executeTool, shutdown, enableTailnetBridge,
+    getIndexStats: () => activeIndex?.getStats() || null,
+    getFileTransferRegistry: () => ({
+      get: (token) => { pruneFileTransfers(); return fileTransfers.get(token) || null; },
+      consume: (token) => { pruneFileTransfers(); const rec = fileTransfers.get(token) || null; if (rec) fileTransfers.delete(token); return rec; }
+    }),
+    setPublicBaseUrl: (u) => { publicBaseUrl = String(u || "").replace(/\/+$/, ""); }
+  };
 }

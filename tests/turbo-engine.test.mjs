@@ -263,9 +263,10 @@ test("TurboEngine supports turbo_write_file, turbo_fs, auto-async turbo_exec pro
   const engine = createTurboEngine({ policy, defaultYieldAfterMs: 150 });
 
   try {
-    // 1. Lean default schema advertises only the 15 orthogonal Turbo tools (no legacy bloat)
+    // 1. Lean default schema advertises only the 16 orthogonal Turbo tools (no legacy bloat)
     const advertised = engine.getAdvertisedTools({ gatewayReady: false });
-    assert.equal(advertised.length, 15);
+    assert.equal(advertised.length, 16);
+    assert.ok(advertised.some((t) => t.name === "turbo_file_transfer"));
     assert.ok(advertised.some((t) => t.name === "turbo_read_batch"));
     assert.ok(advertised.some((t) => t.name === "turbo_git"));
     assert.ok(advertised.some((t) => t.name === "turbo_screenshot"));
@@ -397,5 +398,75 @@ test("TurboEngine handles Windows CRLF edits, UTF-8 safe byte slicing, and stand
     engine.shutdown();
     fs.rmSync(tmpDir, { recursive: true, force: true });
     try { fs.unlinkSync(outsideFile); } catch {}
+  }
+});
+
+test("v1.6.0: turbo_file_transfer (inline + out-of-band SHA-256) and turbo_exec webhook callback", async () => {
+  const http = await import("node:http");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pcc-v16-"));
+  const sampleFile = path.join(tmpDir, "payload.bin");
+  const uploadTargetFile = path.join(tmpDir, "uploaded.bin");
+  fs.writeFileSync(sampleFile, Buffer.from("private-desktop-mcp-v1.6.0-binary-test"));
+
+  const policy = createPolicy({ allowDirs: [tmpDir], dlp: true });
+  const engine = createTurboEngine({ policy });
+  engine.setPublicBaseUrl("https://node.example.ts.net:8443");
+
+  let receivedHook = null;
+  const hookServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      receivedHook = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      res.writeHead(200);
+      res.end("ok");
+    });
+  });
+  await new Promise((r) => hookServer.listen(0, "127.0.0.1", r));
+  const hookPort = hookServer.address().port;
+
+  try {
+    // 1. prepare_download inline + out_of_band
+    const dlInline = await engine.executeTool("turbo_file_transfer", { action: "prepare_download", path: sampleFile });
+    assert.equal(dlInline.isError, false);
+    assert.equal(dlInline.structuredContent.mode, "inline");
+    assert.equal(Buffer.from(dlInline.structuredContent.data, "base64").toString("utf8"), "private-desktop-mcp-v1.6.0-binary-test");
+    assert.match(dlInline.structuredContent.sha256, /^[a-f0-9]{64}$/);
+
+    const dlOob = await engine.executeTool("turbo_file_transfer", { action: "prepare_download", path: sampleFile, out_of_band: true });
+    assert.equal(dlOob.isError, false);
+    assert.equal(dlOob.structuredContent.mode, "out_of_band");
+    assert.match(dlOob.structuredContent.downloadTarget.url, /^https:\/\/node\.example\.ts\.net:8443\/pcc\/files\/dl_[a-f0-9]{32}$/);
+    const regRec = engine.getFileTransferRegistry().get(dlOob.structuredContent.downloadTarget.token);
+    assert.equal(regRec.sha256, dlInline.structuredContent.sha256);
+
+    // 2. prepare_upload + verify_upload
+    const ulPrep = await engine.executeTool("turbo_file_transfer", { action: "prepare_upload", path: uploadTargetFile });
+    assert.equal(ulPrep.isError, false);
+    assert.equal(ulPrep.structuredContent.resultType, "upload_required");
+    assert.match(ulPrep.structuredContent.uploadTarget.url, /\/pcc\/files\/ul_[a-f0-9]{32}$/);
+    fs.writeFileSync(uploadTargetFile, Buffer.from("private-desktop-mcp-v1.6.0-binary-test"));
+    const verify = await engine.executeTool("turbo_file_transfer", {
+      action: "verify_upload", path: uploadTargetFile, expected_sha256: dlInline.structuredContent.sha256
+    });
+    assert.equal(verify.isError, false);
+    assert.equal(verify.structuredContent.matched, true);
+
+    // 3. turbo_exec with webhook_url triggers completion POST
+    const execRes = await engine.executeTool("turbo_exec", {
+      command: `${JSON.stringify(process.execPath)} -e "console.log('webhook-done')"`,
+      background: true,
+      webhook_url: `http://127.0.0.1:${hookPort}/done`
+    });
+    assert.equal(execRes.isError, false);
+    for (let i = 0; i < 40 && !receivedHook; i++) await new Promise((r) => setTimeout(r, 50));
+    assert.ok(receivedHook, "Expected webhook POST on job completion");
+    assert.equal(receivedHook.event, "task.completed");
+    assert.equal(receivedHook.exitCode, 0);
+    assert.match(receivedHook.stdoutTail, /webhook-done/);
+  } finally {
+    engine.shutdown();
+    await new Promise((r) => hookServer.close(r));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

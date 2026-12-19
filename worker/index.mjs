@@ -5,7 +5,7 @@ import {
   normalizeAuditEntry, createWsRpcChannel, createMcpHubCore, renderAdminDashboard
 } from "../core/mcp-hub.mjs";
 
-export const WORKER_VERSION = "1.5.0";
+export const WORKER_VERSION = "1.6.0";
 export { SUPPORTED_PROTOCOL_VERSIONS, RELAY_META_TOOLS, RELAY_RESOURCES, RELAY_PROMPTS };
 
 const DEFAULT_SHARED_HOSTS = ["private-desktop-device-relay.ljx2043979076.workers.dev"];
@@ -147,12 +147,12 @@ export class DeviceHub {
           if (oldest) this.mcpSessionTargets.delete(oldest);
         }
       },
-      setDevicePolicy: async (dev, { readOnly, newName }) => {
+      setDevicePolicy: async (dev, { readOnly, confirmWrites, newName }) => {
         const key = "device:" + dev.id, stored = await this.ctx.storage.get(key);
         if (!stored) return null;
-        const updated = { ...stored, ...(readOnly !== undefined ? { readOnly } : {}), ...(newName ? { name: newName } : {}) };
+        const updated = { ...stored, ...(readOnly !== undefined ? { readOnly } : {}), ...(confirmWrites !== undefined ? { confirmWrites } : {}), ...(newName ? { name: newName } : {}) };
         await this.ctx.storage.put(key, updated);
-        return { deviceId: updated.id, name: updated.name, readOnly: Boolean(updated.readOnly), online: dev.online };
+        return { deviceId: updated.id, name: updated.name, readOnly: Boolean(updated.readOnly), confirmWrites: Boolean(updated.confirmWrites), online: dev.online };
       },
       pingDevice: (dev) => {
         const conn = this.findConnection(dev);
@@ -278,7 +278,7 @@ export class DeviceHub {
         id: d.id, name: d.name, approvedAt: d.approvedAt, lastSeen: primary ? new Date().toISOString() : d.lastSeen || d.approvedAt,
         platform: primary?.meta?.platform || d.platform || "unknown", arch: primary?.meta?.arch || d.arch || "",
         cliVersion: primary?.meta?.cliVersion || d.cliVersion || "", clientMode: primary?.meta?.clientMode || d.clientMode || "FULL",
-        readOnly: Boolean(d.readOnly), online: conns.length > 0, selected: isSelected,
+        readOnly: Boolean(d.readOnly), ...(d.confirmWrites ? { confirmWrites: true } : {}), online: conns.length > 0, selected: isSelected,
         ...(primary ? { sessionId: primary.meta.sessionId, connKey: primary.meta.connKey } : {}),
         sessionCount: sessions.length,
         ...(sessions.length > 0 ? { sessions } : {}),
@@ -291,7 +291,7 @@ export class DeviceHub {
   async fetch(req) {
     const p = new URL(req.url).pathname, m = req.method;
     try {
-      if (p === "/relay/status" && m === "GET") return json({ ok: true, version: WORKER_VERSION, protocol: HUB_PROTOCOL_VERSION, features: ["heartbeat", "meta-tools", "device-targeting", "multi-session", "multi-lane-multiplexing", "smart-device-fallback", "cancel", "audit", "readonly-lock", "agent-native-discovery", "mcp-2026-07-28", "sep-2549-cache", "etag-headers", "mcp-tasks-extension", "mcp-resources", "mcp-prompts", "self-healing-errors", "relay-batch", "relay-read-batch", "edge-tool-cache", "hibernation-safe-cache", "ws-streaming-chunks", "e2ee-blind-relay", "native-workspace-index"] });
+      if (p === "/relay/status" && m === "GET") return json({ ok: true, version: WORKER_VERSION, protocol: HUB_PROTOCOL_VERSION, features: ["heartbeat", "meta-tools", "device-targeting", "multi-session", "multi-lane-multiplexing", "smart-device-fallback", "cancel", "audit", "readonly-lock", "agent-native-discovery", "mcp-2026-07-28", "mcp-2025-11-25", "mrtr-confirmation", "mcp-file-transfer", "task-webhooks", "sep-2549-cache", "etag-headers", "mcp-tasks-extension", "mcp-resources", "mcp-prompts", "self-healing-errors", "relay-batch", "relay-read-batch", "edge-tool-cache", "hibernation-safe-cache", "ws-streaming-chunks", "e2ee-blind-relay", "native-workspace-index"] });
       if (p === "/relay/pair/start" && m === "POST") return await this.pairStart(req);
       if (p === "/relay/pair/poll" && m === "POST") return await this.pairPoll(req);
       if (p === "/relay/ws" && m === "GET") return await this.connect(req);

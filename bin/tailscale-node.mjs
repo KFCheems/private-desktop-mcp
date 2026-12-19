@@ -1,4 +1,7 @@
 import http from "node:http";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import path from "node:path";
 import crypto from "node:crypto";
 import { HUB_PROTOCOL_VERSION, DEFAULT_HUB_VERSION, sanitizeLabel, sanitizeShort } from "../core/mcp-hub.mjs";
 import { logLine } from "./logging.mjs";
@@ -84,7 +87,7 @@ export async function startTailscaleNodeServer({
   preferDirect = false, httpsPort = DEFAULT_TAILSCALE_HTTPS_PORT, directPort = DEFAULT_TAILSCALE_DIRECT_PORT,
   proxyBindPort = 0, bindHostOverride = "", allowedUsers = [], allowedTags = [], sharedToken = "",
   maxRequestBytes = DEFAULT_MAX_REQUEST_BYTES, maxResponseBytes = DEFAULT_MAX_RESPONSE_BYTES,
-  requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, whoisFn = null, spawnServeFn = spawnTailscaleServe,
+  requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, fileTransferRegistry = null, whoisFn = null, spawnServeFn = spawnTailscaleServe,
   skipServeSpawn = false, log = logLine
 } = {}) {
   if (!tsStatus?.running || !tsStatus?.self) throw new Error(`Tailscale is not running (state=${tsStatus?.backendState || "unknown"}${tsStatus?.error ? ": " + tsStatus.error : ""}). Run \`tailscale up\` first.`);
@@ -126,6 +129,55 @@ export async function startTailscaleNodeServer({
           ...(e2eePublicKey ? { e2eePublicKey } : {}),
           tailscale: { mode, dnsName: tsStatus.self.dnsName || "", hostName: tsStatus.self.hostName || "", ipv4: tsStatus.self.ipv4 || "", endpointUrl: endpointBase ? `${endpointBase}/mcp` : "" }
         });
+        return;
+      }
+      if (pathname.startsWith("/pcc/files/") && fileTransferRegistry) {
+        const token = pathname.slice("/pcc/files/".length).trim();
+        if (!/^(dl|ul)_[a-f0-9]{32}$/.test(token)) { sendJson(res, 404, { error: "Invalid transfer token" }); return; }
+        if (method === "GET") {
+          const rec = fileTransferRegistry.get(token);
+          if (!rec || rec.kind !== "download") { sendJson(res, 404, { error: "Transfer token expired or not found" }); return; }
+          res.writeHead(200, {
+            "content-type": "application/octet-stream",
+            "content-length": String(rec.size),
+            "content-disposition": `attachment; filename="${String(rec.filename || "file").replace(/[^a-zA-Z0-9._-]/g, "_")}"`,
+            "x-pcc-sha256": rec.sha256,
+            "cache-control": "no-store"
+          });
+          fs.createReadStream(rec.path).on("error", () => { if (!res.writableEnded) res.end(); }).pipe(res);
+          return;
+        }
+        if (method === "PUT") {
+          const rec = fileTransferRegistry.consume(token);
+          if (!rec || rec.kind !== "upload") { sendJson(res, 404, { error: "Upload token expired or not found" }); return; }
+          await fsp.mkdir(path.dirname(rec.path), { recursive: true });
+          const tmpPath = `${rec.path}.pcc-upload-${process.pid}-${Date.now()}`;
+          const hash = crypto.createHash("sha256");
+          let received = 0;
+          try {
+            await new Promise((resolve, reject) => {
+              const ws = fs.createWriteStream(tmpPath);
+              let done = false;
+              const fail = (err) => { if (done) return; done = true; ws.destroy(); reject(err); };
+              req.on("data", (chunk) => {
+                received += chunk.length;
+                if (received > rec.maxBytes) { const e = new Error(`Upload exceeds limit (${rec.maxBytes} bytes)`); e.statusCode = 413; req.destroy(); fail(e); return; }
+                hash.update(chunk);
+              });
+              req.on("error", fail);
+              ws.on("error", fail);
+              ws.on("finish", () => { if (!done) { done = true; resolve(); } });
+              req.pipe(ws);
+            });
+            await fsp.rename(tmpPath, rec.path);
+            sendJson(res, 200, { ok: true, path: rec.path, size: received, sha256: hash.digest("hex") });
+          } catch (err) {
+            try { fs.rmSync(tmpPath, { force: true }); } catch {}
+            sendJson(res, err?.statusCode || 500, { error: String(err?.message || err).slice(0, 180) });
+          }
+          return;
+        }
+        sendJson(res, 405, { error: "GET or PUT required" });
         return;
       }
       if (pathname === "/mcp") {

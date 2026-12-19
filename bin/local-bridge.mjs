@@ -1,4 +1,4 @@
-import { DEFAULT_HUB_VERSION, SUPPORTED_PROTOCOL_VERSIONS, transformRpcJsonOrSse, createLaneRegistry } from "../core/mcp-hub.mjs";
+import { DEFAULT_HUB_VERSION, SUPPORTED_PROTOCOL_VERSIONS, HUB_EXTENSIONS, negotiateProtocolVersion, transformRpcJsonOrSse, createLaneRegistry } from "../core/mcp-hub.mjs";
 import { E2EE_VERSION, E2EE_HEADER, isEncryptedEnvelope, encryptEnvelope, decryptEnvelope, isValidPublicKey } from "../core/e2ee.mjs";
 import {
   callInfoFromRpc,
@@ -273,7 +273,7 @@ export function createLocalBridge({
       const m = parsedRpc.method;
       if (m === "initialize" || m === "server/discover") {
         const reqVer = parsedRpc.params?.protocolVersion || headerVal(incomingHeaders, "mcp-protocol-version");
-        const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(reqVer) ? reqVer : SUPPORTED_PROTOCOL_VERSIONS[0];
+        const protocolVersion = negotiateProtocolVersion(reqVer);
         return wrapE2ee(finalizeTurboRpcObject({
           ...common,
           headers: { "content-type": "application/json", "mcp-protocol-version": protocolVersion },
@@ -283,7 +283,7 @@ export function createLocalBridge({
             result: {
               protocolVersion,
               ...(m === "server/discover" ? { supportedProtocolVersions: SUPPORTED_PROTOCOL_VERSIONS } : {}),
-              capabilities: { tools: { listChanged: true }, resources: {}, prompts: {}, extensions: { tasks: { list: true, get: true, result: true, cancel: true } } },
+              capabilities: { tools: { listChanged: true }, resources: {}, prompts: {}, extensions: { ...HUB_EXTENSIONS } },
               serverInfo: { name: "private-desktop-mcp-turbo", version }
             }
           }

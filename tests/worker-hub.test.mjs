@@ -968,7 +968,7 @@ test("v1.5.0: MCP 2026-07-28 server/discover, SEP-2549 ttlMs/cacheScope + ETag &
     const discBody = await discRes.json();
     assert.equal(discBody.result.protocolVersion, "2026-07-28");
     assert.ok(discBody.result.supportedProtocolVersions.includes("2026-07-28"));
-    assert.deepEqual(discBody.result.capabilities.extensions.tasks, { list: true, get: true, result: true, cancel: true });
+    assert.deepEqual(discBody.result.capabilities.extensions.tasks, { list: true, get: true, result: true, cancel: true, subscribe: true });
 
     // 2. Offline fallback tools/list & resources/read carry SEP-2549 ttlMs/cacheScope + weak ETag
     const toolsFallbackRes = await hub.fetch(
@@ -1051,6 +1051,88 @@ test("v1.5.0: MCP 2026-07-28 server/discover, SEP-2549 ttlMs/cacheScope + ETag &
     const blockedCancel = await hub.fetch(new Request(`${base}/mcp`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 14, method: "tasks/cancel", params: { taskId: "job-42" } }) }));
     const blockedBody = await blockedCancel.json();
     assert.equal(blockedBody.error.code, -32003);
+  } finally {
+    restore();
+  }
+});
+
+test("v1.6.0: MCP 2025-11-25 negotiation, MRTR stateless write confirmation & tasks/subscribe webhook bridge", async () => {
+  const { hub, restore } = createHubEnv();
+  const base = "https://private-desktop-device-relay.ljx2043979076.workers.dev";
+  try {
+    // 1. 2025-11-25 protocol version negotiated cleanly + intermediate date gracefully downgraded
+    const init2511 = await hub.fetch(new Request(`${base}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25" } })
+    }));
+    const body2511 = await init2511.json();
+    assert.equal(body2511.result.protocolVersion, "2025-11-25");
+    assert.equal(body2511.result.capabilities.extensions.mrtr.confirmation, true);
+    assert.equal(body2511.result.capabilities.extensions.files.sha256, true);
+
+    const initInter = await hub.fetch(new Request(`${base}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "initialize", params: { protocolVersion: "2026-01-15" } })
+    }));
+    assert.equal((await initInter.json()).result.protocolVersion, "2025-11-25");
+
+    // 2. Pair device and enable confirm_writes via relay_set_device_policy
+    let executedCount = 0;
+    const dev = await pairAndConnect(hub, "MRTR-Box", (raw, serverWs) => {
+      const frame = JSON.parse(raw);
+      if (frame.kind !== "request") return;
+      const rpc = JSON.parse(frame.body);
+      if (rpc.params.name === "turbo_job" && rpc.params.arguments.action === "subscribe") {
+        hub.webSocketMessage(serverWs, JSON.stringify({
+          kind: "response", id: frame.id, status: 200, headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true, status: "running", exitCode: null }, isError: false } })
+        }));
+        return;
+      }
+      executedCount++;
+      hub.webSocketMessage(serverWs, JSON.stringify({
+        kind: "response", id: frame.id, status: 200, headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: "ran" }], structuredContent: { ok: true }, isError: false } })
+      }));
+    });
+
+    const polRes = await hub.fetch(new Request(`${base}/mcp`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "relay_set_device_policy", arguments: { device_id: dev.creds.deviceId, confirm_writes: true } } })
+    }));
+    const polBody = await polRes.json();
+    assert.equal(polBody.result.structuredContent.confirmWrites, true);
+
+    // 3. Mutating call returns MRTR input_required without executing on device
+    const req1 = await hub.fetch(new Request(`${base}/mcp`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "turbo_exec", arguments: { command: "echo hi" } } })
+    }));
+    const res1 = await req1.json();
+    assert.equal(res1.result.resultType, "input_required");
+    assert.equal(executedCount, 0);
+    const token = res1.result.inputRequests[0].id;
+    assert.match(token, /^mrtr_/);
+
+    // 4. Retrying with params.inputResponses approves and executes once
+    const req2 = await hub.fetch(new Request(`${base}/mcp`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "turbo_exec", arguments: { command: "echo hi" }, inputResponses: [{ id: token, approved: true }] } })
+    }));
+    const res2 = await req2.json();
+    assert.equal(res2.result.structuredContent.ok, true);
+    assert.equal(executedCount, 1);
+
+    // 5. tasks/subscribe bridges to turbo_job subscribe
+    const subRes = await hub.fetch(new Request(`${base}/mcp`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 6, method: "tasks/subscribe", params: { taskId: "job-99", webhookUrl: "https://example.com/hook" } })
+    }));
+    const subBody = await subRes.json();
+    assert.equal(subBody.result.subscribed, true);
+    assert.equal(subBody.result.webhookUrl, "https://example.com/hook");
   } finally {
     restore();
   }

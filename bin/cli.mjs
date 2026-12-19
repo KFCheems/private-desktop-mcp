@@ -948,8 +948,10 @@ async function startTailscaleTransport({ optional = false } = {}) {
       e2eePublicKey: e2eeKeyPair?.publicKey || "",
       isGatewayHealthy: () => gatewayHealthy || Boolean(turboEngine), preferDirect: opts.tsDirect,
       httpsPort: opts.tsHttpsPort, directPort: opts.tsDirectPort, allowedUsers: opts.allowTsUsers,
-      allowedTags: opts.allowTsTags, sharedToken: opts.sharedToken
+      allowedTags: opts.allowTsTags, sharedToken: opts.sharedToken,
+      fileTransferRegistry: turboEngine?.getFileTransferRegistry?.() || null
     });
+    turboEngine?.setPublicBaseUrl?.(handle.endpointBase);
   } catch (err) {
     releaseTailscaleLock();
     if (optional) {

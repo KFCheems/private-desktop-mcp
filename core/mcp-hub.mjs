@@ -1,6 +1,22 @@
 export const HUB_PROTOCOL_VERSION = 4;
-export const SUPPORTED_PROTOCOL_VERSIONS = ["2026-07-28", "2025-06-18", "2025-03-26", "2024-11-05"];
-export const DEFAULT_HUB_VERSION = "1.5.0";
+export const SUPPORTED_PROTOCOL_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+export const DEFAULT_HUB_VERSION = "1.6.0";
+export const HUB_EXTENSIONS = {
+  tasks: { list: true, get: true, result: true, cancel: true, subscribe: true },
+  mrtr: { confirmation: true },
+  files: { maxInlineBytes: 262144, upload: true, download: true, sha256: true }
+};
+
+export function negotiateProtocolVersion(requested = "") {
+  const req = String(requested || "").trim();
+  if (!req) return SUPPORTED_PROTOCOL_VERSIONS[0];
+  if (SUPPORTED_PROTOCOL_VERSIONS.includes(req)) return req;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(req)) {
+    const match = SUPPORTED_PROTOCOL_VERSIONS.find((v) => v <= req);
+    return match || SUPPORTED_PROTOCOL_VERSIONS[SUPPORTED_PROTOCOL_VERSIONS.length - 1];
+  }
+  return SUPPORTED_PROTOCOL_VERSIONS[0];
+}
 export const WS_CHUNK_SIZE = 256 * 1024;
 const MAX_REASSEMBLED_BYTES = 16 * 1024 * 1024;
 
@@ -51,6 +67,10 @@ export function isCallPermittedUnderReadOnlyLock(mcpName, args = {}, depth = 0) 
   if (mcpName === "turbo_fs") {
     return String(args?.action || "").toLowerCase() === "stat";
   }
+  if (mcpName === "turbo_file_transfer") {
+    const act = String(args?.action || "").toLowerCase();
+    return act === "prepare_download" || act === "verify_upload";
+  }
   return READONLY_UPSTREAM_TOOLS.has(mcpName);
 }
 
@@ -74,10 +94,11 @@ export const RELAY_META_TOOLS = [
     device_name: { type: "string", description: "Optional target device name or 'deviceName#sessionId'" },
     session_id: { type: "string", description: "Optional PCC connection session ID" }
   }),
-  metaTool("relay_set_device_policy", "Configure hub governance on a device: toggle read-only lock (blocking write/shell tools at the hub) or rename the device.", {
+  metaTool("relay_set_device_policy", "Configure hub governance on a device: toggle read-only lock (blocking write/shell tools at the hub), toggle stateless MRTR write confirmation, or rename the device.", {
     device_id: { type: "string", description: "Target device ID" },
     device_name: { type: "string", description: "Target device name" },
     read_only: { type: "boolean", description: "Set true to lock device to read-only tools, false to unlock" },
+    confirm_writes: { type: "boolean", description: "Set true to require stateless MCP MRTR confirmation (input_required) before mutating/shell tool calls" },
     new_name: { type: "string", description: "Optional new display name (max 40 chars)" }
   }, [], MUT_IDEM_ANN),
   metaTool("relay_recent_activity", "View recent sanitized hub audit metadata (timestamps, actor, device, tool name, status, duration). Never exposes file contents or command output.", {
@@ -280,7 +301,7 @@ export function enrichInitializeBody(bodyText, contentType = "", devices = [], m
           tools: cap.tools || {},
           resources: cap.resources || {},
           prompts: cap.prompts || {},
-          extensions: { ...exts, tasks: { list: true, get: true, result: true, cancel: true } }
+          extensions: { ...exts, ...HUB_EXTENSIONS }
         },
         instructions: prev ? `${relayNote}\n\n${prev}` : relayNote
       }
@@ -383,13 +404,13 @@ export function buildEdgeInitializePayload(rpc, devices = [], { serverName = "pr
     jsonrpc: "2.0",
     id: rpc?.id ?? null,
     result: {
-      protocolVersion: SUPPORTED_PROTOCOL_VERSIONS.includes(reqVer) ? reqVer : SUPPORTED_PROTOCOL_VERSIONS[0],
+      protocolVersion: negotiateProtocolVersion(reqVer),
       ...(isDiscover ? { supportedProtocolVersions: SUPPORTED_PROTOCOL_VERSIONS } : {}),
       capabilities: {
         tools: { listChanged: false },
         resources: {},
         prompts: {},
-        extensions: { tasks: { list: true, get: true, result: true, cancel: true } }
+        extensions: { ...HUB_EXTENSIONS }
       },
       serverInfo: { name: serverName, version },
       instructions: buildRelayInstructions(devices, { version, hubLabel, extraHint })
@@ -761,6 +782,15 @@ export function createLaneRegistry({ idleTtlMs = 30 * 60 * 1000, maxLanes = 64 }
 export function createMcpHubCore(adapter) {
   const hubMeta = { serverName: adapter.serverName, version: adapter.version || DEFAULT_HUB_VERSION, hubLabel: adapter.hubLabel, extraHint: adapter.extraHint || "" };
   const deviceLanes = new Map();
+  const mrtrConfirmTokens = new Map();
+  const pruneConfirmTokens = (now = Date.now()) => {
+    for (const [tok, rec] of mrtrConfirmTokens) if (rec.expiresAt <= now) mrtrConfirmTokens.delete(tok);
+    while (mrtrConfirmTokens.size > 200) {
+      const oldest = mrtrConfirmTokens.keys().next().value;
+      if (!oldest) break;
+      mrtrConfirmTokens.delete(oldest);
+    }
+  };
   const getDeviceLaneRegistry = (connKey) => {
     const k = String(connKey || "default");
     let reg = deviceLanes.get(k);
@@ -877,6 +907,7 @@ export function createMcpHubCore(adapter) {
       if (resolved.error) { audit({ status: resolved.status, ok: false, error: resolved.error }); return okJson(jsonRpcPayload(rpc.id, { error: resolved.error }, true)); }
       const updated = await adapter.setDevicePolicy(resolved.device, {
         ...(typeof args.read_only === "boolean" ? { readOnly: args.read_only } : {}),
+        ...(typeof args.confirm_writes === "boolean" ? { confirmWrites: args.confirm_writes } : {}),
         ...(typeof args.new_name === "string" && args.new_name.trim() ? { newName: sanitizeLabel(args.new_name, resolved.device.name, 40) } : {})
       });
       if (!updated) return okJson(jsonRpcPayload(rpc.id, { error: "Unknown device" }, true));
@@ -1119,15 +1150,61 @@ export function createMcpHubCore(adapter) {
       return okJson(jsonRpcPayload(rpc?.id ?? null, adapter.readOnlyBlockMessage(targetDevice), true));
     }
 
-    if (mcpMethod === "tasks/list" || mcpMethod === "tasks/get" || mcpMethod === "tasks/result" || mcpMethod === "tasks/cancel") {
+    if (targetDevice.confirmWrites && mcpMethod === "tools/call" && !isCallPermittedUnderReadOnlyLock(mcpName, callArgs)) {
+      pruneConfirmTokens();
+      const responses = Array.isArray(rpc?.params?.inputResponses) ? rpc.params.inputResponses : [];
+      const approvedResp = responses.find((r) => r && typeof r.id === "string" && (r.approved === true || r.action === "approve"));
+      const candidateToken = String(approvedResp?.id || callArgs._confirmToken || "").trim();
+      const storedTok = candidateToken ? mrtrConfirmTokens.get(candidateToken) : null;
+      if (storedTok && storedTok.expiresAt > Date.now() && storedTok.deviceId === targetDevice.id && storedTok.mcpName === mcpName) {
+        mrtrConfirmTokens.delete(candidateToken);
+        if (Object.hasOwn(callArgs, "_confirmToken")) {
+          const parsedFwd = forwardedBody ? JSON.parse(forwardedBody) : rpc;
+          const cleanedArgs = { ...(parsedFwd?.params?.arguments || {}) };
+          delete cleanedArgs._confirmToken;
+          forwardedBody = JSON.stringify({ ...parsedFwd, params: { ...parsedFwd.params, arguments: cleanedArgs } });
+        }
+      } else {
+        const confirmToken = `mrtr_${crypto.randomUUID()}`;
+        mrtrConfirmTokens.set(confirmToken, { deviceId: targetDevice.id, mcpName, expiresAt: Date.now() + 300000 });
+        adapter.recordAudit({ actor, deviceId: targetDevice.id, deviceName: targetDevice.name, mcpMethod, mcpName, status: 200, durationMs: Date.now() - started, ok: true, error: "mrtr:input_required" });
+        return okJson({
+          jsonrpc: "2.0",
+          id: rpc?.id ?? null,
+          result: {
+            resultType: "input_required",
+            inputRequests: [{
+              id: confirmToken,
+              kind: "confirmation",
+              message: `Confirm mutating tool "${mcpName}" on device "${targetDevice.name || targetDevice.id}". Retry with params.inputResponses=[{ id: "${confirmToken}", approved: true }] or arguments._confirmToken="${confirmToken}".`,
+              metadata: { deviceId: targetDevice.id, deviceName: targetDevice.name || targetDevice.id, tool: mcpName, confirmToken, expiresInSec: 300 }
+            }],
+            content: [{ type: "text", text: `Confirmation required (MRTR) before running "${mcpName}" on "${targetDevice.name || targetDevice.id}". Token: ${confirmToken}` }],
+            structuredContent: { resultType: "input_required", confirmToken, deviceId: targetDevice.id, deviceName: targetDevice.name || targetDevice.id, tool: mcpName, expiresInSec: 300 },
+            isError: false
+          }
+        });
+      }
+    }
+
+    if (mcpMethod === "tasks/list" || mcpMethod === "tasks/get" || mcpMethod === "tasks/update" || mcpMethod === "tasks/result" || mcpMethod === "tasks/cancel" || mcpMethod === "tasks/subscribe") {
       const taskParams = rpc?.params && typeof rpc.params === "object" ? rpc.params : {};
       const taskId = typeof taskParams.taskId === "string" ? taskParams.taskId.trim() : "";
       if (mcpMethod !== "tasks/list" && !taskId) {
         return okJson({ jsonrpc: "2.0", id: rpc?.id ?? null, error: { code: -32602, message: `${mcpMethod} requires params.taskId` } });
       }
-      if (mcpMethod === "tasks/cancel" && targetDevice.readOnly) {
+      if ((mcpMethod === "tasks/cancel" || mcpMethod === "tasks/subscribe") && targetDevice.readOnly) {
         adapter.recordAudit({ actor, deviceId: targetDevice.id, deviceName: targetDevice.name, mcpMethod, mcpName: taskId, status: 403, durationMs: Date.now() - started, ok: false, error: "Device read-only lock" });
         return okJson({ jsonrpc: "2.0", id: rpc?.id ?? null, error: { code: -32003, message: adapter.readOnlyBlockMessage(targetDevice) } });
+      }
+      let webhookUrl = "";
+      if (mcpMethod === "tasks/subscribe") {
+        webhookUrl = String(taskParams.webhookUrl || taskParams.webhook_url || "").trim();
+        let parsedUrl = null;
+        try { parsedUrl = new URL(webhookUrl); } catch {}
+        if (!parsedUrl || !["http:", "https:"].includes(parsedUrl.protocol)) {
+          return okJson({ jsonrpc: "2.0", id: rpc?.id ?? null, error: { code: -32602, message: "tasks/subscribe requires a valid http(s) params.webhookUrl" } });
+        }
       }
       const mapJobStatus = (st, exitCode) => {
         if (st === "running") return "working";
@@ -1137,11 +1214,13 @@ export function createMcpHubCore(adapter) {
       };
       const jobArgs = mcpMethod === "tasks/list"
         ? { action: "list", all_lanes: true }
-        : mcpMethod === "tasks/get"
+        : (mcpMethod === "tasks/get" || mcpMethod === "tasks/update")
           ? { action: "output", job_id: taskId }
           : mcpMethod === "tasks/result"
             ? { action: "wait", job_id: taskId, ...(Number.isFinite(Number(taskParams.waitMs)) ? { wait_ms: Number(taskParams.waitMs) } : {}) }
-            : { action: "kill", job_id: taskId };
+            : mcpMethod === "tasks/subscribe"
+              ? { action: "subscribe", job_id: taskId, webhook_url: webhookUrl }
+              : { action: "kill", job_id: taskId };
       const laneKey = targetDevice.connKey || targetDevice.id;
       const laneReg = getDeviceLaneRegistry(laneKey);
       const { lane: assignedLane } = laneReg.acquire({ key: mcpSessionId, preferredLaneId: String(headers?.["x-pcc-lane"] || "").trim(), tool: mcpMethod });
@@ -1178,7 +1257,7 @@ export function createMcpHubCore(adapter) {
         const bodyStr = JSON.stringify({ jsonrpc: "2.0", id: rpc?.id ?? null, result: { tasks, ttlMs: 2000, cacheScope: "private" } });
         return { status: 200, headers: { "content-type": "application/json", "cache-control": "no-store", etag: computeWeakEtag(bodyStr) }, body: bodyStr };
       }
-      if (mcpMethod === "tasks/get") {
+      if (mcpMethod === "tasks/get" || mcpMethod === "tasks/update") {
         const status = mapJobStatus(sc.status, sc.exitCode);
         return okJson({
           jsonrpc: "2.0",
@@ -1191,6 +1270,9 @@ export function createMcpHubCore(adapter) {
             meta: { pid: sc.pid, exitCode: sc.exitCode, durationMs: sc.durationMs, stdoutLength: sc.stdoutLength, stderrLength: sc.stderrLength }
           }
         });
+      }
+      if (mcpMethod === "tasks/subscribe") {
+        return okJson({ jsonrpc: "2.0", id: rpc?.id ?? null, result: { taskId, subscribed: true, webhookUrl, status: mapJobStatus(sc.status, sc.exitCode) } });
       }
       if (mcpMethod === "tasks/cancel") {
         return okJson({ jsonrpc: "2.0", id: rpc?.id ?? null, result: { taskId, status: "cancelled", statusMessage: "Cancelled via turbo_job kill" } });
