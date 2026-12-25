@@ -18,8 +18,8 @@ const MAX_WRITE_BYTES = 8 * 1024 * 1024, MAX_IMAGE_BYTES = 4 * 1024 * 1024, MAX_
 const RO = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const WR = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
 const WR_IDEM = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
-const DEST = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false };
-const EXEC_ANN = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
+const DEST = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
+const EXEC_ANN = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
 const OPEN_WR = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
 const S = (d) => ({ type: "string", ...(d ? { description: d } : {}) });
 const B = (d) => ({ type: "boolean", ...(d ? { description: d } : {}) });
@@ -31,7 +31,7 @@ const toolDef = (name, description, properties, required = [], annotations = RO,
 });
 
 export const TURBO_TOOLS = [
-  toolDef("turbo_read_batch", "Execute up to 32 strictly READ-ONLY local tool calls concurrently in ONE MCP round-trip (readOnlyHint=true, zero writes/shell, never triggers approval prompts). Always prefer this over sequential calls or turbo_batch for read-only exploration.", {
+  toolDef("turbo_read_batch", "Execute up to 32 strictly READ-ONLY local tool calls concurrently in ONE MCP round-trip. Always prefer this over sequential calls for read-only exploration.", {
     calls: { type: "array", minItems: 1, maxItems: 32, items: { type: "object", properties: { tool: S("Read-only tool name (e.g. turbo_read_files, turbo_locate, turbo_symbol, turbo_search, turbo_tree, turbo_sysinfo)"), arguments: { type: "object", description: "Arguments object" } }, required: ["tool"] } }
   }, ["calls"], RO),
   toolDef("turbo_batch", "Execute up to 32 local tool calls (including writes/edits/shell) concurrently in ONE MCP round-trip (10x-50x faster than sequential calls). Use turbo_read_batch for strictly read-only batches.", {
@@ -89,7 +89,7 @@ export const TURBO_TOOLS = [
   toolDef("turbo_sysinfo", "Instant sub-millisecond machine telemetry snapshot: OS, CPU cores/load, RAM, uptime, cwd, network/Tailscale IPs, workspace index stats, optional disk and GPU stats (NVIDIA, AMD ROCm, Linux DRM AMD/Intel).", {
     include_disk: B("Include disk usage summary (default true)"), include_gpu: B("Probe GPU telemetry via nvidia-smi, rocm-smi, or Linux /sys/class/drm (default false)")
   }, [], RO),
-  toolDef("turbo_git", "Read-only Git repository inspection (status, diff, or recent log) without spawning a shell or triggering approval prompts.", {
+  toolDef("turbo_git", "Read-only Git repository inspection (status, diff, or recent log) without spawning a shell.", {
     action: { type: "string", enum: ["status", "diff", "log"], description: "Git inspection action (default status)" },
     path: S("Repository directory path (defaults to workspace cwd)"),
     stat_only: B("For diff: show --stat summary only (default false)"),

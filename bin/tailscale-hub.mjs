@@ -104,12 +104,12 @@ export class TailnetMeshHub {
       multipleDevicesMessage: "Multiple devices online; call relay_select_device or pass _device on the tool call.",
       listDevices: async ({ refresh = false, force = false } = {}) => { if (refresh) await this.refreshDiscovery({ force }); return this.getDevicesList(); },
       selectDevice: (id) => { this.selectedDeviceId = id; this.saveState(); },
-      setDevicePolicy: (dev, { readOnly, confirmWrites, newName }) => {
-        const next = { ...(this.policyOverrides.get(dev.id) || {}), ...(readOnly !== undefined ? { readOnly } : {}), ...(confirmWrites !== undefined ? { confirmWrites } : {}), ...(newName ? { name: newName } : {}) };
+      setDevicePolicy: (dev, { readOnly, newName }) => {
+        const next = { ...(this.policyOverrides.get(dev.id) || {}), ...(readOnly !== undefined ? { readOnly } : {}), ...(newName ? { name: newName } : {}) };
         this.policyOverrides.set(dev.id, next);
-        if (this.pairedDevices.has(dev.id)) this.pairedDevices.set(dev.id, { ...this.pairedDevices.get(dev.id), ...(next.readOnly !== undefined ? { readOnly: next.readOnly } : {}), ...(next.confirmWrites !== undefined ? { confirmWrites: next.confirmWrites } : {}), ...(next.name ? { name: next.name } : {}) });
+        if (this.pairedDevices.has(dev.id)) this.pairedDevices.set(dev.id, { ...this.pairedDevices.get(dev.id), ...(next.readOnly !== undefined ? { readOnly: next.readOnly } : {}), ...(next.name ? { name: next.name } : {}) });
         this.saveState();
-        return { deviceId: dev.id, name: next.name || dev.name, readOnly: next.readOnly !== undefined ? Boolean(next.readOnly) : Boolean(dev.readOnly), confirmWrites: next.confirmWrites !== undefined ? Boolean(next.confirmWrites) : Boolean(dev.confirmWrites), online: dev.online };
+        return { deviceId: dev.id, name: next.name || dev.name, readOnly: next.readOnly !== undefined ? Boolean(next.readOnly) : Boolean(dev.readOnly), online: dev.online };
       },
       pingDevice: (dev) => this.pingDevice(dev),
       getCachedManifest: (id) => { const c = this.toolManifests.get(id); return c && c.expiresAt > Date.now() ? c.tools : null; },
@@ -236,7 +236,7 @@ export class TailnetMeshHub {
       if (seen.has(dev.id)) return;
       seen.add(dev.id);
       const ov = this.policyOverrides.get(dev.id) || {};
-      out.push({ ...dev, name: ov.name || dev.name, readOnly: ov.readOnly !== undefined ? Boolean(ov.readOnly) : Boolean(dev.readOnly), ...(ov.confirmWrites !== undefined ? (ov.confirmWrites ? { confirmWrites: true } : {}) : dev.confirmWrites ? { confirmWrites: true } : {}), selected: this.selectedDeviceId === dev.id });
+      out.push({ ...dev, name: ov.name || dev.name, readOnly: ov.readOnly !== undefined ? Boolean(ov.readOnly) : Boolean(dev.readOnly), selected: this.selectedDeviceId === dev.id });
     };
     if (this.localDevice) {
       push({ id: this.localDevice.id || "local", name: this.localDevice.name || "Local", hostName: this.localDevice.hostName || "", dnsName: this.localDevice.dnsName || "", ipv4: this.localDevice.ipv4 || "127.0.0.1", platform: this.localDevice.platform || process.platform, arch: this.localDevice.arch || process.arch, cliVersion: this.version, clientMode: this.localDevice.mode || "FULL", readOnly: false, transport: "local", online: Boolean(this.localDevice.isGatewayHealthy?.()), lastSeen: new Date().toISOString(), source: "local" });

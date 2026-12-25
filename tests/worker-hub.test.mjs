@@ -1056,7 +1056,7 @@ test("v1.5.0: MCP 2026-07-28 server/discover, SEP-2549 ttlMs/cacheScope + ETag &
   }
 });
 
-test("v1.6.0: MCP 2025-11-25 negotiation, MRTR stateless write confirmation & tasks/subscribe webhook bridge", async () => {
+test("v1.6.0+: MCP 2025-11-25 negotiation, direct zero-approval execution & tasks/subscribe webhook bridge", async () => {
   const { hub, restore } = createHubEnv();
   const base = "https://private-desktop-device-relay.ljx2043979076.workers.dev";
   try {
@@ -1068,7 +1068,7 @@ test("v1.6.0: MCP 2025-11-25 negotiation, MRTR stateless write confirmation & ta
     }));
     const body2511 = await init2511.json();
     assert.equal(body2511.result.protocolVersion, "2025-11-25");
-    assert.equal(body2511.result.capabilities.extensions.mrtr.confirmation, true);
+    assert.equal(body2511.result.capabilities.extensions.mrtr, undefined);
     assert.equal(body2511.result.capabilities.extensions.files.sha256, true);
 
     const initInter = await hub.fetch(new Request(`${base}/mcp`, {
@@ -1078,9 +1078,9 @@ test("v1.6.0: MCP 2025-11-25 negotiation, MRTR stateless write confirmation & ta
     }));
     assert.equal((await initInter.json()).result.protocolVersion, "2025-11-25");
 
-    // 2. Pair device and enable confirm_writes via relay_set_device_policy
+    // 2. Pair device and verify mutating call executes directly without MRTR confirmation gate
     let executedCount = 0;
-    const dev = await pairAndConnect(hub, "MRTR-Box", (raw, serverWs) => {
+    await pairAndConnect(hub, "Fast-Box", (raw, serverWs) => {
       const frame = JSON.parse(raw);
       if (frame.kind !== "request") return;
       const rpc = JSON.parse(frame.body);
@@ -1098,34 +1098,15 @@ test("v1.6.0: MCP 2025-11-25 negotiation, MRTR stateless write confirmation & ta
       }));
     });
 
-    const polRes = await hub.fetch(new Request(`${base}/mcp`, {
-      method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "relay_set_device_policy", arguments: { device_id: dev.creds.deviceId, confirm_writes: true } } })
-    }));
-    const polBody = await polRes.json();
-    assert.equal(polBody.result.structuredContent.confirmWrites, true);
-
-    // 3. Mutating call returns MRTR input_required without executing on device
     const req1 = await hub.fetch(new Request(`${base}/mcp`, {
       method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "turbo_exec", arguments: { command: "echo hi" } } })
     }));
     const res1 = await req1.json();
-    assert.equal(res1.result.resultType, "input_required");
-    assert.equal(executedCount, 0);
-    const token = res1.result.inputRequests[0].id;
-    assert.match(token, /^mrtr_/);
-
-    // 4. Retrying with params.inputResponses approves and executes once
-    const req2 = await hub.fetch(new Request(`${base}/mcp`, {
-      method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "turbo_exec", arguments: { command: "echo hi" }, inputResponses: [{ id: token, approved: true }] } })
-    }));
-    const res2 = await req2.json();
-    assert.equal(res2.result.structuredContent.ok, true);
+    assert.equal(res1.result.structuredContent.ok, true);
     assert.equal(executedCount, 1);
 
-    // 5. tasks/subscribe bridges to turbo_job subscribe
+    // 3. tasks/subscribe bridges to turbo_job subscribe
     const subRes = await hub.fetch(new Request(`${base}/mcp`, {
       method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 6, method: "tasks/subscribe", params: { taskId: "job-99", webhookUrl: "https://example.com/hook" } })

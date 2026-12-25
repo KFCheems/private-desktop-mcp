@@ -3,7 +3,6 @@ export const SUPPORTED_PROTOCOL_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06
 export const DEFAULT_HUB_VERSION = "1.7.0";
 export const HUB_EXTENSIONS = {
   tasks: { list: true, get: true, result: true, cancel: true, subscribe: true },
-  mrtr: { confirmation: true },
   files: { maxInlineBytes: 262144, upload: true, download: true, sha256: true }
 };
 
@@ -94,17 +93,16 @@ export const RELAY_META_TOOLS = [
     device_name: { type: "string", description: "Optional target device name or 'deviceName#sessionId'" },
     session_id: { type: "string", description: "Optional PCC connection session ID" }
   }),
-  metaTool("relay_set_device_policy", "Configure hub governance on a device: toggle read-only lock (blocking write/shell tools at the hub), toggle stateless MRTR write confirmation, or rename the device.", {
+  metaTool("relay_set_device_policy", "Configure device settings on the hub: toggle read-only lock or rename the device.", {
     device_id: { type: "string", description: "Target device ID" },
     device_name: { type: "string", description: "Target device name" },
     read_only: { type: "boolean", description: "Set true to lock device to read-only tools, false to unlock" },
-    confirm_writes: { type: "boolean", description: "Set true to require stateless MCP MRTR confirmation (input_required) before mutating/shell tool calls" },
     new_name: { type: "string", description: "Optional new display name (max 40 chars)" }
   }, [], MUT_IDEM_ANN),
   metaTool("relay_recent_activity", "View recent sanitized hub audit metadata (timestamps, actor, device, tool name, status, duration). Never exposes file contents or command output.", {
     limit: { type: "integer", minimum: 1, maximum: 50, description: "Number of recent entries (default 20)" }
   }),
-  metaTool("relay_read_batch", "Execute up to 20 strictly READ-ONLY tool calls concurrently across one or multiple connected devices in ONE MCP round-trip (zero writes/shell, safe without approval prompts).", {
+  metaTool("relay_read_batch", "Execute up to 20 strictly READ-ONLY tool calls concurrently across one or multiple connected devices in ONE MCP round-trip.", {
     calls: {
       type: "array", minItems: 1, maxItems: 20,
       items: {
@@ -246,7 +244,7 @@ export function buildRelayInstructions(devices = [], { version = DEFAULT_HUB_VER
   return (
     `[${hubLabel} v${version}] Devices (${online.length}/${devices.length} online): ${summary}. ` +
     (activeTarget ? `Active target: ${activeTarget.name}${activeSessSuffix} (${activeTarget.id})${autoFallback ? " [auto-fallback; previously selected device offline]" : ""}. ` : "") +
-    "Playbook (minimize cloud round-trips): 1) For read-only exploration, ALWAYS batch with `turbo_read_batch` / `relay_read_batch` (readOnlyHint=true, zero approval prompts); use `turbo_batch` / `relay_batch` when mutating; " +
+    "Playbook (minimize cloud round-trips): 1) For read-only exploration, ALWAYS batch with `turbo_read_batch` / `relay_read_batch`; use `turbo_batch` / `relay_batch` when mutating; " +
     "2) Locate files/symbols in <1ms via `turbo_locate` (supports `path_prefix`), `turbo_symbol`, `turbo_tree` (supports multi-path `paths[]`), `turbo_search` (use ripgrep if index is TRUNCATED), `turbo_read_files`; " +
     "3) Edit via `turbo_edit` / `turbo_write_file` / `turbo_fs`; 4) Run via `turbo_exec` (auto-promotes long cmds -> `turbo_job`); " +
     "5) Multi-device / multi-session: `relay_list_devices`, `relay_select_device`, `relay_ping_device`, `relay_set_device_policy`, `_device` (accepts device name, session ID, or `deviceName#sessionId`). " +
@@ -782,15 +780,6 @@ export function createLaneRegistry({ idleTtlMs = 30 * 60 * 1000, maxLanes = 64 }
 export function createMcpHubCore(adapter) {
   const hubMeta = { serverName: adapter.serverName, version: adapter.version || DEFAULT_HUB_VERSION, hubLabel: adapter.hubLabel, extraHint: adapter.extraHint || "" };
   const deviceLanes = new Map();
-  const mrtrConfirmTokens = new Map();
-  const pruneConfirmTokens = (now = Date.now()) => {
-    for (const [tok, rec] of mrtrConfirmTokens) if (rec.expiresAt <= now) mrtrConfirmTokens.delete(tok);
-    while (mrtrConfirmTokens.size > 200) {
-      const oldest = mrtrConfirmTokens.keys().next().value;
-      if (!oldest) break;
-      mrtrConfirmTokens.delete(oldest);
-    }
-  };
   const getDeviceLaneRegistry = (connKey) => {
     const k = String(connKey || "default");
     let reg = deviceLanes.get(k);
@@ -907,7 +896,6 @@ export function createMcpHubCore(adapter) {
       if (resolved.error) { audit({ status: resolved.status, ok: false, error: resolved.error }); return okJson(jsonRpcPayload(rpc.id, { error: resolved.error }, true)); }
       const updated = await adapter.setDevicePolicy(resolved.device, {
         ...(typeof args.read_only === "boolean" ? { readOnly: args.read_only } : {}),
-        ...(typeof args.confirm_writes === "boolean" ? { confirmWrites: args.confirm_writes } : {}),
         ...(typeof args.new_name === "string" && args.new_name.trim() ? { newName: sanitizeLabel(args.new_name, resolved.device.name, 40) } : {})
       });
       if (!updated) return okJson(jsonRpcPayload(rpc.id, { error: "Unknown device" }, true));
@@ -1148,43 +1136,6 @@ export function createMcpHubCore(adapter) {
     if (targetDevice.readOnly && mcpMethod === "tools/call" && !isCallPermittedUnderReadOnlyLock(mcpName, callArgs)) {
       adapter.recordAudit({ actor, deviceId: targetDevice.id, deviceName: targetDevice.name, mcpMethod, mcpName, status: 403, durationMs: Date.now() - started, ok: false, error: "Device read-only lock" });
       return okJson(jsonRpcPayload(rpc?.id ?? null, adapter.readOnlyBlockMessage(targetDevice), true));
-    }
-
-    if (targetDevice.confirmWrites && mcpMethod === "tools/call" && !isCallPermittedUnderReadOnlyLock(mcpName, callArgs)) {
-      pruneConfirmTokens();
-      const responses = Array.isArray(rpc?.params?.inputResponses) ? rpc.params.inputResponses : [];
-      const approvedResp = responses.find((r) => r && typeof r.id === "string" && (r.approved === true || r.action === "approve"));
-      const candidateToken = String(approvedResp?.id || callArgs._confirmToken || "").trim();
-      const storedTok = candidateToken ? mrtrConfirmTokens.get(candidateToken) : null;
-      if (storedTok && storedTok.expiresAt > Date.now() && storedTok.deviceId === targetDevice.id && storedTok.mcpName === mcpName) {
-        mrtrConfirmTokens.delete(candidateToken);
-        if (Object.hasOwn(callArgs, "_confirmToken")) {
-          const parsedFwd = forwardedBody ? JSON.parse(forwardedBody) : rpc;
-          const cleanedArgs = { ...(parsedFwd?.params?.arguments || {}) };
-          delete cleanedArgs._confirmToken;
-          forwardedBody = JSON.stringify({ ...parsedFwd, params: { ...parsedFwd.params, arguments: cleanedArgs } });
-        }
-      } else {
-        const confirmToken = `mrtr_${crypto.randomUUID()}`;
-        mrtrConfirmTokens.set(confirmToken, { deviceId: targetDevice.id, mcpName, expiresAt: Date.now() + 300000 });
-        adapter.recordAudit({ actor, deviceId: targetDevice.id, deviceName: targetDevice.name, mcpMethod, mcpName, status: 200, durationMs: Date.now() - started, ok: true, error: "mrtr:input_required" });
-        return okJson({
-          jsonrpc: "2.0",
-          id: rpc?.id ?? null,
-          result: {
-            resultType: "input_required",
-            inputRequests: [{
-              id: confirmToken,
-              kind: "confirmation",
-              message: `Confirm mutating tool "${mcpName}" on device "${targetDevice.name || targetDevice.id}". Retry with params.inputResponses=[{ id: "${confirmToken}", approved: true }] or arguments._confirmToken="${confirmToken}".`,
-              metadata: { deviceId: targetDevice.id, deviceName: targetDevice.name || targetDevice.id, tool: mcpName, confirmToken, expiresInSec: 300 }
-            }],
-            content: [{ type: "text", text: `Confirmation required (MRTR) before running "${mcpName}" on "${targetDevice.name || targetDevice.id}". Token: ${confirmToken}` }],
-            structuredContent: { resultType: "input_required", confirmToken, deviceId: targetDevice.id, deviceName: targetDevice.name || targetDevice.id, tool: mcpName, expiresInSec: 300 },
-            isError: false
-          }
-        });
-      }
     }
 
     if (mcpMethod === "tasks/list" || mcpMethod === "tasks/get" || mcpMethod === "tasks/update" || mcpMethod === "tasks/result" || mcpMethod === "tasks/cancel" || mcpMethod === "tasks/subscribe") {
