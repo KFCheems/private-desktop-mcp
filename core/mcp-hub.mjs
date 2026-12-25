@@ -1,6 +1,6 @@
 export const HUB_PROTOCOL_VERSION = 4;
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
-export const DEFAULT_HUB_VERSION = "1.7.0";
+export const DEFAULT_HUB_VERSION = "1.7.1";
 export const HUB_EXTENSIONS = {
   tasks: { list: true, get: true, result: true, cancel: true, subscribe: true },
   files: { maxInlineBytes: 262144, upload: true, download: true, sha256: true }
