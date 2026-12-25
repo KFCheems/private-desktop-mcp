@@ -1,6 +1,6 @@
 export const HUB_PROTOCOL_VERSION = 4;
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
-export const DEFAULT_HUB_VERSION = "1.6.0";
+export const DEFAULT_HUB_VERSION = "1.7.0";
 export const HUB_EXTENSIONS = {
   tasks: { list: true, get: true, result: true, cancel: true, subscribe: true },
   mrtr: { confirmation: true },
@@ -44,7 +44,7 @@ export const READONLY_UPSTREAM_TOOLS = new Set([
   "start_search", "get_more_search_results", "list_searches", "stop_search",
   "list_processes", "list_sessions", "read_process_output",
   "get_config", "get_usage_stats", "get_recent_tool_calls", "get_prompts",
-  "turbo_read_files", "turbo_search", "turbo_sysinfo", "turbo_tree", "turbo_git", "turbo_screenshot",
+  "turbo_read_files", "turbo_search", "turbo_sysinfo", "turbo_tree", "turbo_git", "turbo_screenshot", "turbo_annotate",
   "turbo_locate", "turbo_symbol", "turbo_tailnet_peers", "turbo_read_batch", "turbo_batch"
 ]);
 

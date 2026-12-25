@@ -1,6 +1,6 @@
 {
   "name": "@juexibobi/private-desktop-mcp",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "description": "Ultra-fast zero-hop multi-device local PC MCP bridge for Gemini Web, Claude, Codex & Tailscale Mesh",
   "license": "MIT",
   "type": "module",
@@ -29,6 +29,9 @@
     "core/mcp-hub.mjs",
     "native/pcc-native/Cargo.toml",
     "native/pcc-native/src/main.rs",
+    "native/pcc-overlay/Cargo.toml",
+    "native/pcc-overlay/src/main.rs",
+    "native/pcc-overlay-macos/pcc-overlay.m",
     "gateway.mjs",
     "skills/private-desktop-mcp/SKILL.md",
     "docs/agent-install.md",
@@ -44,6 +47,7 @@
   "scripts": {
     "test": "node --check core/e2ee.mjs && node --check core/mcp-hub.mjs && node --check bin/cli.mjs && node --check bin/workspace-index.mjs && node --check bin/turbo-engine.mjs && node --check bin/local-bridge.mjs && node --check bin/tailscale.mjs && node --check bin/tailscale-node.mjs && node --check bin/tailscale-hub.mjs && node --check bin/policy.mjs && node --check bin/client-setup.mjs && node --check bin/relay-auth.mjs && node --check bin/proxy.mjs && node --check gateway.mjs && node --check worker/index.mjs && node --check worker/auth.mjs && node --test tests/*.test.mjs",
     "build:native": "cargo build --release --manifest-path native/pcc-native/Cargo.toml",
+    "build:overlay": "cargo build --release --manifest-path native/pcc-overlay/Cargo.toml",
     "deploy:worker": "npx wrangler deploy --config wrangler.toml --keep-vars"
   },
   "dependencies": {

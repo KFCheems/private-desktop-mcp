@@ -2,7 +2,9 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
+import net from "node:net";
 import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { runPool, isCallPermittedUnderReadOnlyLock } from "../core/mcp-hub.mjs";
 import { isPathInside, isProtectedException } from "./policy.mjs";
@@ -97,6 +99,30 @@ export const TURBO_TOOLS = [
     mode: { type: "string", enum: ["screen", "window"], description: "Capture full screen (default) or active window" },
     display: S("Optional X11 DISPLAY override on Linux (default env DISPLAY or ':0')"),
     max_bytes: I("Max returned image size in bytes (default 1572864, max 4194304)", 65536, 4194304)
+  }, [], RO),
+  toolDef("turbo_annotate", "Render zero-focus, 100% click-through transparent HUD annotations (boxes, circles, arrows, captions) on the desktop without stealing mouse or keyboard focus.", {
+    action: { type: "string", enum: ["show", "clear", "status", "stop"], description: "Overlay action: show (default), clear, status, or stop daemon" },
+    items: {
+      type: "array",
+      description: "Annotation items to draw on the transparent overlay",
+      items: {
+        type: "object",
+        properties: {
+          type: { type: "string", enum: ["box", "circle", "arrow", "caption"], description: "Primitive type" },
+          x: { type: "number" }, y: { type: "number" }, width: { type: "number" }, height: { type: "number" },
+          radius: { type: "number" }, x1: { type: "number" }, y1: { type: "number" }, x2: { type: "number" }, y2: { type: "number" },
+          normalized: B("If true, coordinates are normalized 0..1 relative to screen dimensions"),
+          label: S("Optional label pill text"), text: S("Caption text (for caption type)"),
+          position: { type: "string", enum: ["top", "bottom", "top-left", "top-right", "bottom-left", "bottom-right"] },
+          color: S("Hex color e.g. '#00E5FF' or '#FF3B30'"),
+          strokeWidth: { type: "number" }, fillOpacity: { type: "number" }
+        },
+        required: ["type"]
+      }
+    },
+    duration_ms: I("Auto-clear duration in milliseconds (default 8000; 0 = persistent until clear)", 0, 300000),
+    clear_existing: B("Replace existing annotations (default true)"),
+    display: S("Optional X11 DISPLAY override on Linux (default env DISPLAY or ':0')")
   }, [], RO)
 ];
 
@@ -1141,6 +1167,100 @@ export function createTurboEngine({
         } finally {
           try { fs.rmSync(pngOut, { force: true }); } catch {}
           try { fs.rmSync(jpgOut, { force: true }); } catch {}
+        }
+      }
+
+      if (name === "turbo_annotate") {
+        const action = String(args.action || "show").toLowerCase();
+        if (platform === "win32") {
+          return formatToolResult({ ok: false, error: "turbo_annotate native click-through HUD currently supports Linux (X11 Rust) and macOS (Cocoa/Metal)", elapsedMs: Date.now() - started }, true);
+        }
+        const uid = typeof process.getuid === "function" ? process.getuid() : 1000;
+        const sockPath = `/tmp/pcc-overlay-${uid}.sock`;
+        const sendOverlayIpc = (payloadObj) => new Promise((resolve, reject) => {
+          const sock = net.createConnection(sockPath);
+          let buf = "";
+          let settled = false;
+          const timer = setTimeout(() => {
+            if (!settled) { settled = true; sock.destroy(); reject(new Error("overlay IPC timeout")); }
+          }, 2500);
+          sock.on("connect", () => {
+            sock.write(JSON.stringify(payloadObj) + "\n");
+          });
+          sock.on("data", (chunk) => {
+            buf += chunk.toString("utf8");
+            const nl = buf.indexOf("\n");
+            if (nl !== -1 && !settled) {
+              settled = true; clearTimeout(timer); sock.end();
+              try { resolve(JSON.parse(buf.slice(0, nl))); } catch { resolve({ ok: true, raw: buf.slice(0, nl) }); }
+            }
+          });
+          sock.on("error", (err) => {
+            if (!settled) { settled = true; clearTimeout(timer); reject(err); }
+          });
+          sock.on("close", () => {
+            if (!settled) {
+              settled = true; clearTimeout(timer);
+              if (buf.trim()) {
+                try { resolve(JSON.parse(buf.trim())); } catch { resolve({ ok: true, raw: buf.trim() }); }
+              } else {
+                reject(new Error("overlay socket closed without response"));
+              }
+            }
+          });
+        });
+
+        const resolveOverlayBin = () => {
+          const here = path.dirname(fileURLToPath(import.meta.url));
+          const repoRoot = path.resolve(here, "..");
+          const configBin = path.join(os.homedir(), ".config", "private-desktop-mcp", "bin");
+          const candidates = platform === "darwin"
+            ? [
+                path.join(configBin, "pcc-overlay-macos"),
+                path.join(repoRoot, "native", "pcc-overlay-macos", "pcc-overlay-macos"),
+                "/usr/local/bin/pcc-overlay-macos"
+              ]
+            : [
+                path.join(configBin, "pcc-overlay"),
+                path.join(repoRoot, "native", "pcc-overlay", "target", "release", "pcc-overlay"),
+                "/usr/local/bin/pcc-overlay"
+              ];
+          return candidates.find((p) => { try { fs.accessSync(p, fs.constants.X_OK); return true; } catch { return false; } }) || null;
+        };
+
+        const payload = {
+          action,
+          ...(Array.isArray(args.items) ? { items: args.items } : {}),
+          ...(args.duration_ms !== undefined ? { duration_ms: Number(args.duration_ms) } : {}),
+          ...(args.clear_existing !== undefined ? { clear_existing: Boolean(args.clear_existing) } : {})
+        };
+
+        try {
+          const resp = await sendOverlayIpc(payload);
+          return formatToolResult({ ...resp, elapsedMs: Date.now() - started }, !resp?.ok, `[overlay ${action}] ${JSON.stringify(resp)}`);
+        } catch {
+          if (action === "clear" || action === "stop") {
+            return formatToolResult({ ok: true, action, running: false, activeCount: 0, elapsedMs: Date.now() - started }, false, `[overlay ${action}] daemon not running`);
+          }
+          const binPath = resolveOverlayBin();
+          if (!binPath) {
+            const hint = platform === "darwin"
+              ? "clang -fobjc-arc -O2 -framework Cocoa -framework QuartzCore native/pcc-overlay-macos/pcc-overlay.m -o ~/.config/private-desktop-mcp/bin/pcc-overlay-macos"
+              : "npm run build:overlay";
+            return formatToolResult({ ok: false, error: `Overlay binary not built yet. Build with: ${hint}`, elapsedMs: Date.now() - started }, true);
+          }
+          const env = { ...process.env };
+          if (platform !== "darwin") env.DISPLAY = String(args.display || process.env.DISPLAY || ":0");
+          const child = spawn(binPath, ["--daemon"], { detached: true, stdio: "ignore", env });
+          child.unref();
+          for (let i = 0; i < 20; i++) {
+            await new Promise((r) => setTimeout(r, 40));
+            try {
+              const resp = await sendOverlayIpc(payload);
+              return formatToolResult({ ...resp, spawned: true, elapsedMs: Date.now() - started }, !resp?.ok, `[overlay ${action} (spawned)] ${JSON.stringify(resp)}`);
+            } catch {}
+          }
+          return formatToolResult({ ok: false, error: `Started overlay daemon (${binPath}) but IPC socket ${sockPath} did not respond`, elapsedMs: Date.now() - started }, true);
         }
       }
 

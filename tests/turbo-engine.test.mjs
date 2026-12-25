@@ -263,9 +263,10 @@ test("TurboEngine supports turbo_write_file, turbo_fs, auto-async turbo_exec pro
   const engine = createTurboEngine({ policy, defaultYieldAfterMs: 150 });
 
   try {
-    // 1. Lean default schema advertises only the 16 orthogonal Turbo tools (no legacy bloat)
+    // 1. Lean default schema advertises only the 17 orthogonal Turbo tools (no legacy bloat)
     const advertised = engine.getAdvertisedTools({ gatewayReady: false });
-    assert.equal(advertised.length, 16);
+    assert.equal(advertised.length, 17);
+    assert.ok(advertised.some((t) => t.name === "turbo_annotate"));
     assert.ok(advertised.some((t) => t.name === "turbo_file_transfer"));
     assert.ok(advertised.some((t) => t.name === "turbo_read_batch"));
     assert.ok(advertised.some((t) => t.name === "turbo_git"));
@@ -467,6 +468,29 @@ test("v1.6.0: turbo_file_transfer (inline + out-of-band SHA-256) and turbo_exec 
   } finally {
     engine.shutdown();
     await new Promise((r) => hookServer.close(r));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v1.7.0: turbo_annotate is advertised as read-only and cleanly handles clear/status", async () => {
+  const { isCallPermittedUnderReadOnlyLock } = await import("../core/mcp-hub.mjs");
+  assert.equal(isCallPermittedUnderReadOnlyLock("turbo_annotate", { action: "show", items: [] }), true);
+  assert.equal(isCallPermittedUnderReadOnlyLock("turbo_annotate", { action: "clear" }), true);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pcc-annotate-test-"));
+  const engine = createTurboEngine({ allowedDirs: [tmpDir], defaultCwd: tmpDir, platform: process.platform });
+  try {
+    const advertised = engine.getAdvertisedTools();
+    const annTool = advertised.find((t) => t.name === "turbo_annotate");
+    assert.ok(annTool, "turbo_annotate should be advertised");
+    assert.equal(annTool.annotations.readOnlyHint, true);
+
+    const clearRes = await engine.executeTool("turbo_annotate", { action: "clear" });
+    assert.equal(clearRes.isError, false);
+    assert.equal(clearRes.structuredContent.ok, true);
+    assert.equal(clearRes.structuredContent.activeCount, 0);
+  } finally {
+    engine.shutdown();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

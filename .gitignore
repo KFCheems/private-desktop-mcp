@@ -7,6 +7,8 @@ dist/
 **/device.json
 **/e2ee-key.json
 native/pcc-native/target/
+native/pcc-overlay/target/
+native/pcc-overlay-macos/pcc-overlay-macos
 .wrangler/
 *token*
 *.pem
