@@ -1,6 +1,41 @@
 # Private Desktop MCP
 
-Self-hosted, **Agent-Native** multi-device [Model Context Protocol](https://modelcontextprotocol.io/) bridge for Desktop Commander (and optional additional local MCP servers) supporting **Cloudflare Workers**, **Tailscale P2P / Tailnet Mesh Hub (zero cloud)**, and **Hybrid dual-transport**.
+Self-hosted, **Agent-Native** multi-device [Model Context Protocol](https://modelcontextprotocol.io/) bridge powered by a **Pure-Rust single-binary desktop agent (`pcc v2.0.0`, ~5–6 MiB, ~15 MiB RSS)** and a **Cloudflare Workers + Durable Objects** edge relay (plus optional **Tailscale P2P / Tailnet Mesh Hub**).
+
+## Quick Install (`pcc v2.0.0` Pure-Rust Single Binary — Recommended)
+
+Zero Node.js, zero npm, zero Python, zero OpenSSL system dependencies. Automatically verifies `.sha256` checksums and reuses your existing `PrivateDesktopMCP/device.json` pairing with zero re-pairing.
+
+**Linux / macOS (x64 & arm64):**
+```bash
+curl -fsSL https://raw.githubusercontent.com/KFCheems/private-desktop-mcp/main/install.sh | bash
+```
+
+**Windows (PowerShell x64):**
+```powershell
+irm https://raw.githubusercontent.com/KFCheems/private-desktop-mcp/main/install.ps1 | iex
+```
+
+**Run & Self-Upgrade:**
+```bash
+pcc            # Connect to Cloudflare Relay (default: `pcc up`)
+pcc status     # Inspect local config, device ID, and engine version
+pcc upgrade    # Fetch latest GitHub Release, verify SHA-256, atomic self-replace
+```
+
+### What's New in `v2.0.0` (Pure-Rust Architecture Rewrite — `crates/pcc/`)
+
+| Metric | Legacy Node.js `v1.8.0` | Pure-Rust `v2.0.0` (`pcc-rust-v2`) | Improvement |
+| :--- | :--- | :--- | :--- |
+| **Distribution** | Node.js 20+ + npm package tree | Single static binary (**4.9–6.3 MiB**) | Zero runtime deps |
+| **Live RSS (12k-file index)** | ~532 MiB (Linux) / ~65 MiB (Win idle) | **~14.5–15.7 MiB** (Win & Linux) | **Up to ~35× lower RAM** |
+| **12,000-File Workspace Index** | Multi-second / external helper | **217–364 ms** in-process | Native Rust walker |
+| **TLS & Crypto** | OpenSSL / Node WebCrypto | Pure-Rust `rustls` + `x25519-dalek` + `aes-gcm` | Zero OpenSSL deps |
+
+- **17 In-Process Tokio Tools (`crates/pcc/src/tools/`)**: `turbo_tree`, `turbo_read_files` (O(1) reverse-seek tail, inline images, zero-dep ZIP/XML `.docx`/`.xlsx`/`.pptx`/`.pdf`), `turbo_write_file`, `turbo_edit` (atomic multi-hunk, CRLF, `expected_replacements`, O(N) fuzzy diff), `turbo_fs`, `turbo_locate`, `turbo_symbol`, `turbo_search` (ripgrep + Rust fallback), `turbo_exec`, `turbo_job` (POSIX libc PTY + Windows ConPTY + smart `interact` + `kill_pid`), `turbo_git`, `turbo_sysinfo` (Linux `/proc`, macOS `ps`, Windows `tasklist` + 4 MiB rotating `tool-history.jsonl`), `turbo_screenshot`, `turbo_annotate` (HUD Unix socket), `turbo_file_transfer` (streaming SHA-256), `turbo_batch`, and `turbo_read_batch`.
+- **Transport & Security**: Native HTTP `CONNECT` proxy tunneling (`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY`), Wire Gzip (`x-pcc-accept-encoding: gzip`), and full zero-knowledge E2EE (`--e2ee`: X25519 + HKDF-SHA256 `pcc-e2ee-v1` + AES-256-GCM wire-compatible with `core/e2ee.mjs`).
+- **4-Platform Automated Releases (`.github/workflows/release-rust.yml`)**: Prebuilt `pcc-linux-x64`, `pcc-linux-arm64`, `pcc-darwin-arm64`, and `pcc-windows-x64.exe` binaries with `.sha256` manifests on every `v2*` tag.
+- **Cloudflare Worker (`worker/index.mjs`)**: Remains lightweight Edge JS on Cloudflare Workers + Durable Objects, 100% wire-compatible with both `v2.0.0` Rust and legacy `v1.8.0` Node agents.
 
 **Transports:**
 - **Tailscale P2P & Mesh Hub (Zero Cloud)**: End-to-end encrypted WireGuard direct connections via `tailscale serve` HTTPS (`*.ts.net:8443`) or direct Tailnet IPv4 (`100.x.y.z:8718` + `whois` verification), with automatic zero-pairing multi-device discovery via `private-desktop-mcp hub`.
@@ -49,9 +84,11 @@ Each release gets its own immutable npm version. **Do not overwrite a fixed `.tg
 
 Run Google's web-only Gemini models directly against your local Windows / macOS / Linux PC with minimal steps and maximum speed:
 
-1. **Install once globally (optional, gives you the instant 3-letter `pcc` command with zero `npx` delay)**:
+1. **Install the pure-Rust `pcc` single binary** (one command, ~5–6 MiB, zero Node.js required):
    ```bash
-   npm i -g @juexibobi/private-desktop-mcp
+   # Linux / macOS
+   curl -fsSL https://raw.githubusercontent.com/KFCheems/private-desktop-mcp/main/install.sh | bash
+   # Windows PowerShell: irm https://raw.githubusercontent.com/KFCheems/private-desktop-mcp/main/install.ps1 | iex
    ```
 2. **Bind in Gemini Web** ("连接到 MCP 服务器"):
    - **MCP 服务器网址**: `https://private-desktop-device-relay.ljx2043979076.workers.dev/mcp`
