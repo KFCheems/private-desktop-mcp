@@ -117,14 +117,14 @@ export const RELAY_META_TOOLS = [
       }
     }
   }, ["calls"], RO_ANN),
-  metaTool("relay_batch", "Execute up to 20 tool calls (including writes/shell) across one or multiple connected desktop devices in ONE single MCP round-trip (parallel by default, or sequential pipeline with sequential=true + stop_on_error=true for edit->build->test->deploy in ONE approval).", {
+  metaTool("relay_batch", "Execute up to 20 tool calls (including writes/shell) across one or multiple connected desktop devices in ONE single MCP round-trip (parallel by default, or sequential pipeline with sequential=true + ${steps[i].trim} variable passing + stop_on_error=true for edit->build->test->deploy in ONE approval).", {
     calls: {
       type: "array", minItems: 1, maxItems: 20,
       items: {
         type: "object",
         properties: {
           tool: { type: "string", description: "Tool name to execute" },
-          arguments: { type: "object", description: "Arguments object for the tool" },
+          arguments: { type: "object", description: "Arguments object for the tool (supports ${steps[i].text}, ${steps[i].trim}, ${steps[i].first_line}, ${steps[i].last_line}, ${steps[i].json.key} when sequential=true)" },
           device: { type: "string", description: "Optional target device ID or name (overrides selected device)" }
         },
         required: ["tool"]
@@ -133,7 +133,15 @@ export const RELAY_META_TOOLS = [
     sequential: { type: "boolean", description: "Execute calls strictly in order as a pipeline instead of in parallel (default false). Ideal for multi-step workflows in ONE approval." },
     stop_on_error: { type: "boolean", description: "When sequential=true, abort remaining calls on first failure (default true)." },
     continue_on_error: { type: "boolean", description: "Alias for stop_on_error=false." }
-  }, ["calls"], { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true })
+  }, ["calls"], { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }),
+  metaTool("relay_transfer", "Zero-Token cross-device streaming binary/text file transfer between any two online desktop nodes with per-chunk and end-to-end SHA-256 verification (file bytes never enter LLM context).", {
+    source_device: { type: "string", description: "Source device ID, name, or session (e.g. 'kfcheemsFedora')" },
+    source_path: { type: "string", description: "Source file path on source_device" },
+    dest_device: { type: "string", description: "Destination device ID, name, or session (e.g. 'DESKTOP-TT4QAPO')" },
+    dest_path: { type: "string", description: "Destination file path on dest_device" },
+    chunk_size: { type: "integer", minimum: 16384, maximum: 2097152, description: "Chunk size in bytes (default 524288 = 512 KiB)" },
+    verify: { type: "boolean", description: "Verify final destination SHA-256 against source SHA-256 (default true)" }
+  }, ["source_device", "source_path", "dest_device", "dest_path"], { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true })
 ];
 
 export const RELAY_RESOURCES = [
@@ -249,10 +257,11 @@ export function buildRelayInstructions(devices = [], { version = DEFAULT_HUB_VER
     `[${hubLabel} v${version}] Devices (${online.length}/${devices.length} online): ${summary}. ` +
     (activeTarget ? `Active target: ${activeTarget.name}${activeSessSuffix} (${activeTarget.id})${autoFallback ? " [auto-fallback; previously selected device offline]" : ""}. ` : "") +
     "Playbook (minimize cloud round-trips & approval prompts): 1) Read-only exploration: ALWAYS batch with `turbo_read_batch` / `relay_read_batch` (readOnlyHint=true, zero-friction); " +
-    "2) Multi-step write/edit/build/test/deploy workflows: ALWAYS pack dependent steps into ONE `turbo_batch(sequential:true)` or `relay_batch(sequential:true)` call so the user approves ONCE per workflow (stop_on_error=true by default); " +
-    "3) Locate files/symbols in <1ms via `turbo_locate` (supports `path_prefix`), `turbo_symbol`, `turbo_tree` (supports multi-path `paths[]`), `turbo_search` (use ripgrep if index is TRUNCATED), `turbo_read_files`; " +
-    "4) Edit via `turbo_edit` / `turbo_write_file` / `turbo_fs`; 5) Run via `turbo_exec` (auto-promotes long cmds -> `turbo_job`); " +
-    "6) Multi-device / multi-session: `relay_list_devices`, `relay_select_device`, `relay_ping_device`, `relay_set_device_policy`, `_device` (accepts device name, session ID, or `deviceName#sessionId`). " +
+    "2) Multi-step write/edit/build/test/deploy workflows: ALWAYS pack dependent steps into ONE `turbo_batch(sequential:true, checkpoint:true)` or `relay_batch(sequential:true)` call (supports `${steps[i].trim}` / `${steps[i].json.key}` variable passing & `rollback_on_error:true`) so the user approves ONCE per workflow; " +
+    "3) Cross-device file copy: ALWAYS use `relay_transfer` (zero-Token streaming with SHA-256 verification) instead of base64 in chat; " +
+    "4) Desktop GUI control: `turbo_screenshot` + `turbo_gui` (`windows`, `focus`, `ui_tree`, `click`, `type_text`, `hotkey`) + `turbo_clipboard`; " +
+    "5) Files/data/config: `turbo_locate`, `turbo_symbol`, `turbo_tree`, `turbo_search`, `turbo_read_files` (also fetches http(s) URLs), `turbo_edit`, `turbo_patch_data`, `turbo_checkpoint`, `turbo_config`; " +
+    "6) Multi-device: `relay_list_devices`, `relay_select_device`, `relay_ping_device`, `relay_set_device_policy`, `_device`. " +
     "Resources `relay://devices`, `relay://status`, `relay://audit` are always available." + (extraHint ? ` ${extraHint}` : "")
   );
 }
@@ -999,6 +1008,44 @@ export function createMcpHubCore(adapter) {
       };
 
       if (sequential) {
+        const stepTexts = [];
+        const stripExecHdr = (s) => (s.startsWith("[EXIT ") && s.includes("\n") ? s.slice(s.indexOf("\n") + 1) : s);
+        const interpVars = (val) => {
+          if (typeof val === "string") {
+            if (!val.includes("${steps[")) return val;
+            return val.replace(/\$\{steps\[(\d+)\]\.(text|trim|first_line|last_line|json\.[A-Za-z0-9_.-]+)\}/g, (m, iStr, expr) => {
+              const raw = stepTexts[Number(iStr)];
+              if (raw === undefined) return m;
+              if (expr === "text") return raw;
+              const body = stripExecHdr(raw);
+              if (expr === "trim") return body.trim();
+              if (expr === "first_line") return (body.split(/\r?\n/)[0] || "").trim();
+              if (expr === "last_line") return (body.split(/\r?\n/).reverse().find((l) => l.trim()) || "").trim();
+              if (expr.startsWith("json.")) {
+                try {
+                  let cur = JSON.parse(body.trim());
+                  for (const seg of expr.slice(5).split(".")) {
+                    if (cur && typeof cur === "object" && seg in cur) cur = cur[seg];
+                    else return m;
+                  }
+                  return typeof cur === "string" ? cur : JSON.stringify(cur);
+                } catch { return m; }
+              }
+              return m;
+            });
+          }
+          if (Array.isArray(val)) return val.map(interpVars);
+          if (val && typeof val === "object") {
+            const out = {};
+            for (const [k, v] of Object.entries(val)) out[k] = interpVars(v);
+            return out;
+          }
+          return val;
+        };
+        const recordStepText = (idx) => {
+          const r = results[idx];
+          stepTexts[idx] = typeof r?.text === "string" ? r.text : (r?.structuredContent !== undefined ? JSON.stringify(r.structuredContent) : "");
+        };
         let failedIdx = -1;
         let i = 0;
         while (i < prepared.length) {
@@ -1006,17 +1053,20 @@ export function createMcpHubCore(adapter) {
           if (failedIdx >= 0) {
             skippedCount++;
             results[item.index] = { index: item.index, tool: item.subTool, device: item.subDevice || null, ok: false, skipped: true, error: `Skipped due to earlier failure at step #${failedIdx}`, elapsedMs: 0 };
+            stepTexts[item.index] = "";
             i++;
             continue;
           }
           if (!item.subTool || item.subTool === "relay_batch" || item.subTool === "relay_read_batch") {
             results[item.index] = { index: item.index, tool: item.subTool, device: item.subDevice || null, ok: false, error: `Invalid or nested ${name} tool`, elapsedMs: 0 };
+            stepTexts[item.index] = "";
             if (stopOnError) { stoppedEarly = true; failedIdx = item.index; }
             i++;
             continue;
           }
-          // Coalesce contiguous turbo_* calls targeting the same online non-E2EE session into 1 sequential turbo_batch frame
-          const canCoalesce = (it) => !RELAY_META_NAMES.has(it.subTool) && it.subTool.startsWith("turbo_") && it.subTool !== "turbo_batch" && it.subTool !== "turbo_read_batch";
+          // Coalesce contiguous turbo_* calls targeting the same online non-E2EE session when no cross-step vars reference earlier outside steps
+          const hasStepRef = (it) => JSON.stringify(it.subArgs || {}).includes("${steps[");
+          const canCoalesce = (it) => !RELAY_META_NAMES.has(it.subTool) && it.subTool.startsWith("turbo_") && it.subTool !== "turbo_batch" && it.subTool !== "turbo_read_batch" && !hasStepRef(it);
           const resolveKey = (it) => {
             const explicitTarget = it.subDevice || (typeof it.subArgs._device === "string" ? it.subArgs._device.trim() : "");
             const dev = explicitTarget ? resolveDeviceFromList(preloadedDevices, explicitTarget).device : defaultResolved;
@@ -1062,6 +1112,7 @@ export function createMcpHubCore(adapter) {
                       index: it.index, tool: it.subTool, device: it.subDevice || null, ok, ...(skipped ? { skipped: true } : {}), status: ok ? 200 : 500, elapsedMs: r?.elapsedMs ?? (Date.now() - grpStart),
                       ...(r?.structuredContent !== undefined ? { structuredContent: r.structuredContent } : r?.error ? { error: r.error } : { text: r?.text || "" })
                     };
+                    recordStepText(it.index);
                     if (!ok && !skipped && stopOnError && failedIdx < 0) {
                       stoppedEarly = true;
                       failedIdx = it.index;
@@ -1074,9 +1125,12 @@ export function createMcpHubCore(adapter) {
                   if (failedIdx >= 0) {
                     skippedCount++;
                     results[it.index] = { index: it.index, tool: it.subTool, device: it.subDevice || null, ok: false, skipped: true, error: `Skipped due to earlier failure at step #${failedIdx}`, elapsedMs: 0 };
+                    stepTexts[it.index] = "";
                     continue;
                   }
+                  it.subArgs = interpVars(it.subArgs);
                   const ok = await runSingleItem(it);
+                  recordStepText(it.index);
                   if (!ok && stopOnError) { stoppedEarly = true; failedIdx = it.index; }
                 }
               }
@@ -1084,7 +1138,9 @@ export function createMcpHubCore(adapter) {
               continue;
             }
           }
+          item.subArgs = interpVars(item.subArgs);
           const ok = await runSingleItem(item);
+          recordStepText(item.index);
           if (!ok && stopOnError) { stoppedEarly = true; failedIdx = item.index; }
           i++;
         }
@@ -1182,6 +1238,75 @@ export function createMcpHubCore(adapter) {
       }, okCount === 0 && results.length > 0);
       if (forwardedImages.length > 0) payload.result.content.push(...forwardedImages);
       return okJson(payload);
+    }
+    if (name === "relay_transfer") {
+      const srcDev = String(args.source_device || "").trim();
+      const srcPath = String(args.source_path || "").trim();
+      const dstDev = String(args.dest_device || "").trim();
+      const dstPath = String(args.dest_path || "").trim();
+      const chunkSize = Math.min(2097152, Math.max(16384, Number(args.chunk_size) || 524288));
+      const verify = args.verify !== false;
+      if (!srcDev || !srcPath || !dstDev || !dstPath) {
+        return okJson(jsonRpcPayload(rpc.id, { error: "source_device, source_path, dest_device, and dest_path are required" }, true));
+      }
+      const preloadedDevices = await adapter.listDevices({ refresh: true });
+      const mcpSessionId = String(headers?.["mcp-session-id"] || "").trim();
+      const subHeaders = { "content-type": "application/json", accept: "application/json", ...(mcpSessionId ? { "mcp-session-id": mcpSessionId } : {}), ...(headers?.["mcp-protocol-version"] ? { "mcp-protocol-version": headers["mcp-protocol-version"] } : {}) };
+      const callNode = async (dev, toolArgs) => {
+        const res = await handleMcp({
+          method: "POST", headers: subHeaders,
+          body: JSON.stringify({ jsonrpc: "2.0", id: `xfer-${crypto.randomUUID()}`, method: "tools/call", params: { name: "turbo_file_transfer", arguments: { _device: dev, ...toolArgs } } }),
+          actor, signal, preloadedDevices
+        });
+        let p = null;
+        try { p = JSON.parse(res.body || "{}"); } catch {}
+        if ((res.status || 500) >= 400 || p?.error || p?.result?.isError) {
+          throw new Error(p?.result?.content?.[0]?.text || p?.error?.message || `Transfer call failed on ${dev}`);
+        }
+        const txt = p?.result?.content?.[0]?.text || "{}";
+        return JSON.parse(txt);
+      };
+      try {
+        const st = await callNode(srcDev, { action: "stat", path: srcPath });
+        const totalSize = Number(st.size || 0);
+        const sourceSha = String(st.sha256 || "");
+        let offset = 0;
+        let chunks = 0;
+        while (offset < totalSize || (totalSize === 0 && chunks === 0)) {
+          const dl = await callNode(srcDev, { action: "download", path: srcPath, offset, length: chunkSize });
+          const b64 = String(dl.dataBase64 || "");
+          const bytesRead = Number(dl.bytesRead || 0);
+          await callNode(dstDev, {
+            action: "upload",
+            path: dstPath,
+            data_base64: b64,
+            sha256: String(dl.chunkSha256 || ""),
+            append: chunks > 0
+          });
+          offset += bytesRead;
+          chunks++;
+          if (dl.eof || bytesRead === 0) break;
+        }
+        let destSha = "";
+        let verified = false;
+        if (verify) {
+          const dstStat = await callNode(dstDev, { action: "stat", path: dstPath });
+          destSha = String(dstStat.sha256 || "");
+          verified = Boolean(sourceSha && destSha && sourceSha.toLowerCase() === destSha.toLowerCase());
+          if (!verified) {
+            throw new Error(`End-to-end SHA-256 mismatch: source=${sourceSha} dest=${destSha}`);
+          }
+        }
+        audit({ status: 200, ok: true });
+        return okJson(jsonRpcPayload(rpc.id, {
+          ok: true, sourceDevice: srcDev, sourcePath: srcPath, destDevice: dstDev, destPath: dstPath,
+          bytes: totalSize, chunks, sourceSha256: sourceSha, ...(verify ? { destSha256: destSha, verified } : {}),
+          elapsedMs: Date.now() - started
+        }));
+      } catch (err) {
+        audit({ status: 500, ok: false });
+        return okJson(jsonRpcPayload(rpc.id, { ok: false, error: String(err?.message || err), elapsedMs: Date.now() - started }, true));
+      }
     }
     return okJson(jsonRpcPayload(rpc.id, { error: "Unknown relay tool" }, true));
   }

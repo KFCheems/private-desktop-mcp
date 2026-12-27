@@ -145,7 +145,7 @@ pub async fn run_relay_loop(
                     "context": {
                         "username": username(),
                         "shell": std::env::var("SHELL").unwrap_or_else(|_| "sh".to_string()),
-                        "cwd": bridge.engine.cwd.display().to_string(),
+                        "cwd": bridge.engine.current_cwd().display().to_string(),
                         "homeDir": crate::config::home_dir().display().to_string(),
                         "nativeEngine": "pcc-rust-v2",
                         "ripgrep": true,
@@ -166,7 +166,7 @@ pub async fn run_relay_loop(
                     cfg.session_id,
                     platform_name(),
                     arch_name(),
-                    bridge.engine.cwd.display(),
+                    bridge.engine.current_cwd().display(),
                     idx_stats.files,
                     idx_stats.symbols
                 );

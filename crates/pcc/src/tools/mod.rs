@@ -1,18 +1,23 @@
+pub mod checkpoint;
 pub mod exec;
 pub mod fs;
 pub mod git;
+pub mod gui;
 pub mod media;
 pub mod sysinfo;
+pub mod system_extra;
 
 use crate::config::HistoryStore;
 use crate::index::WorkspaceIndex;
 use crate::policy::Policy;
 use crate::protocol::mcp_text_result;
+use checkpoint::{collect_mutated_paths, CheckpointManager};
 use exec::JobManager;
 use futures_util::future::join_all;
+use regex::Regex;
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Instant;
 
 const READ_ONLY_BATCH_TOOLS: &[&str] = &[
@@ -28,22 +33,32 @@ const READ_ONLY_BATCH_TOOLS: &[&str] = &[
 ];
 
 pub struct ToolEngine {
-    pub cwd: PathBuf,
-    pub policy: Policy,
+    pub cwd: RwLock<PathBuf>,
+    pub policy: RwLock<Policy>,
     pub index: Arc<WorkspaceIndex>,
     pub jobs: JobManager,
     pub history: Arc<HistoryStore>,
+    pub checkpoints: CheckpointManager,
 }
 
 impl ToolEngine {
     pub fn new(cwd: PathBuf, policy: Policy, index: Arc<WorkspaceIndex>, history: Arc<HistoryStore>) -> Self {
         Self {
-            cwd,
-            policy,
+            cwd: RwLock::new(cwd),
+            policy: RwLock::new(policy),
             index,
             jobs: JobManager::new(),
             history,
+            checkpoints: CheckpointManager::new(),
         }
+    }
+
+    pub fn current_cwd(&self) -> PathBuf {
+        self.cwd.read().unwrap().clone()
+    }
+
+    pub fn current_policy(&self) -> Policy {
+        self.policy.read().unwrap().clone()
     }
 
     pub fn manifest(&self) -> Vec<Value> {
@@ -64,11 +79,11 @@ impl ToolEngine {
                     "sizes": { "type": "boolean" }
                 }
             }), &ro),
-            tool_def("turbo_read_files", "Zero-hop parallel multi-file reader with line slicing, O(1) negative-offset tail reading, inline images, and native zero-dep Office/PDF extraction.", json!({
+            tool_def("turbo_read_files", "Zero-hop parallel multi-file & HTTP(S) URL reader with line slicing, O(1) negative-offset tail reading, inline images, and native zero-dep Office/PDF extraction.", json!({
                 "type": "object",
                 "required": ["paths"],
                 "properties": {
-                    "paths": { "type": "array" },
+                    "paths": { "type": "array", "description": "Local file paths, slice objects, or http(s):// URLs" },
                     "line_numbers": { "type": "boolean" },
                     "max_total_bytes": { "type": "integer" }
                 }
@@ -91,6 +106,26 @@ impl ToolEngine {
                     "dry_run": { "type": "boolean" }
                 }
             }), &wr),
+            tool_def("turbo_patch_data", "Structured JSON / TOML / ENV / INI key-path patcher (set, delete, merge) without fragile whitespace matching.", json!({
+                "type": "object",
+                "required": ["path", "ops"],
+                "properties": {
+                    "path": { "type": "string" },
+                    "format": { "type": "string", "enum": ["auto", "json", "toml", "env"] },
+                    "ops": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["key"],
+                            "properties": {
+                                "op": { "type": "string", "enum": ["set", "delete", "merge"] },
+                                "key": { "type": "string", "description": "Dot-separated path for JSON (e.g. a.b.c) or key name for TOML/ENV" },
+                                "value": {}
+                            }
+                        }
+                    }
+                }
+            }), &wr),
             tool_def("turbo_fs", "Fast native filesystem operations: mkdir, move, copy, delete, or stat.", json!({
                 "type": "object",
                 "required": ["op", "path"],
@@ -99,6 +134,16 @@ impl ToolEngine {
                     "path": { "type": "string" },
                     "dest": { "type": "string" },
                     "recursive": { "type": "boolean" }
+                }
+            }), &wr),
+            tool_def("turbo_checkpoint", "Transactional file snapshot & instant atomic rollback (create, list, restore, delete, clear) with zero Git pollution.", json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["create", "list", "restore", "delete", "clear"] },
+                    "checkpoint_id": { "type": "string" },
+                    "label": { "type": "string" },
+                    "paths": { "type": "array", "items": { "type": "string" } }
                 }
             }), &wr),
             tool_def("turbo_locate", "Sub-millisecond fuzzy file path locator backed by live in-memory Rust index.", json!({
@@ -127,7 +172,7 @@ impl ToolEngine {
                     "max_results": { "type": "integer" }
                 }
             }), &ro),
-            tool_def("turbo_exec", "Direct shell or real interactive POSIX PTY execution with smart auto-async promotion.", json!({
+            tool_def("turbo_exec", "Direct shell or real interactive POSIX PTY / Windows ConPTY execution with smart auto-async promotion.", json!({
                 "type": "object",
                 "required": ["command"],
                 "properties": {
@@ -181,6 +226,23 @@ impl ToolEngine {
                     "history_limit": { "type": "integer" }
                 }
             }), &ro),
+            tool_def("turbo_clipboard", "Cross-platform desktop clipboard bridge (read, write, clear).", json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["read", "write", "clear"] },
+                    "text": { "type": "string" }
+                }
+            }), &wr),
+            tool_def("turbo_config", "Live runtime configuration inspector & hot-updater (get or set cwd, dlp, add_allow_dir, readonly lock) without restarting pcc.", json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["get", "set"] },
+                    "cwd": { "type": "string" },
+                    "dlp": { "type": "boolean" },
+                    "readonly": { "type": "boolean" },
+                    "add_allow_dir": { "type": "string" }
+                }
+            }), &wr),
             tool_def("turbo_screenshot", "Capture a desktop screenshot and return it as an inline PNG image block.", json!({
                 "type": "object",
                 "properties": { "max_bytes": { "type": "integer" } }
@@ -189,6 +251,22 @@ impl ToolEngine {
                 "type": "object",
                 "properties": { "items": { "type": "array" }, "duration_ms": { "type": "integer" } }
             }), &ro),
+            tool_def("turbo_gui", "Cross-platform desktop GUI control & Accessibility UI tree inspector (windows, focus, ui_tree, click, double_click, right_click, move, drag, scroll, type_text, hotkey).", json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["windows", "focus", "ui_tree", "click", "double_click", "right_click", "move", "drag", "scroll", "type_text", "hotkey"] },
+                    "title": { "type": "string" },
+                    "x": { "type": "integer" },
+                    "y": { "type": "integer" },
+                    "to_x": { "type": "integer" },
+                    "to_y": { "type": "integer" },
+                    "delta": { "type": "integer" },
+                    "text": { "type": "string" },
+                    "keys": { "type": "string" },
+                    "max_nodes": { "type": "integer" }
+                }
+            }), &wr),
             tool_def("turbo_file_transfer", "Streaming SHA-256 verified file transfer (stat, chunked download, or upload).", json!({
                 "type": "object",
                 "required": ["action", "path"],
@@ -207,21 +285,24 @@ impl ToolEngine {
                 "required": ["calls"],
                 "properties": { "calls": { "type": "array" } }
             }), &ro),
-            tool_def("turbo_batch", "Execute up to 32 local tool calls in ONE MCP round-trip (parallel by default, or sequential pipeline with sequential=true + stop_on_error=true for edit->build->test->commit in a single approval). Use turbo_read_batch for strictly read-only batches.", json!({
+            tool_def("turbo_batch", "Execute up to 32 local tool calls in ONE MCP round-trip (parallel by default, or sequential pipeline with sequential=true, ${steps[i].trim} variable passing, and checkpoint=true / rollback_on_error=true atomic file rollback in ONE approval).", json!({
                 "type": "object",
                 "required": ["calls"],
                 "properties": {
                     "calls": { "type": "array" },
-                    "sequential": { "type": "boolean", "description": "Run calls strictly in order as a pipeline instead of in parallel (default false)" },
+                    "sequential": { "type": "boolean", "description": "Run calls strictly in order as a pipeline instead of in parallel (default false). Supports ${steps[i].text}, ${steps[i].trim}, ${steps[i].first_line}, ${steps[i].last_line}, ${steps[i].json.key}." },
                     "stop_on_error": { "type": "boolean", "description": "When sequential=true, abort remaining calls on first failure (default true)" },
-                    "continue_on_error": { "type": "boolean", "description": "Alias for stop_on_error=false" }
+                    "continue_on_error": { "type": "boolean", "description": "Alias for stop_on_error=false" },
+                    "checkpoint": { "type": "boolean", "description": "Snapshot all target files before running and return checkpointId for instant rollback" },
+                    "rollback_on_error": { "type": "boolean", "description": "Auto-enable checkpoint and atomically restore all files if any step fails" }
                 }
             }), &wr),
         ]
     }
 
     pub async fn call(self: &Arc<Self>, name: &str, args: &Value, lane: &str) -> Value {
-        if let Err(e) = self.policy.check_tool(name) {
+        let policy = self.current_policy();
+        if let Err(e) = policy.check_tool(name) {
             return mcp_text_result(e, true);
         }
 
@@ -233,42 +314,96 @@ impl ToolEngine {
     }
 
     async fn call_single(self: &Arc<Self>, name: &str, args: &Value, lane: &str) -> Value {
-        if let Err(e) = self.policy.check_tool(name) {
+        let policy = self.current_policy();
+        let cwd = self.current_cwd();
+        if let Err(e) = policy.check_tool(name) {
             return mcp_text_result(e, true);
         }
         let res: Result<Value, String> = match name {
-            "turbo_tree" => fs::turbo_tree(args, &self.cwd, &self.policy).map(|t| mcp_text_result(self.policy.redact(&t), false)),
-            "turbo_read_files" => fs::turbo_read_files(args, &self.cwd, &self.policy).map(|mut v| {
+            "turbo_tree" => fs::turbo_tree(args, &cwd, &policy).map(|t| mcp_text_result(policy.redact(&t), false)),
+            "turbo_read_files" => fs::turbo_read_files(args, &cwd, &policy).await.map(|mut v| {
                 if let Some(arr) = v.get_mut("content").and_then(|c| c.as_array_mut()) {
                     for b in arr {
                         if b.get("type").and_then(|t| t.as_str()) == Some("text") {
                             if let Some(s) = b.get("text").and_then(|t| t.as_str()) {
-                                b["text"] = Value::String(self.policy.redact(s));
+                                b["text"] = Value::String(policy.redact(s));
                             }
                         }
                     }
                 }
                 v
             }),
-            "turbo_write_file" => fs::turbo_write_file(args, &self.cwd, &self.policy).map(|t| mcp_text_result(t, false)),
-            "turbo_edit" => fs::turbo_edit(args, &self.cwd, &self.policy).map(|t| mcp_text_result(t, false)),
-            "turbo_fs" => fs::turbo_fs(args, &self.cwd, &self.policy).map(|t| mcp_text_result(t, false)),
+            "turbo_write_file" => fs::turbo_write_file(args, &cwd, &policy).map(|t| mcp_text_result(t, false)),
+            "turbo_edit" => fs::turbo_edit(args, &cwd, &policy).map(|t| mcp_text_result(t, false)),
+            "turbo_patch_data" => system_extra::turbo_patch_data(args, &cwd, &policy).map(|t| mcp_text_result(t, false)),
+            "turbo_fs" => fs::turbo_fs(args, &cwd, &policy).map(|t| mcp_text_result(t, false)),
+            "turbo_checkpoint" => self.run_checkpoint(args, &cwd, &policy).map(|v| mcp_text_result(v.to_string(), false)),
             "turbo_locate" => fs::turbo_locate(args, &self.index).map(|t| mcp_text_result(t, false)),
             "turbo_symbol" => fs::turbo_symbol(args, &self.index).map(|t| mcp_text_result(t, false)),
-            "turbo_search" => fs::turbo_search(args, &self.cwd, &self.policy).map(|t| mcp_text_result(self.policy.redact(&t), false)),
-            "turbo_exec" => self.jobs.exec(args, &self.cwd, lane, &self.policy).await.map(|t| mcp_text_result(self.policy.redact(&t), false)),
-            "turbo_job" => self.jobs.job_action(args, lane).await.map(|t| mcp_text_result(self.policy.redact(&t), false)),
-            "turbo_git" => git::turbo_git(args, &self.cwd, &self.policy).map(|t| mcp_text_result(self.policy.redact(&t), false)),
-            "turbo_sysinfo" => sysinfo::turbo_sysinfo(args, &self.cwd, &self.index, &self.history).map(|t| mcp_text_result(self.policy.redact(&t), false)),
+            "turbo_search" => fs::turbo_search(args, &cwd, &policy).map(|t| mcp_text_result(policy.redact(&t), false)),
+            "turbo_exec" => self.jobs.exec(args, &cwd, lane, &policy).await.map(|t| mcp_text_result(policy.redact(&t), false)),
+            "turbo_job" => self.jobs.job_action(args, lane).await.map(|t| mcp_text_result(policy.redact(&t), false)),
+            "turbo_git" => git::turbo_git(args, &cwd, &policy).map(|t| mcp_text_result(policy.redact(&t), false)),
+            "turbo_sysinfo" => sysinfo::turbo_sysinfo(args, &cwd, &self.index, &self.history).map(|t| mcp_text_result(policy.redact(&t), false)),
+            "turbo_clipboard" => {
+                let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("read");
+                if act != "read" && policy.readonly {
+                    Err("Blocked by local policy: clipboard write denied in READONLY mode".into())
+                } else {
+                    system_extra::turbo_clipboard(args).map(|t| mcp_text_result(policy.redact(&t), false))
+                }
+            }
+            "turbo_config" => system_extra::turbo_config(args, &self.cwd, &self.policy, &self.index)
+                .map(|t| mcp_text_result(t, false)),
             "turbo_screenshot" => media::turbo_screenshot(args),
             "turbo_annotate" => media::turbo_annotate(args).map(|t| mcp_text_result(t, false)),
-            "turbo_file_transfer" => media::turbo_file_transfer(args, &self.cwd, &self.policy).map(|t| mcp_text_result(t, false)),
+            "turbo_gui" => gui::turbo_gui(args).map(|t| mcp_text_result(policy.redact(&t), false)),
+            "turbo_file_transfer" => media::turbo_file_transfer(args, &cwd, &policy).map(|t| mcp_text_result(t, false)),
             _ => Err(format!("Unknown tool: {}", name)),
         };
 
         match res {
             Ok(v) => v,
-            Err(e) => mcp_text_result(self.policy.redact(&e), true),
+            Err(e) => mcp_text_result(policy.redact(&e), true),
+        }
+    }
+
+    fn run_checkpoint(&self, args: &Value, cwd: &std::path::Path, policy: &Policy) -> Result<Value, String> {
+        let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
+        match action {
+            "list" => Ok(self.checkpoints.list()),
+            "create" => {
+                let label = args.get("label").and_then(|v| v.as_str()).unwrap_or("manual");
+                let raw_paths = args
+                    .get("paths")
+                    .and_then(|v| v.as_array())
+                    .ok_or("paths array is required for checkpoint create")?;
+                let paths: Vec<PathBuf> = raw_paths
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .map(|s| {
+                        let pb = PathBuf::from(s);
+                        if pb.is_absolute() { pb } else { cwd.join(pb) }
+                    })
+                    .collect();
+                self.checkpoints.create(label, &paths, policy)
+            }
+            "restore" => {
+                let id = args
+                    .get("checkpoint_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or("checkpoint_id is required for restore")?;
+                self.checkpoints.restore(id, policy)
+            }
+            "delete" => {
+                let id = args
+                    .get("checkpoint_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or("checkpoint_id is required for delete")?;
+                self.checkpoints.delete(id)
+            }
+            "clear" => Ok(self.checkpoints.clear()),
+            _ => Err(format!("Unsupported checkpoint action: {}", action)),
         }
     }
 
@@ -292,6 +427,17 @@ impl ToolEngine {
         } else {
             sequential
         };
+        let rollback_on_error = !read_only
+            && args
+                .get("rollback_on_error")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        let want_checkpoint = rollback_on_error
+            || (!read_only
+                && args
+                    .get("checkpoint")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false));
 
         let items: Vec<(usize, String, Value)> = calls
             .iter()
@@ -309,8 +455,24 @@ impl ToolEngine {
             })
             .collect();
 
+        let mut checkpoint_id: Option<String> = None;
+        if want_checkpoint {
+            let cwd = self.current_cwd();
+            let policy = self.current_policy();
+            let target_paths = collect_mutated_paths(&items, &cwd);
+            if !target_paths.is_empty() {
+                if let Ok(cp) = self.checkpoints.create("turbo_batch", &target_paths, &policy) {
+                    checkpoint_id = cp
+                        .get("checkpointId")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                }
+            }
+        }
+
         let total = items.len();
         let mut results_json: Vec<Value> = Vec::with_capacity(total);
+        let mut step_texts: Vec<String> = Vec::with_capacity(total);
         let mut outputs: Vec<String> = Vec::with_capacity(total);
         let mut forwarded_images: Vec<Value> = Vec::new();
         let mut stopped_early = false;
@@ -331,13 +493,16 @@ impl ToolEngine {
                         "elapsedMs": 0,
                         "error": msg
                     }));
+                    step_texts.push(String::new());
                     continue;
                 }
-                let (summary, item_json, imgs, ok) =
-                    self.exec_batch_item(idx, &tool, &call_args, lane, read_only).await;
+                let resolved_args = interpolate_step_vars(&call_args, &step_texts);
+                let (summary, item_json, imgs, ok, raw_text) =
+                    self.exec_batch_item(idx, &tool, &resolved_args, lane, read_only).await;
                 outputs.push(summary);
                 results_json.push(item_json);
                 forwarded_images.extend(imgs);
+                step_texts.push(raw_text);
                 if !ok && stop_on_error {
                     stopped_early = true;
                     failed_idx = Some(idx);
@@ -354,7 +519,7 @@ impl ToolEngine {
                         .await
                 });
             }
-            for (summary, item_json, imgs, _ok) in join_all(futs).await {
+            for (summary, item_json, imgs, _ok, _raw) in join_all(futs).await {
                 outputs.push(summary);
                 results_json.push(item_json);
                 forwarded_images.extend(imgs);
@@ -366,22 +531,40 @@ impl ToolEngine {
             .filter(|r| r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false))
             .count();
         let error_count = total.saturating_sub(ok_count);
+
+        let mut rolled_back = false;
+        if rollback_on_error && error_count > 0 {
+            if let Some(ref cid) = checkpoint_id {
+                let policy = self.current_policy();
+                if self.checkpoints.restore(cid, &policy).is_ok() {
+                    rolled_back = true;
+                    outputs.push(format!("[AUTO-ROLLBACK] Restored checkpoint {}", cid));
+                }
+            }
+        }
+
         let mut content = vec![json!({ "type": "text", "text": outputs.join("\n\n") })];
         content.extend(forwarded_images);
 
+        let mut sc = json!({
+            "mode": if sequential { "sequential" } else { "parallel" },
+            "count": total,
+            "okCount": ok_count,
+            "errorCount": error_count,
+            "skippedCount": skipped_count,
+            "stoppedEarly": stopped_early,
+            "readOnly": read_only,
+            "elapsedMs": batch_t0.elapsed().as_millis() as u64,
+            "results": results_json
+        });
+        if let Some(cid) = checkpoint_id {
+            sc["checkpointId"] = Value::String(cid);
+            sc["rolledBack"] = Value::Bool(rolled_back);
+        }
+
         json!({
             "content": content,
-            "structuredContent": {
-                "mode": if sequential { "sequential" } else { "parallel" },
-                "count": total,
-                "okCount": ok_count,
-                "errorCount": error_count,
-                "skippedCount": skipped_count,
-                "stoppedEarly": stopped_early,
-                "readOnly": read_only,
-                "elapsedMs": batch_t0.elapsed().as_millis() as u64,
-                "results": results_json
-            },
+            "structuredContent": sc,
             "isError": ok_count == 0 && total > 0
         })
     }
@@ -393,7 +576,7 @@ impl ToolEngine {
         call_args: &Value,
         lane: &str,
         read_only: bool,
-    ) -> (String, Value, Vec<Value>, bool) {
+    ) -> (String, Value, Vec<Value>, bool, String) {
         let t0 = Instant::now();
         if tool.is_empty() || tool == "turbo_batch" || tool == "turbo_read_batch" {
             let err = "Invalid or nested batch tool";
@@ -403,6 +586,7 @@ impl ToolEngine {
                 json!({ "index": idx, "tool": tool, "ok": false, "elapsedMs": 0, "error": err }),
                 Vec::new(),
                 false,
+                String::new(),
             );
         }
         if read_only && !READ_ONLY_BATCH_TOOLS.contains(&tool) {
@@ -416,6 +600,7 @@ impl ToolEngine {
                 json!({ "index": idx, "tool": tool, "ok": false, "elapsedMs": 0, "error": err }),
                 Vec::new(),
                 false,
+                String::new(),
             );
         }
 
@@ -457,8 +642,72 @@ impl ToolEngine {
         } else {
             json!({ "index": idx, "tool": tool, "ok": true, "elapsedMs": elapsed, "text": text })
         };
-        (summary, item_json, imgs, !is_err)
+        (summary, item_json, imgs, !is_err, text)
     }
+}
+
+fn interpolate_step_vars(val: &Value, steps: &[String]) -> Value {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"\$\{steps\[(\d+)\]\.(text|trim|first_line|last_line|json\.[A-Za-z0-9_.\-]+)\}").unwrap()
+    });
+    match val {
+        Value::String(s) => {
+            if !s.contains("${steps[") {
+                return val.clone();
+            }
+            let replaced = re.replace_all(s, |caps: &regex::Captures| {
+                let idx: usize = caps[1].parse().unwrap_or(usize::MAX);
+                let Some(raw) = steps.get(idx) else {
+                    return caps[0].to_string();
+                };
+                let expr = &caps[2];
+                match expr {
+                    "text" => raw.clone(),
+                    "trim" => strip_exec_header(raw).trim().to_string(),
+                    "first_line" => strip_exec_header(raw).lines().next().unwrap_or("").trim().to_string(),
+                    "last_line" => strip_exec_header(raw).lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string(),
+                    other => {
+                        if let Some(jpath) = other.strip_prefix("json.") {
+                            if let Ok(parsed) = serde_json::from_str::<Value>(strip_exec_header(raw).trim()) {
+                                let mut cur = &parsed;
+                                for seg in jpath.split('.') {
+                                    match cur.get(seg) {
+                                        Some(next) => cur = next,
+                                        None => return caps[0].to_string(),
+                                    }
+                                }
+                                return match cur {
+                                    Value::String(st) => st.clone(),
+                                    v => v.to_string(),
+                                };
+                            }
+                        }
+                        caps[0].to_string()
+                    }
+                }
+            });
+            Value::String(replaced.into_owned())
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(|v| interpolate_step_vars(v, steps)).collect()),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                out.insert(k.clone(), interpolate_step_vars(v, steps));
+            }
+            Value::Object(out)
+        }
+        _ => val.clone(),
+    }
+}
+
+fn strip_exec_header(raw: &str) -> &str {
+    if raw.starts_with("[EXIT ") {
+        if let Some(pos) = raw.find('\n') {
+            return &raw[pos + 1..];
+        }
+    }
+    raw
 }
 
 fn tool_def(name: &str, description: &str, schema: Value, annotations: &Value) -> Value {

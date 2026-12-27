@@ -6,7 +6,7 @@
     <strong>简体中文</strong> • <a href="README_en.md">English</a>
   </p>
   <p>
-    <code>v2.0.1</code> • <code>4.9–6.3 MiB 单文件</code> • <code>~15 MiB RSS</code> • <code>零 OpenSSL / Node / Python</code> • <code>X25519 E2EE</code>
+    <code>v2.1.0</code> • <code>~5–6.5 MiB 单文件</code> • <code>~15 MiB RSS</code> • <code>22 个原生工具</code> • <code>X25519 E2EE</code>
   </p>
   <p>
     <a href="#快速安装pcc-v201-纯-rust-单文件推荐">快速安装</a> •
@@ -33,12 +33,12 @@ flowchart LR
 
 | 分类 | 工具 | 核心特性 |
 | :--- | :--- | :--- |
-| **文件与文档** | `turbo_read_files`, `turbo_write_file`, `turbo_edit`, `turbo_fs`, `turbo_tree` | O(1) 反向 tail 读取、零依赖 `.docx`/`.xlsx`/`.pptx`/`.pdf` 解析、内联图片、原子多块 CRLF 编辑与 O(N) 模糊 diff |
+| **文件与文档** | `turbo_read_files`, `turbo_write_file`, `turbo_edit`, `turbo_patch_data`, `turbo_fs`, `turbo_tree`, `turbo_checkpoint` | O(1) 反向 tail、HTTP(S) URL 直读、零依赖 `.docx`/`.xlsx`/`.pptx`/`.pdf`、结构化 JSON/TOML/ENV 补丁、事务快照原子回滚 |
 | **搜索与索引** | `turbo_locate`, `turbo_symbol`, `turbo_search` | 亚毫秒内存文件/符号查找 + ripgrep（内置纯 Rust 回退） |
 | **Shell 与 PTY** | `turbo_exec`, `turbo_job` | POSIX libc PTY + Windows ConPTY（干净 EOF）、超长命令自动转后台、`interact` 防抖/expect、`kill_pid` |
-| **系统与 Git** | `turbo_sysinfo`, `turbo_git` | Linux `/proc`、macOS `ps`、Windows `tasklist` + 4 MiB 轮转 `tool-history.jsonl` |
-| **视觉与传输** | `turbo_screenshot`, `turbo_annotate`, `turbo_file_transfer` | Unix Socket 零焦点 HUD 标注 + 流式 SHA-256 文件传输 |
-| **并发批处理** | `turbo_batch`, `turbo_read_batch` | 单次往返最多并发 32 个调用，纯读批处理零审批摩擦 |
+| **系统与热配置** | `turbo_sysinfo`, `turbo_git`, `turbo_clipboard`, `turbo_config` | Linux `/proc` / macOS `ps` / Windows `tasklist`、跨平台剪贴板、免重启热更新 `cwd`/`dlp`/`allow_dir` |
+| **GUI 接管与传输** | `turbo_screenshot`, `turbo_annotate`, `turbo_gui`, `turbo_file_transfer`, `relay_transfer` | 三端桌面键鼠/窗口操控 + 无障碍 UI 树、HUD 标注、跨设备零 Token 流式文件直传（端到端 SHA-256） |
+| **并发与流水线** | `turbo_batch`, `turbo_read_batch`, `relay_batch`, `relay_read_batch` | 最多 32 路并发或 `sequential: true` 串行流水线 + `${steps[i].trim}` 变量传递 + 失败自动回滚（1 次审批跑完全程） |
 
 ## 快速安装（`pcc v2.0.1` 纯 Rust 单文件，推荐）
 

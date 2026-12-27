@@ -9,6 +9,8 @@ const WRITE_TOOLS: &[&str] = &[
     "turbo_exec",
     "turbo_job",
     "turbo_annotate",
+    "turbo_patch_data",
+    "turbo_gui",
 ];
 
 #[derive(Debug, Clone)]

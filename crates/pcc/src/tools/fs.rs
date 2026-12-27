@@ -93,7 +93,7 @@ pub fn turbo_tree(args: &Value, cwd: &Path, policy: &Policy) -> Result<String, S
     Ok(sections.join("\n\n"))
 }
 
-pub fn turbo_read_files(args: &Value, cwd: &Path, policy: &Policy) -> Result<Value, String> {
+pub async fn turbo_read_files(args: &Value, cwd: &Path, policy: &Policy) -> Result<Value, String> {
     let items = args
         .get("paths")
         .and_then(|v| v.as_array())
@@ -118,6 +118,44 @@ pub fn turbo_read_files(args: &Value, cwd: &Path, policy: &Policy) -> Result<Val
         } else {
             continue;
         };
+
+        // Native HTTP(S) URL fetching (respects local HTTP_PROXY / HTTPS_PROXY)
+        if raw_path.starts_with("http://") || raw_path.starts_with("https://") {
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(20))
+                .user_agent("pcc-rust/2.1")
+                .build()
+                .map_err(|e| e.to_string())?;
+            match client.get(&raw_path).send().await {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    let ctype = resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("application/octet-stream")
+                        .to_string();
+                    match resp.text().await {
+                        Ok(mut body) => {
+                            if body.len() + used > max_total {
+                                let rem = max_total.saturating_sub(used);
+                                let mut cut = rem.min(body.len());
+                                while cut > 0 && !body.is_char_boundary(cut) {
+                                    cut -= 1;
+                                }
+                                body.truncate(cut);
+                                body.push_str("\n[TRUNCATED]");
+                            }
+                            used += body.len();
+                            text_parts.push(format!("=== {} [HTTP {} {}] ===\n{}", raw_path, status, ctype, body));
+                        }
+                        Err(e) => text_parts.push(format!("=== {} [ERROR] ===\n{}", raw_path, e)),
+                    }
+                }
+                Err(e) => text_parts.push(format!("=== {} [ERROR] ===\n{}", raw_path, e)),
+            }
+            continue;
+        }
 
         let resolved = match policy.check_path(&resolve_input_path(&raw_path, cwd), false) {
             Ok(p) => p,
