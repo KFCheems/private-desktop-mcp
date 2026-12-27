@@ -103,9 +103,11 @@ export const TURBO_TOOLS = [
   toolDef("turbo_read_batch", "Execute up to 32 strictly READ-ONLY local tool calls concurrently in ONE MCP round-trip. Always prefer this over sequential calls for read-only exploration.", {
     calls: { type: "array", minItems: 1, maxItems: 32, items: { type: "object", properties: { tool: S("Read-only tool name (e.g. turbo_read_files, turbo_locate, turbo_symbol, turbo_search, turbo_tree, turbo_sysinfo)"), arguments: { type: "object", description: "Arguments object" } }, required: ["tool"] } }
   }, ["calls"], RO),
-  toolDef("turbo_batch", "Execute up to 32 local tool calls (including writes/edits/shell) concurrently in ONE MCP round-trip (10x-50x faster than sequential calls). Use turbo_read_batch for strictly read-only batches.", {
+  toolDef("turbo_batch", "Execute up to 32 local tool calls in ONE MCP round-trip (parallel by default, or sequential pipeline with sequential=true + stop_on_error=true for edit->build->test->commit in ONE approval). Use turbo_read_batch for strictly read-only batches.", {
     calls: { type: "array", minItems: 1, maxItems: 32, items: { type: "object", properties: { tool: S("Tool name"), arguments: { type: "object", description: "Arguments object" } }, required: ["tool"] } },
-    continue_on_error: B("Continue remaining calls if one fails (default true)")
+    sequential: B("Run calls strictly in order as a pipeline instead of in parallel (default false)"),
+    stop_on_error: B("When sequential=true, abort remaining calls on first failure (default true)"),
+    continue_on_error: B("Alias for stop_on_error=false")
   }, ["calls"], WR),
   toolDef("turbo_read_files", "Zero-hop parallel multi-file reader with line slicing, O(1) negative-offset tail reading (start_line < 0 or tail_lines), inline images (.png/.jpg/.webp/.gif), and native zero-dep Office/PDF extraction (.docx/.xlsx/.pptx/.pdf).", {
     paths: { type: "array", minItems: 1, maxItems: 64, description: "File paths or { path, start_line, end_line, tail_lines, sheet } slice objects (negative start_line reads from EOF)", items: { oneOf: [{ type: "string" }, { type: "object", properties: { path: S(), start_line: I("1-based start line, or negative integer (e.g. -100) to tail from EOF"), end_line: I("", 1), tail_lines: I("Read last N lines from EOF in O(1) memory", 1, 50000), sheet: S("Optional sheet name or 1-based index for .xlsx files") }, required: ["path"] }] } },
@@ -1508,9 +1510,13 @@ export function createTurboEngine({
         const readOnlyStrict = name === "turbo_read_batch";
         const calls = Array.isArray(args.calls) ? args.calls : [];
         if (calls.length === 0) return formatToolResult({ error: "calls must be a non-empty array" }, true);
+        const sequential = !readOnlyStrict && Boolean(args.sequential);
+        const stopOnError = typeof args.stop_on_error === "boolean"
+          ? args.stop_on_error
+          : (typeof args.continue_on_error === "boolean" ? !args.continue_on_error : sequential);
         const summaryPieces = new Array(calls.length);
         const forwardedImages = [];
-        const results = await runPool(calls, 12, async (sub, index) => {
+        const runItem = async (sub, index) => {
           const subStart = Date.now();
           const subTool = String(sub?.tool || sub?.name || "");
           const subArgs = sub?.arguments && typeof sub.arguments === "object" ? sub.arguments : {};
@@ -1552,9 +1558,40 @@ export function createTurboEngine({
             summaryPieces[index] = `[#${index} ${subTool} ERR ${Date.now() - subStart}ms]\n${errMsg}`;
             return { index, tool: subTool, ok: false, error: errMsg, elapsedMs: Date.now() - subStart };
           }
-        });
+        };
+
+        let results;
+        let stoppedEarly = false;
+        let skippedCount = 0;
+        if (sequential) {
+          results = new Array(calls.length);
+          let failedIdx = -1;
+          for (let i = 0; i < calls.length; i++) {
+            const subTool = String(calls[i]?.tool || calls[i]?.name || "");
+            if (failedIdx >= 0) {
+              skippedCount++;
+              const msg = `Skipped due to earlier failure at step #${failedIdx}`;
+              summaryPieces[i] = `[#${i} ${subTool} SKIPPED 0ms]\n${msg}`;
+              results[i] = { index: i, tool: subTool, ok: false, skipped: true, error: msg, elapsedMs: 0 };
+              continue;
+            }
+            const r = await runItem(calls[i], i);
+            results[i] = r;
+            if (!r.ok && stopOnError) {
+              stoppedEarly = true;
+              failedIdx = i;
+            }
+          }
+        } else {
+          results = await runPool(calls, 12, runItem);
+        }
         const okCount = results.filter((r) => r.ok).length;
-        const batchRes = formatToolResult({ count: results.length, okCount, errorCount: results.length - okCount, readOnly: readOnlyStrict, elapsedMs: Date.now() - started, results }, okCount === 0 && results.length > 0, summaryPieces.join("\n\n"));
+        const batchRes = formatToolResult({
+          mode: sequential ? "sequential" : "parallel",
+          count: results.length, okCount, errorCount: results.length - okCount,
+          ...(sequential ? { skippedCount, stoppedEarly } : {}),
+          readOnly: readOnlyStrict, elapsedMs: Date.now() - started, results
+        }, okCount === 0 && results.length > 0, summaryPieces.join("\n\n"));
         if (forwardedImages.length > 0) batchRes.content.push(...forwardedImages);
         return batchRes;
       }

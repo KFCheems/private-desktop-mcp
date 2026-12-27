@@ -117,7 +117,7 @@ export const RELAY_META_TOOLS = [
       }
     }
   }, ["calls"], RO_ANN),
-  metaTool("relay_batch", "Execute up to 20 tool calls (including writes/shell) concurrently across one or multiple connected desktop devices in ONE single MCP round-trip.", {
+  metaTool("relay_batch", "Execute up to 20 tool calls (including writes/shell) across one or multiple connected desktop devices in ONE single MCP round-trip (parallel by default, or sequential pipeline with sequential=true + stop_on_error=true for edit->build->test->deploy in ONE approval).", {
     calls: {
       type: "array", minItems: 1, maxItems: 20,
       items: {
@@ -129,7 +129,10 @@ export const RELAY_META_TOOLS = [
         },
         required: ["tool"]
       }
-    }
+    },
+    sequential: { type: "boolean", description: "Execute calls strictly in order as a pipeline instead of in parallel (default false). Ideal for multi-step workflows in ONE approval." },
+    stop_on_error: { type: "boolean", description: "When sequential=true, abort remaining calls on first failure (default true)." },
+    continue_on_error: { type: "boolean", description: "Alias for stop_on_error=false." }
   }, ["calls"], { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true })
 ];
 
@@ -245,10 +248,11 @@ export function buildRelayInstructions(devices = [], { version = DEFAULT_HUB_VER
   return (
     `[${hubLabel} v${version}] Devices (${online.length}/${devices.length} online): ${summary}. ` +
     (activeTarget ? `Active target: ${activeTarget.name}${activeSessSuffix} (${activeTarget.id})${autoFallback ? " [auto-fallback; previously selected device offline]" : ""}. ` : "") +
-    "Playbook (minimize cloud round-trips): 1) For read-only exploration, ALWAYS batch with `turbo_read_batch` / `relay_read_batch`; use `turbo_batch` / `relay_batch` when mutating; " +
-    "2) Locate files/symbols in <1ms via `turbo_locate` (supports `path_prefix`), `turbo_symbol`, `turbo_tree` (supports multi-path `paths[]`), `turbo_search` (use ripgrep if index is TRUNCATED), `turbo_read_files`; " +
-    "3) Edit via `turbo_edit` / `turbo_write_file` / `turbo_fs`; 4) Run via `turbo_exec` (auto-promotes long cmds -> `turbo_job`); " +
-    "5) Multi-device / multi-session: `relay_list_devices`, `relay_select_device`, `relay_ping_device`, `relay_set_device_policy`, `_device` (accepts device name, session ID, or `deviceName#sessionId`). " +
+    "Playbook (minimize cloud round-trips & approval prompts): 1) Read-only exploration: ALWAYS batch with `turbo_read_batch` / `relay_read_batch` (readOnlyHint=true, zero-friction); " +
+    "2) Multi-step write/edit/build/test/deploy workflows: ALWAYS pack dependent steps into ONE `turbo_batch(sequential:true)` or `relay_batch(sequential:true)` call so the user approves ONCE per workflow (stop_on_error=true by default); " +
+    "3) Locate files/symbols in <1ms via `turbo_locate` (supports `path_prefix`), `turbo_symbol`, `turbo_tree` (supports multi-path `paths[]`), `turbo_search` (use ripgrep if index is TRUNCATED), `turbo_read_files`; " +
+    "4) Edit via `turbo_edit` / `turbo_write_file` / `turbo_fs`; 5) Run via `turbo_exec` (auto-promotes long cmds -> `turbo_job`); " +
+    "6) Multi-device / multi-session: `relay_list_devices`, `relay_select_device`, `relay_ping_device`, `relay_set_device_policy`, `_device` (accepts device name, session ID, or `deviceName#sessionId`). " +
     "Resources `relay://devices`, `relay://status`, `relay://audit` are always available." + (extraHint ? ` ${extraHint}` : "")
   );
 }
@@ -948,6 +952,10 @@ export function createMcpHubCore(adapter) {
       const readOnlyStrict = name === "relay_read_batch";
       const calls = Array.isArray(args.calls) ? args.calls : [];
       if (calls.length === 0 || calls.length > 20) return okJson(jsonRpcPayload(rpc.id, { error: `${name} requires 1 to 20 calls` }, true));
+      const sequential = !readOnlyStrict && Boolean(args.sequential);
+      const stopOnError = typeof args.stop_on_error === "boolean"
+        ? args.stop_on_error
+        : (typeof args.continue_on_error === "boolean" ? !args.continue_on_error : sequential);
       const READONLY_META_TOOLS = new Set(["relay_list_devices", "relay_ping_device", "relay_recent_activity"]);
       const preloadedDevices = await adapter.listDevices({ refresh: true });
       const mcpSessionId = String(headers?.["mcp-session-id"] || "").trim();
@@ -957,123 +965,221 @@ export function createMcpHubCore(adapter) {
 
       const results = new Array(calls.length);
       const forwardedImages = [];
-      const singleIndices = [];
-      const coalescedGroups = new Map();
+      let coalescedFrames = 0;
+      let stoppedEarly = false;
+      let skippedCount = 0;
 
-      // Partition sub-calls: coalesce >=2 upstream Turbo calls targeting the same online session into 1 WS frame
       const prepared = calls.map((sub, index) => {
-        const subTool = String(sub?.tool || "").trim();
+        const subTool = String(sub?.tool || sub?.name || "").trim();
         const subDevice = typeof sub?.device === "string" ? sub.device.trim() : "";
         const subArgs = sub?.arguments && typeof sub.arguments === "object" ? { ...sub.arguments } : {};
         return { index, subTool, subDevice, subArgs };
       });
 
-      for (const item of prepared) {
-        const { index, subTool, subDevice, subArgs } = item;
-        if (!subTool || subTool === "relay_batch" || subTool === "relay_read_batch") {
-          results[index] = { index, tool: subTool, device: subDevice || null, ok: false, error: `Invalid or nested ${name} tool`, elapsedMs: 0 };
-          continue;
+      const runSingleItem = async (it) => {
+        const subStart = Date.now();
+        if (it.subDevice && !Object.hasOwn(it.subArgs, "_device")) it.subArgs._device = it.subDevice;
+        try {
+          const subRes = await handleMcp({ method: "POST", headers: subHeaders, body: JSON.stringify({ jsonrpc: "2.0", id: `batch-${it.index}-${crypto.randomUUID()}`, method: "tools/call", params: { name: it.subTool, arguments: it.subArgs } }), actor, signal, preloadedDevices });
+          let parsed = null;
+          try { parsed = JSON.parse(subRes.body || "{}"); } catch {}
+          for (const blk of parsed?.result?.content || []) {
+            if (blk?.type === "image" && blk.data && blk.mimeType) forwardedImages.push(blk);
+          }
+          const isErr = (subRes.status || 500) >= 400 || Boolean(parsed?.error) || Boolean(parsed?.result?.isError);
+          results[it.index] = {
+            index: it.index, tool: it.subTool, device: it.subDevice || null, ok: !isErr, status: subRes.status || 200, elapsedMs: Date.now() - subStart,
+            ...(parsed?.result?.structuredContent !== undefined ? { structuredContent: parsed.result.structuredContent } : { text: parsed?.result?.content?.[0]?.text || parsed?.error?.message || String(subRes.body || "").slice(0, 4000) })
+          };
+          return !isErr;
+        } catch (err) {
+          results[it.index] = { index: it.index, tool: it.subTool, device: it.subDevice || null, ok: false, error: String(err?.message || err), elapsedMs: Date.now() - subStart };
+          return false;
         }
-        if (readOnlyStrict) {
-          const allowedRo = READONLY_META_TOOLS.has(subTool) || (!RELAY_META_NAMES.has(subTool) && isCallPermittedUnderReadOnlyLock(subTool, subArgs, 0));
-          if (!allowedRo) {
-            results[index] = { index, tool: subTool, device: subDevice || null, ok: false, status: 403, error: `Blocked by relay_read_batch: "${subTool}" is not a read-only tool; use relay_batch for mutating operations.`, elapsedMs: 0 };
+      };
+
+      if (sequential) {
+        let failedIdx = -1;
+        let i = 0;
+        while (i < prepared.length) {
+          const item = prepared[i];
+          if (failedIdx >= 0) {
+            skippedCount++;
+            results[item.index] = { index: item.index, tool: item.subTool, device: item.subDevice || null, ok: false, skipped: true, error: `Skipped due to earlier failure at step #${failedIdx}`, elapsedMs: 0 };
+            i++;
             continue;
           }
-        }
-        const canCoalesceTool = !RELAY_META_NAMES.has(subTool) && subTool.startsWith("turbo_") && subTool !== "turbo_batch" && subTool !== "turbo_read_batch";
-        const explicitTarget = subDevice || (typeof subArgs._device === "string" ? subArgs._device.trim() : "");
-        const resolvedDev = explicitTarget ? resolveDeviceFromList(preloadedDevices, explicitTarget).device : defaultResolved;
-        if (canCoalesceTool && resolvedDev?.online && !resolvedDev.e2eePublicKey) {
-          const groupKey = resolvedDev.connKey || resolvedDev.id;
-          const group = coalescedGroups.get(groupKey) || { targetKey: groupKey, items: [] };
-          group.items.push(item);
-          coalescedGroups.set(groupKey, group);
-        } else {
-          singleIndices.push(item);
-        }
-      }
-
-      let coalescedFrames = 0;
-      const execTasks = [];
-
-      for (const group of coalescedGroups.values()) {
-        if (group.items.length < 2) {
-          singleIndices.push(...group.items);
-          continue;
-        }
-        coalescedFrames++;
-        execTasks.push((async () => {
-          const grpStart = Date.now();
-          const innerBatchTool = readOnlyStrict ? "turbo_read_batch" : "turbo_batch";
-          const innerCalls = group.items.map((it) => {
-            const cleanArgs = { ...it.subArgs };
-            delete cleanArgs._device;
-            return { tool: it.subTool, arguments: cleanArgs };
-          });
-          try {
-            const batchRes = await handleMcp({
-              method: "POST", headers: subHeaders,
-              body: JSON.stringify({ jsonrpc: "2.0", id: `coalesce-${crypto.randomUUID()}`, method: "tools/call", params: { name: innerBatchTool, arguments: { _device: group.targetKey, calls: innerCalls } } }),
-              actor, signal, preloadedDevices
-            });
-            let parsed = null;
-            try { parsed = JSON.parse(batchRes.body || "{}"); } catch {}
-            for (const blk of parsed?.result?.content || []) {
-              if (blk?.type === "image" && blk.data && blk.mimeType) forwardedImages.push(blk);
+          if (!item.subTool || item.subTool === "relay_batch" || item.subTool === "relay_read_batch") {
+            results[item.index] = { index: item.index, tool: item.subTool, device: item.subDevice || null, ok: false, error: `Invalid or nested ${name} tool`, elapsedMs: 0 };
+            if (stopOnError) { stoppedEarly = true; failedIdx = item.index; }
+            i++;
+            continue;
+          }
+          // Coalesce contiguous turbo_* calls targeting the same online non-E2EE session into 1 sequential turbo_batch frame
+          const canCoalesce = (it) => !RELAY_META_NAMES.has(it.subTool) && it.subTool.startsWith("turbo_") && it.subTool !== "turbo_batch" && it.subTool !== "turbo_read_batch";
+          const resolveKey = (it) => {
+            const explicitTarget = it.subDevice || (typeof it.subArgs._device === "string" ? it.subArgs._device.trim() : "");
+            const dev = explicitTarget ? resolveDeviceFromList(preloadedDevices, explicitTarget).device : defaultResolved;
+            return dev?.online && !dev.e2eePublicKey ? (dev.connKey || dev.id) : null;
+          };
+          const firstKey = canCoalesce(item) ? resolveKey(item) : null;
+          if (firstKey) {
+            const run = [item];
+            let j = i + 1;
+            while (j < prepared.length && canCoalesce(prepared[j]) && resolveKey(prepared[j]) === firstKey) {
+              run.push(prepared[j]);
+              j++;
             }
-            const innerResults = parsed?.result?.structuredContent?.results;
-            if (Array.isArray(innerResults) && innerResults.length === group.items.length) {
-              for (let i = 0; i < group.items.length; i++) {
-                const it = group.items[i], r = innerResults[i];
-                results[it.index] = {
-                  index: it.index, tool: it.subTool, device: it.subDevice || null, ok: Boolean(r?.ok), status: r?.ok ? 200 : 500, elapsedMs: r?.elapsedMs ?? (Date.now() - grpStart),
-                  ...(r?.structuredContent !== undefined ? { structuredContent: r.structuredContent } : r?.error ? { error: r.error } : { text: r?.text || "" })
-                };
+            if (run.length >= 2) {
+              coalescedFrames++;
+              const grpStart = Date.now();
+              const innerCalls = run.map((it) => {
+                const cleanArgs = { ...it.subArgs };
+                delete cleanArgs._device;
+                return { tool: it.subTool, arguments: cleanArgs };
+              });
+              let handledCoalesced = false;
+              try {
+                const batchRes = await handleMcp({
+                  method: "POST", headers: subHeaders,
+                  body: JSON.stringify({ jsonrpc: "2.0", id: `coalesce-seq-${crypto.randomUUID()}`, method: "tools/call", params: { name: "turbo_batch", arguments: { _device: firstKey, sequential: true, stop_on_error: stopOnError, calls: innerCalls } } }),
+                  actor, signal, preloadedDevices
+                });
+                let parsed = null;
+                try { parsed = JSON.parse(batchRes.body || "{}"); } catch {}
+                for (const blk of parsed?.result?.content || []) {
+                  if (blk?.type === "image" && blk.data && blk.mimeType) forwardedImages.push(blk);
+                }
+                const innerResults = parsed?.result?.structuredContent?.results;
+                if (Array.isArray(innerResults) && innerResults.length === run.length) {
+                  handledCoalesced = true;
+                  for (let k = 0; k < run.length; k++) {
+                    const it = run[k], r = innerResults[k];
+                    const ok = Boolean(r?.ok);
+                    const skipped = Boolean(r?.skipped);
+                    if (skipped) skippedCount++;
+                    results[it.index] = {
+                      index: it.index, tool: it.subTool, device: it.subDevice || null, ok, ...(skipped ? { skipped: true } : {}), status: ok ? 200 : 500, elapsedMs: r?.elapsedMs ?? (Date.now() - grpStart),
+                      ...(r?.structuredContent !== undefined ? { structuredContent: r.structuredContent } : r?.error ? { error: r.error } : { text: r?.text || "" })
+                    };
+                    if (!ok && !skipped && stopOnError && failedIdx < 0) {
+                      stoppedEarly = true;
+                      failedIdx = it.index;
+                    }
+                  }
+                }
+              } catch {}
+              if (!handledCoalesced) {
+                for (const it of run) {
+                  if (failedIdx >= 0) {
+                    skippedCount++;
+                    results[it.index] = { index: it.index, tool: it.subTool, device: it.subDevice || null, ok: false, skipped: true, error: `Skipped due to earlier failure at step #${failedIdx}`, elapsedMs: 0 };
+                    continue;
+                  }
+                  const ok = await runSingleItem(it);
+                  if (!ok && stopOnError) { stoppedEarly = true; failedIdx = it.index; }
+                }
               }
-              return;
+              i = j;
+              continue;
             }
-            // Fallback to individual execution if device doesn't support inner turbo batch
-            await Promise.all(group.items.map(async (it) => {
-              const subStart = Date.now();
-              if (it.subDevice && !Object.hasOwn(it.subArgs, "_device")) it.subArgs._device = it.subDevice;
-              const subRes = await handleMcp({ method: "POST", headers: subHeaders, body: JSON.stringify({ jsonrpc: "2.0", id: `batch-${it.index}-${crypto.randomUUID()}`, method: "tools/call", params: { name: it.subTool, arguments: it.subArgs } }), actor, signal, preloadedDevices });
-              let p2 = null; try { p2 = JSON.parse(subRes.body || "{}"); } catch {}
-              const isErr = (subRes.status || 500) >= 400 || Boolean(p2?.error) || Boolean(p2?.result?.isError);
-              results[it.index] = { index: it.index, tool: it.subTool, device: it.subDevice || null, ok: !isErr, status: subRes.status || 200, elapsedMs: Date.now() - subStart, ...(p2?.result?.structuredContent !== undefined ? { structuredContent: p2.result.structuredContent } : { text: p2?.result?.content?.[0]?.text || p2?.error?.message || String(subRes.body || "").slice(0, 4000) }) };
-            }));
-          } catch (err) {
-            for (const it of group.items) results[it.index] = { index: it.index, tool: it.subTool, device: it.subDevice || null, ok: false, error: String(err?.message || err), elapsedMs: Date.now() - grpStart };
           }
-        })());
+          const ok = await runSingleItem(item);
+          if (!ok && stopOnError) { stoppedEarly = true; failedIdx = item.index; }
+          i++;
+        }
+      } else {
+        const singleIndices = [];
+        const coalescedGroups = new Map();
+
+        for (const item of prepared) {
+          const { index, subTool, subDevice, subArgs } = item;
+          if (!subTool || subTool === "relay_batch" || subTool === "relay_read_batch") {
+            results[index] = { index, tool: subTool, device: subDevice || null, ok: false, error: `Invalid or nested ${name} tool`, elapsedMs: 0 };
+            continue;
+          }
+          if (readOnlyStrict) {
+            const allowedRo = READONLY_META_TOOLS.has(subTool) || (!RELAY_META_NAMES.has(subTool) && isCallPermittedUnderReadOnlyLock(subTool, subArgs, 0));
+            if (!allowedRo) {
+              results[index] = { index, tool: subTool, device: subDevice || null, ok: false, status: 403, error: `Blocked by relay_read_batch: "${subTool}" is not a read-only tool; use relay_batch for mutating operations.`, elapsedMs: 0 };
+              continue;
+            }
+          }
+          const canCoalesceTool = !RELAY_META_NAMES.has(subTool) && subTool.startsWith("turbo_") && subTool !== "turbo_batch" && subTool !== "turbo_read_batch";
+          const explicitTarget = subDevice || (typeof subArgs._device === "string" ? subArgs._device.trim() : "");
+          const resolvedDev = explicitTarget ? resolveDeviceFromList(preloadedDevices, explicitTarget).device : defaultResolved;
+          if (canCoalesceTool && resolvedDev?.online && !resolvedDev.e2eePublicKey) {
+            const groupKey = resolvedDev.connKey || resolvedDev.id;
+            const group = coalescedGroups.get(groupKey) || { targetKey: groupKey, items: [] };
+            group.items.push(item);
+            coalescedGroups.set(groupKey, group);
+          } else {
+            singleIndices.push(item);
+          }
+        }
+
+        const execTasks = [];
+
+        for (const group of coalescedGroups.values()) {
+          if (group.items.length < 2) {
+            singleIndices.push(...group.items);
+            continue;
+          }
+          coalescedFrames++;
+          execTasks.push((async () => {
+            const grpStart = Date.now();
+            const innerBatchTool = readOnlyStrict ? "turbo_read_batch" : "turbo_batch";
+            const innerCalls = group.items.map((it) => {
+              const cleanArgs = { ...it.subArgs };
+              delete cleanArgs._device;
+              return { tool: it.subTool, arguments: cleanArgs };
+            });
+            try {
+              const batchRes = await handleMcp({
+                method: "POST", headers: subHeaders,
+                body: JSON.stringify({ jsonrpc: "2.0", id: `coalesce-${crypto.randomUUID()}`, method: "tools/call", params: { name: innerBatchTool, arguments: { _device: group.targetKey, calls: innerCalls } } }),
+                actor, signal, preloadedDevices
+              });
+              let parsed = null;
+              try { parsed = JSON.parse(batchRes.body || "{}"); } catch {}
+              for (const blk of parsed?.result?.content || []) {
+                if (blk?.type === "image" && blk.data && blk.mimeType) forwardedImages.push(blk);
+              }
+              const innerResults = parsed?.result?.structuredContent?.results;
+              if (Array.isArray(innerResults) && innerResults.length === group.items.length) {
+                for (let i = 0; i < group.items.length; i++) {
+                  const it = group.items[i], r = innerResults[i];
+                  results[it.index] = {
+                    index: it.index, tool: it.subTool, device: it.subDevice || null, ok: Boolean(r?.ok), status: r?.ok ? 200 : 500, elapsedMs: r?.elapsedMs ?? (Date.now() - grpStart),
+                    ...(r?.structuredContent !== undefined ? { structuredContent: r.structuredContent } : r?.error ? { error: r.error } : { text: r?.text || "" })
+                  };
+                }
+                return;
+              }
+              // Fallback to individual execution if device doesn't support inner turbo batch
+              await Promise.all(group.items.map((it) => runSingleItem(it)));
+            } catch (err) {
+              for (const it of group.items) results[it.index] = { index: it.index, tool: it.subTool, device: it.subDevice || null, ok: false, error: String(err?.message || err), elapsedMs: Date.now() - grpStart };
+            }
+          })());
+        }
+
+        for (const it of singleIndices) {
+          execTasks.push(runSingleItem(it));
+        }
+
+        await Promise.all(execTasks);
       }
 
-      for (const it of singleIndices) {
-        execTasks.push((async () => {
-          const subStart = Date.now();
-          if (it.subDevice && !Object.hasOwn(it.subArgs, "_device")) it.subArgs._device = it.subDevice;
-          try {
-            const subRes = await handleMcp({ method: "POST", headers: subHeaders, body: JSON.stringify({ jsonrpc: "2.0", id: `batch-${it.index}-${crypto.randomUUID()}`, method: "tools/call", params: { name: it.subTool, arguments: it.subArgs } }), actor, signal, preloadedDevices });
-            let parsed = null;
-            try { parsed = JSON.parse(subRes.body || "{}"); } catch {}
-            for (const blk of parsed?.result?.content || []) {
-              if (blk?.type === "image" && blk.data && blk.mimeType) forwardedImages.push(blk);
-            }
-            const isErr = (subRes.status || 500) >= 400 || Boolean(parsed?.error) || Boolean(parsed?.result?.isError);
-            results[it.index] = {
-              index: it.index, tool: it.subTool, device: it.subDevice || null, ok: !isErr, status: subRes.status || 200, elapsedMs: Date.now() - subStart,
-              ...(parsed?.result?.structuredContent !== undefined ? { structuredContent: parsed.result.structuredContent } : { text: parsed?.result?.content?.[0]?.text || parsed?.error?.message || String(subRes.body || "").slice(0, 4000) })
-            };
-          } catch (err) {
-            results[it.index] = { index: it.index, tool: it.subTool, device: it.subDevice || null, ok: false, error: String(err?.message || err), elapsedMs: Date.now() - subStart };
-          }
-        })());
-      }
-
-      await Promise.all(execTasks);
       const okCount = results.filter((r) => r?.ok).length;
       audit({ status: 200, ok: okCount > 0 || results.length === 0 });
-      const payload = jsonRpcPayload(rpc.id, { count: results.length, okCount, errorCount: results.length - okCount, readOnly: readOnlyStrict, ...(coalescedFrames > 0 ? { coalescedFrames } : {}), elapsedMs: Date.now() - started, results }, okCount === 0 && results.length > 0);
+      const payload = jsonRpcPayload(rpc.id, {
+        mode: sequential ? "sequential" : "parallel",
+        count: results.length, okCount, errorCount: results.length - okCount,
+        ...(sequential ? { skippedCount, stoppedEarly } : {}),
+        readOnly: readOnlyStrict, ...(coalescedFrames > 0 ? { coalescedFrames } : {}),
+        elapsedMs: Date.now() - started, results
+      }, okCount === 0 && results.length > 0);
       if (forwardedImages.length > 0) payload.result.content.push(...forwardedImages);
       return okJson(payload);
     }

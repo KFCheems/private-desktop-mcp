@@ -23,6 +23,8 @@ const READ_ONLY_BATCH_TOOLS: &[&str] = &[
     "turbo_search",
     "turbo_git",
     "turbo_sysinfo",
+    "turbo_screenshot",
+    "turbo_annotate",
 ];
 
 pub struct ToolEngine {
@@ -45,6 +47,11 @@ impl ToolEngine {
     }
 
     pub fn manifest(&self) -> Vec<Value> {
+        let ro = json!({ "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false });
+        let wr = json!({ "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false });
+        let wr_idem = json!({ "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false });
+        let open_wr = json!({ "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true });
+
         vec![
             tool_def("turbo_tree", "Ultra-fast parallel directory tree snapshot in one round-trip (Pure-Rust v2).", json!({
                 "type": "object",
@@ -56,7 +63,7 @@ impl ToolEngine {
                     "include_hidden": { "type": "boolean" },
                     "sizes": { "type": "boolean" }
                 }
-            })),
+            }), &ro),
             tool_def("turbo_read_files", "Zero-hop parallel multi-file reader with line slicing, O(1) negative-offset tail reading, inline images, and native zero-dep Office/PDF extraction.", json!({
                 "type": "object",
                 "required": ["paths"],
@@ -65,7 +72,7 @@ impl ToolEngine {
                     "line_numbers": { "type": "boolean" },
                     "max_total_bytes": { "type": "integer" }
                 }
-            })),
+            }), &ro),
             tool_def("turbo_write_file", "Create, overwrite, or append a local text file in-process.", json!({
                 "type": "object",
                 "required": ["path", "content"],
@@ -75,7 +82,7 @@ impl ToolEngine {
                     "append": { "type": "boolean" },
                     "create_dirs": { "type": "boolean" }
                 }
-            })),
+            }), &wr_idem),
             tool_def("turbo_edit", "Atomic multi-hunk/multi-file exact search-and-replace editor with CRLF auto-compatibility, expected_replacements guard, and fuzzy-match diagnostics.", json!({
                 "type": "object",
                 "required": ["edits"],
@@ -83,7 +90,7 @@ impl ToolEngine {
                     "edits": { "type": "array" },
                     "dry_run": { "type": "boolean" }
                 }
-            })),
+            }), &wr),
             tool_def("turbo_fs", "Fast native filesystem operations: mkdir, move, copy, delete, or stat.", json!({
                 "type": "object",
                 "required": ["op", "path"],
@@ -93,21 +100,21 @@ impl ToolEngine {
                     "dest": { "type": "string" },
                     "recursive": { "type": "boolean" }
                 }
-            })),
+            }), &wr),
             tool_def("turbo_locate", "Sub-millisecond fuzzy file path locator backed by live in-memory Rust index.", json!({
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
                     "max_results": { "type": "integer" }
                 }
-            })),
+            }), &ro),
             tool_def("turbo_symbol", "Sub-millisecond code symbol definition lookup from live Rust index.", json!({
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
                     "max_results": { "type": "integer" }
                 }
-            })),
+            }), &ro),
             tool_def("turbo_search", "Ripgrep-accelerated (with native Rust fallback) text/regex search.", json!({
                 "type": "object",
                 "required": ["query"],
@@ -119,7 +126,7 @@ impl ToolEngine {
                     "case_sensitive": { "type": "boolean" },
                     "max_results": { "type": "integer" }
                 }
-            })),
+            }), &ro),
             tool_def("turbo_exec", "Direct shell or real interactive POSIX PTY execution with smart auto-async promotion.", json!({
                 "type": "object",
                 "required": ["command"],
@@ -135,7 +142,7 @@ impl ToolEngine {
                     "yield_after_ms": { "type": "integer" },
                     "env": { "type": "object" }
                 }
-            })),
+            }), &open_wr),
             tool_def("turbo_job", "Manage background & interactive PTY jobs (list, wait, output, input, interact, kill) or terminate OS processes by PID (kill_pid).", json!({
                 "type": "object",
                 "required": ["action"],
@@ -153,7 +160,7 @@ impl ToolEngine {
                     "signal": { "type": "string" },
                     "all_lanes": { "type": "boolean" }
                 }
-            })),
+            }), &wr),
             tool_def("turbo_git", "Read-only Git repository inspection (status, diff, log).", json!({
                 "type": "object",
                 "properties": {
@@ -163,7 +170,7 @@ impl ToolEngine {
                     "path": { "type": "string" },
                     "limit": { "type": "integer" }
                 }
-            })),
+            }), &ro),
             tool_def("turbo_sysinfo", "Instant sub-millisecond machine telemetry, zero-shell Linux /proc process inspector, and persistent rotating tool history.", json!({
                 "type": "object",
                 "properties": {
@@ -173,15 +180,15 @@ impl ToolEngine {
                     "include_history": { "type": "boolean" },
                     "history_limit": { "type": "integer" }
                 }
-            })),
+            }), &ro),
             tool_def("turbo_screenshot", "Capture a desktop screenshot and return it as an inline PNG image block.", json!({
                 "type": "object",
                 "properties": { "max_bytes": { "type": "integer" } }
-            })),
+            }), &ro),
             tool_def("turbo_annotate", "Render zero-focus click-through HUD annotations on the desktop.", json!({
                 "type": "object",
                 "properties": { "items": { "type": "array" }, "duration_ms": { "type": "integer" } }
-            })),
+            }), &ro),
             tool_def("turbo_file_transfer", "Streaming SHA-256 verified file transfer (stat, chunked download, or upload).", json!({
                 "type": "object",
                 "required": ["action", "path"],
@@ -194,17 +201,22 @@ impl ToolEngine {
                     "sha256": { "type": "string" },
                     "append": { "type": "boolean" }
                 }
-            })),
+            }), &open_wr),
             tool_def("turbo_read_batch", "Execute up to 32 strictly READ-ONLY local tool calls concurrently in ONE MCP round-trip.", json!({
                 "type": "object",
                 "required": ["calls"],
                 "properties": { "calls": { "type": "array" } }
-            })),
-            tool_def("turbo_batch", "Execute up to 32 local tool calls concurrently in ONE MCP round-trip.", json!({
+            }), &ro),
+            tool_def("turbo_batch", "Execute up to 32 local tool calls in ONE MCP round-trip (parallel by default, or sequential pipeline with sequential=true + stop_on_error=true for edit->build->test->commit in a single approval). Use turbo_read_batch for strictly read-only batches.", json!({
                 "type": "object",
                 "required": ["calls"],
-                "properties": { "calls": { "type": "array" }, "continue_on_error": { "type": "boolean" } }
-            })),
+                "properties": {
+                    "calls": { "type": "array" },
+                    "sequential": { "type": "boolean", "description": "Run calls strictly in order as a pipeline instead of in parallel (default false)" },
+                    "stop_on_error": { "type": "boolean", "description": "When sequential=true, abort remaining calls on first failure (default true)" },
+                    "continue_on_error": { "type": "boolean", "description": "Alias for stop_on_error=false" }
+                }
+            }), &wr),
         ]
     }
 
@@ -261,48 +273,199 @@ impl ToolEngine {
     }
 
     async fn run_batch(self: &Arc<Self>, args: &Value, lane: &str, read_only: bool) -> Value {
+        let batch_t0 = Instant::now();
         let Some(calls) = args.get("calls").and_then(|v| v.as_array()) else {
             return mcp_text_result("calls array is required".to_string(), true);
         };
-        let mut futs = Vec::new();
-        for (idx, c) in calls.iter().take(32).enumerate() {
-            let engine = self.clone();
-            let tool = c.get("tool").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let call_args = c.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            let lane_str = lane.to_string();
-            futs.push(async move {
-                let t0 = Instant::now();
-                if read_only && !READ_ONLY_BATCH_TOOLS.contains(&tool.as_str()) {
-                    return format!("[#{} {} ERROR {}ms]\nTool not allowed in turbo_read_batch", idx, tool, t0.elapsed().as_millis());
-                }
-                let res = engine.call_single(&tool, &call_args, &lane_str).await;
-                let is_err = res.get("isError").and_then(|v| v.as_bool()).unwrap_or(false);
-                let text = res
-                    .get("content")
-                    .and_then(|v| v.as_array())
-                    .and_then(|a| a.first())
-                    .and_then(|b| b.get("text"))
-                    .and_then(|t| t.as_str())
-                    .unwrap_or("");
-                format!(
-                    "[#{} {} {} {}ms]\n{}",
-                    idx,
-                    tool,
-                    if is_err { "ERROR" } else { "OK" },
-                    t0.elapsed().as_millis(),
-                    text
-                )
-            });
+        if calls.is_empty() {
+            return mcp_text_result("calls must be a non-empty array".to_string(), true);
         }
-        let outputs = join_all(futs).await;
-        mcp_text_result(outputs.join("\n\n"), false)
+        let sequential = !read_only
+            && args
+                .get("sequential")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        let stop_on_error = if let Some(b) = args.get("stop_on_error").and_then(|v| v.as_bool()) {
+            b
+        } else if let Some(c) = args.get("continue_on_error").and_then(|v| v.as_bool()) {
+            !c
+        } else {
+            sequential
+        };
+
+        let items: Vec<(usize, String, Value)> = calls
+            .iter()
+            .take(32)
+            .enumerate()
+            .map(|(idx, c)| {
+                let tool = c
+                    .get("tool")
+                    .or_else(|| c.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let call_args = c.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                (idx, tool, call_args)
+            })
+            .collect();
+
+        let total = items.len();
+        let mut results_json: Vec<Value> = Vec::with_capacity(total);
+        let mut outputs: Vec<String> = Vec::with_capacity(total);
+        let mut forwarded_images: Vec<Value> = Vec::new();
+        let mut stopped_early = false;
+        let mut skipped_count: usize = 0;
+
+        if sequential {
+            let mut failed_idx: Option<usize> = None;
+            for (idx, tool, call_args) in items {
+                if let Some(fail_at) = failed_idx {
+                    skipped_count += 1;
+                    let msg = format!("Skipped due to earlier failure at step #{}", fail_at);
+                    outputs.push(format!("[#{} {} SKIPPED 0ms]\n{}", idx, tool, msg));
+                    results_json.push(json!({
+                        "index": idx,
+                        "tool": tool,
+                        "ok": false,
+                        "skipped": true,
+                        "elapsedMs": 0,
+                        "error": msg
+                    }));
+                    continue;
+                }
+                let (summary, item_json, imgs, ok) =
+                    self.exec_batch_item(idx, &tool, &call_args, lane, read_only).await;
+                outputs.push(summary);
+                results_json.push(item_json);
+                forwarded_images.extend(imgs);
+                if !ok && stop_on_error {
+                    stopped_early = true;
+                    failed_idx = Some(idx);
+                }
+            }
+        } else {
+            let mut futs = Vec::with_capacity(total);
+            for (idx, tool, call_args) in items {
+                let engine = self.clone();
+                let lane_str = lane.to_string();
+                futs.push(async move {
+                    engine
+                        .exec_batch_item(idx, &tool, &call_args, &lane_str, read_only)
+                        .await
+                });
+            }
+            for (summary, item_json, imgs, _ok) in join_all(futs).await {
+                outputs.push(summary);
+                results_json.push(item_json);
+                forwarded_images.extend(imgs);
+            }
+        }
+
+        let ok_count = results_json
+            .iter()
+            .filter(|r| r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false))
+            .count();
+        let error_count = total.saturating_sub(ok_count);
+        let mut content = vec![json!({ "type": "text", "text": outputs.join("\n\n") })];
+        content.extend(forwarded_images);
+
+        json!({
+            "content": content,
+            "structuredContent": {
+                "mode": if sequential { "sequential" } else { "parallel" },
+                "count": total,
+                "okCount": ok_count,
+                "errorCount": error_count,
+                "skippedCount": skipped_count,
+                "stoppedEarly": stopped_early,
+                "readOnly": read_only,
+                "elapsedMs": batch_t0.elapsed().as_millis() as u64,
+                "results": results_json
+            },
+            "isError": ok_count == 0 && total > 0
+        })
+    }
+
+    async fn exec_batch_item(
+        self: &Arc<Self>,
+        idx: usize,
+        tool: &str,
+        call_args: &Value,
+        lane: &str,
+        read_only: bool,
+    ) -> (String, Value, Vec<Value>, bool) {
+        let t0 = Instant::now();
+        if tool.is_empty() || tool == "turbo_batch" || tool == "turbo_read_batch" {
+            let err = "Invalid or nested batch tool";
+            let summary = format!("[#{} {} ERROR 0ms]\n{}", idx, tool, err);
+            return (
+                summary,
+                json!({ "index": idx, "tool": tool, "ok": false, "elapsedMs": 0, "error": err }),
+                Vec::new(),
+                false,
+            );
+        }
+        if read_only && !READ_ONLY_BATCH_TOOLS.contains(&tool) {
+            let err = format!(
+                "Blocked by turbo_read_batch: \"{}\" is not a read-only tool; use turbo_batch for mutating operations.",
+                tool
+            );
+            let summary = format!("[#{} {} ERROR 0ms]\n{}", idx, tool, err);
+            return (
+                summary,
+                json!({ "index": idx, "tool": tool, "ok": false, "elapsedMs": 0, "error": err }),
+                Vec::new(),
+                false,
+            );
+        }
+
+        let res = self.call_single(tool, call_args, lane).await;
+        let elapsed = t0.elapsed().as_millis() as u64;
+        let is_err = res.get("isError").and_then(|v| v.as_bool()).unwrap_or(false);
+        let mut text = String::new();
+        let mut imgs = Vec::new();
+        if let Some(arr) = res.get("content").and_then(|v| v.as_array()) {
+            for blk in arr {
+                match blk.get("type").and_then(|t| t.as_str()) {
+                    Some("text") => {
+                        if let Some(s) = blk.get("text").and_then(|t| t.as_str()) {
+                            if !text.is_empty() {
+                                text.push('\n');
+                            }
+                            text.push_str(s);
+                        }
+                    }
+                    Some("image") => {
+                        if blk.get("data").is_some() && blk.get("mimeType").is_some() {
+                            imgs.push(blk.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let summary = format!(
+            "[#{} {} {} {}ms]\n{}",
+            idx,
+            tool,
+            if is_err { "ERROR" } else { "OK" },
+            elapsed,
+            text
+        );
+        let item_json = if is_err {
+            json!({ "index": idx, "tool": tool, "ok": false, "elapsedMs": elapsed, "error": text })
+        } else {
+            json!({ "index": idx, "tool": tool, "ok": true, "elapsedMs": elapsed, "text": text })
+        };
+        (summary, item_json, imgs, !is_err)
     }
 }
 
-fn tool_def(name: &str, description: &str, schema: Value) -> Value {
+fn tool_def(name: &str, description: &str, schema: Value, annotations: &Value) -> Value {
     json!({
         "name": name,
         "description": description,
-        "inputSchema": schema
+        "inputSchema": schema,
+        "annotations": annotations
     })
 }
