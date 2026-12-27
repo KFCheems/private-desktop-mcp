@@ -1,93 +1,112 @@
 <div align="center">
   <img src="assets/logo.jpg" width="128" height="128" alt="Private Desktop MCP Logo" />
   <h1>Private Desktop MCP (<code>pcc</code>)</h1>
-  <p><strong>Ultra-light, zero-friction, pure-Rust MCP bridge for remote desktop AI agents.</strong></p>
+  <p><strong>超轻量、零依赖、纯 Rust 编写的远程桌面 AI Agent MCP 桥接器。</strong></p>
   <p>
-    <code>v2.0.1</code> • <code>4.9–6.3 MiB binary</code> • <code>~15 MiB RSS</code> • <code>Zero OpenSSL / Node / Python</code> • <code>X25519 E2EE</code>
+    <strong>简体中文</strong> • <a href="README_en.md">English</a>
   </p>
   <p>
-    <a href="#quick-install-pcc-v200-pure-rust-single-binary--recommended">Quick Install</a> •
-    <a href="#architecture">Architecture</a> •
-    <a href="#whats-new-in-v200-pure-rust-architecture-rewrite--cratespcc">Benchmarks</a> •
-    <a href="#17-native-in-process-tools">17 Native Tools</a>
+    <code>v2.0.1</code> • <code>4.9–6.3 MiB 单文件</code> • <code>~15 MiB RSS</code> • <code>零 OpenSSL / Node / Python</code> • <code>X25519 E2EE</code>
+  </p>
+  <p>
+    <a href="#快速安装pcc-v201-纯-rust-单文件推荐">快速安装</a> •
+    <a href="#架构">架构</a> •
+    <a href="#v200--v201-核心亮点纯-rust-重写--cratespcc">性能基准</a> •
+    <a href="#17-个原生进程内工具">17 个原生工具</a>
   </p>
 </div>
 
-Self-hosted, **Agent-Native** multi-device [Model Context Protocol](https://modelcontextprotocol.io/) bridge powered by a **Pure-Rust single-binary desktop agent (`pcc v2.0.1`, 4.9–6.3 MiB, ~15 MiB RSS)** and a **Cloudflare Workers + Durable Objects** edge relay (plus optional **Tailscale P2P / Tailnet Mesh Hub**).
+自托管、**Agent-Native（面向智能体原生设计）** 的多设备 [Model Context Protocol](https://modelcontextprotocol.io/) 桥接器：由 **纯 Rust 单文件桌面代理（`pcc v2.0.1`，4.9–6.3 MiB，~15 MiB RSS）** 与 **Cloudflare Workers + Durable Objects** 边缘中继驱动（并可选 **Tailscale P2P / Tailnet Mesh Hub** 零云直连）。
 
-## Architecture
+## 架构
 
 ```mermaid
 flowchart LR
-  AI["AI Clients<br/>(Gemini / Claude / Codex / Cursor)"] -->|"Streamable HTTP<br/>Cloudflare Access"| Worker["Cloudflare Worker<br/>+ Durable Object"]
-  Worker -->|"Outbound WS + Wire Gzip<br/>(Optional X25519 E2EE)"| PCC["pcc v2.0.1<br/>Pure-Rust Single Binary<br/>(~15 MiB RSS)"]
-  AI -.->|"Zero-Cloud Direct"| TS["Tailscale P2P<br/>WireGuard HTTPS"]
+  AI["AI 客户端<br/>(Gemini / Claude / Codex / Cursor)"] -->|"Streamable HTTP<br/>Cloudflare Access"| Worker["Cloudflare Worker<br/>+ Durable Object"]
+  Worker -->|"出站 WS + Wire Gzip<br/>(可选 X25519 E2EE)"| PCC["pcc v2.0.1<br/>纯 Rust 单文件<br/>(~15 MiB RSS)"]
+  AI -.->|"零云直连"| TS["Tailscale P2P<br/>WireGuard HTTPS"]
   TS -.-> PCC
-  PCC --> Tools["17 In-Process Tokio Tools<br/>FS • Index • PTY/ConPTY • Git • HUD"]
+  PCC --> Tools["17 个进程内 Tokio 工具<br/>FS • 索引 • PTY/ConPTY • Git • HUD"]
 ```
 
-## 17 Native In-Process Tools
+## 17 个原生进程内工具
 
-| Category | Tools | Highlights |
+| 分类 | 工具 | 核心特性 |
 | :--- | :--- | :--- |
-| **Files & Docs** | `turbo_read_files`, `turbo_write_file`, `turbo_edit`, `turbo_fs`, `turbo_tree` | O(1) reverse-seek tail, zero-dep `.docx`/`.xlsx`/`.pptx`/`.pdf` reader, inline images, atomic multi-hunk CRLF edit with O(N) fuzzy diff |
-| **Search & Index** | `turbo_locate`, `turbo_symbol`, `turbo_search` | Sub-ms in-memory file/symbol lookup + ripgrep with pure-Rust fallback |
-| **Shell & PTY** | `turbo_exec`, `turbo_job` | POSIX libc PTY + Windows ConPTY (clean EOF), auto-async promotion, smart `interact` debounce/expect, `kill_pid` |
-| **System & Git** | `turbo_sysinfo`, `turbo_git` | Linux `/proc`, macOS `ps`, Windows `tasklist` + 4 MiB rotating `tool-history.jsonl` |
-| **Visual & Transfer** | `turbo_screenshot`, `turbo_annotate`, `turbo_file_transfer` | Zero-focus HUD overlay via Unix socket + streaming SHA-256 file transfer |
-| **Concurrency** | `turbo_batch`, `turbo_read_batch` | Up to 32 parallel calls in one single round-trip with zero approval friction |
+| **文件与文档** | `turbo_read_files`, `turbo_write_file`, `turbo_edit`, `turbo_fs`, `turbo_tree` | O(1) 反向 tail 读取、零依赖 `.docx`/`.xlsx`/`.pptx`/`.pdf` 解析、内联图片、原子多块 CRLF 编辑与 O(N) 模糊 diff |
+| **搜索与索引** | `turbo_locate`, `turbo_symbol`, `turbo_search` | 亚毫秒内存文件/符号查找 + ripgrep（内置纯 Rust 回退） |
+| **Shell 与 PTY** | `turbo_exec`, `turbo_job` | POSIX libc PTY + Windows ConPTY（干净 EOF）、超长命令自动转后台、`interact` 防抖/expect、`kill_pid` |
+| **系统与 Git** | `turbo_sysinfo`, `turbo_git` | Linux `/proc`、macOS `ps`、Windows `tasklist` + 4 MiB 轮转 `tool-history.jsonl` |
+| **视觉与传输** | `turbo_screenshot`, `turbo_annotate`, `turbo_file_transfer` | Unix Socket 零焦点 HUD 标注 + 流式 SHA-256 文件传输 |
+| **并发批处理** | `turbo_batch`, `turbo_read_batch` | 单次往返最多并发 32 个调用，纯读批处理零审批摩擦 |
 
-## Quick Install (`pcc v2.0.0` Pure-Rust Single Binary — Recommended)
+## 快速安装（`pcc v2.0.1` 纯 Rust 单文件，推荐）
 
-Zero Node.js, zero npm, zero Python, zero OpenSSL system dependencies. Automatically verifies `.sha256` checksums and reuses your existing `PrivateDesktopMCP/device.json` pairing with zero re-pairing.
+零 Node.js、零 npm、零 Python、零 OpenSSL 系统依赖。自动校验 `.sha256` 哈希，并自动复用现有 `PrivateDesktopMCP/device.json` 配对凭据，无需重新配对。
 
-**Linux / macOS (x64 & arm64):**
+**Linux / macOS（x64 与 arm64）：**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/KFCheems/private-desktop-mcp/main/install.sh | bash
 ```
 
-**Windows (PowerShell x64):**
+**Windows（PowerShell x64）：**
 ```powershell
 irm https://raw.githubusercontent.com/KFCheems/private-desktop-mcp/main/install.ps1 | iex
 ```
 
-**Run & Self-Upgrade:**
+**运行与自升级：**
 ```bash
-pcc            # Connect to Cloudflare Relay (default: `pcc up`)
-pcc status     # Inspect local config, device ID, and engine version
-pcc upgrade    # Fetch latest GitHub Release, verify SHA-256, atomic self-replace
+pcc            # 连接 Cloudflare Relay（默认等同 `pcc up`）
+pcc status     # 查看本地配置、设备 ID 与引擎版本
+pcc upgrade    # 拉取最新 GitHub Release，校验 SHA-256 并原子自替换
 ```
 
-### What's New in `v2.0.0` (Pure-Rust Architecture Rewrite — `crates/pcc/`)
+## `v2.0.0` / `v2.0.1` 核心亮点（纯 Rust 重写 — `crates/pcc/`）
 
-| Metric | Legacy Node.js `v1.8.0` | Pure-Rust `v2.0.0` (`pcc-rust-v2`) | Improvement |
+| 指标 | 旧版 Node.js `v1.8.0` | 纯 Rust `v2.0.1` (`pcc-rust-v2`) | 提升 |
 | :--- | :--- | :--- | :--- |
-| **Distribution** | Node.js 20+ + npm package tree | Single static binary (**4.9–6.3 MiB**) | Zero runtime deps |
-| **Live RSS (12k-file index)** | ~532 MiB (Linux) / ~65 MiB (Win idle) | **~14.5–15.7 MiB** (Win & Linux) | **Up to ~35× lower RAM** |
-| **12,000-File Workspace Index** | Multi-second / external helper | **217–364 ms** in-process | Native Rust walker |
-| **TLS & Crypto** | OpenSSL / Node WebCrypto | Pure-Rust `rustls` + `x25519-dalek` + `aes-gcm` | Zero OpenSSL deps |
+| **分发形态** | Node.js 20+ 与 npm 依赖树 | 单静态二进制（**4.9–6.3 MiB**） | 零运行时依赖 |
+| **实时 RSS（1.2 万文件索引）** | ~532 MiB（Linux）/ ~65 MiB（Win 空闲） | **~14.5–15.7 MiB**（Win & Linux） | **最高省约 35× 内存** |
+| **12,000 文件工作区索引** | 数秒 / 外部辅助进程 | **217–364 ms**（进程内） | 原生 Rust 遍历器 |
+| **TLS 与加密** | OpenSSL / Node WebCrypto | 纯 Rust `rustls` + `x25519-dalek` + `aes-gcm` | 零 OpenSSL 依赖 |
 
-- **17 In-Process Tokio Tools (`crates/pcc/src/tools/`)**: `turbo_tree`, `turbo_read_files` (O(1) reverse-seek tail, inline images, zero-dep ZIP/XML `.docx`/`.xlsx`/`.pptx`/`.pdf`), `turbo_write_file`, `turbo_edit` (atomic multi-hunk, CRLF, `expected_replacements`, O(N) fuzzy diff), `turbo_fs`, `turbo_locate`, `turbo_symbol`, `turbo_search` (ripgrep + Rust fallback), `turbo_exec`, `turbo_job` (POSIX libc PTY + Windows ConPTY + smart `interact` + `kill_pid`), `turbo_git`, `turbo_sysinfo` (Linux `/proc`, macOS `ps`, Windows `tasklist` + 4 MiB rotating `tool-history.jsonl`), `turbo_screenshot`, `turbo_annotate` (HUD Unix socket), `turbo_file_transfer` (streaming SHA-256), `turbo_batch`, and `turbo_read_batch`.
-- **Transport & Security**: Native HTTP `CONNECT` proxy tunneling (`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY`), Wire Gzip (`x-pcc-accept-encoding: gzip`), and full zero-knowledge E2EE (`--e2ee`: X25519 + HKDF-SHA256 `pcc-e2ee-v1` + AES-256-GCM wire-compatible with `core/e2ee.mjs`).
-- **4-Platform Automated Releases (`.github/workflows/release-rust.yml`)**: Prebuilt `pcc-linux-x64`, `pcc-linux-arm64`, `pcc-darwin-arm64`, and `pcc-windows-x64.exe` binaries with `.sha256` manifests on every `v2*` tag.
-- **Cloudflare Worker (`worker/index.mjs`)**: Remains lightweight Edge JS on Cloudflare Workers + Durable Objects, 100% wire-compatible with both `v2.0.0` Rust and legacy `v1.8.0` Node agents.
+- **`v2.0.1` Windows ConPTY 修复**：新增独立等待线程（`WaitForSingleObject` → 记录 `exit_code` → `ClosePseudoConsole`），彻底解决子进程退出后管道不返回 EOF 的死锁问题。
+- **17 个进程内 Tokio 工具（`crates/pcc/src/tools/`）**：覆盖文件读写与 Office/PDF 解析、原子多块编辑、内存文件/符号索引、ripgrep 搜索、跨平台 PTY/ConPTY 与后台任务管理、Git 只读检查、系统遥测、截图/HUD 标注、流式 SHA-256 文件传输，以及并发批处理。
+- **传输与安全**：原生 HTTP `CONNECT` 代理隧道（`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY`）、Wire Gzip（`x-pcc-accept-encoding: gzip`），以及完整零知识 E2EE（`--e2ee`：X25519 + HKDF-SHA256 `pcc-e2ee-v1` + AES-256-GCM，与 `core/e2ee.mjs` 协议互通）。
+- **4 平台自动发布（`.github/workflows/release-rust.yml`）**：每个 `v2*` tag 自动构建并附带 `.sha256` 清单：`pcc-linux-x64`、`pcc-linux-arm64`、`pcc-darwin-arm64`、`pcc-windows-x64.exe`。
+- **Cloudflare Worker（`worker/index.mjs`）**：继续运行轻量 Edge JS（Cloudflare Workers + Durable Objects），与 `v2.0.1` Rust 和旧版 `v1.8.0` Node 代理 100% 协议兼容。
 
-**Transports:**
-- **Tailscale P2P & Mesh Hub (Zero Cloud)**: End-to-end encrypted WireGuard direct connections via `tailscale serve` HTTPS (`*.ts.net:8443`) or direct Tailnet IPv4 (`100.x.y.z:8718` + `whois` verification), with automatic zero-pairing multi-device discovery via `private-desktop-mcp hub`.
-- **Cloudflare Workers + Durable Objects**: Streamable HTTP (`POST` + `DELETE`) to public/cloud AI clients behind Cloudflare Access; outgoing WebSocket with zero-cost hibernation heartbeat from each device.
-- **Hybrid (`connect --hybrid`)**: Runs **both** Tailscale node ingress and Cloudflare outbound WebSocket simultaneously through the same local gateway, policy guardrails, and DLP pipeline.
+## 传输模式
 
-## Quick Start: Install with Your Coding Agent
+- **Tailscale P2P & Mesh Hub（零云直连）**：基于 WireGuard 端到端加密，通过 `tailscale serve` HTTPS（`*.ts.net:8443`）或 Tailnet IPv4 直连（`100.x.y.z:8718` + `whois` 校验），配合 `private-desktop-mcp hub` 自动零配对发现多台设备。
+- **Cloudflare Workers + Durable Objects**：面向公网/云端 AI 客户端暴露 Streamable HTTP（`POST` + `DELETE`），由 Cloudflare Access 保护；各设备通过出站 WebSocket 维持零成本休眠心跳。
+- **混合模式（`connect --hybrid`）**：同一本地网关、策略护栏和 DLP 管线同时挂载 Tailscale 入站与 Cloudflare 出站 WebSocket。
 
-Paste the block below into Claude Code, Codex, Cursor, VS Code Copilot, Gemini CLI, OpenClaw, or Antigravity:
+## Gemini Web 极速上手（3 步，启动 <30ms）
+
+1. **安装纯 Rust `pcc` 单文件**（见上方“快速安装”）。
+2. **在 Gemini Web 绑定**（“连接到 MCP 服务器”）：
+   - **MCP 服务器网址**：`https://private-desktop-device-relay.ljx2043979076.workers.dev/mcp`
+   - **OAuth 客户端 ID / 密钥**：**留空**（由 Cloudflare Access MCP OAuth 动态注册自动完成登录）。
+3. **在任意项目目录运行 `pcc`**：
+   ```bash
+   pcc
+   ```
+   - 在 Turn 0 自动推送实时 `cwd`、`username`、`shell`、`os`、`git` 分支及文件/符号索引规模，省去每轮开场的发现往返。
+   - 边缘节点在 `<2ms` 内直接响应 `tools/list`。
+   - 可选参数：`--e2ee` / `--e2ee-required`（零知识盲中继）、`--index-dir`（多根目录索引）、`--readonly` / `--allow-dir <dir>`（只读与目录沙箱）、`--bridge-tailnet`（让 Gemini Web 控管整个 Tailnet 内的其他节点）。
+
+## 让你的 Coding Agent 自动安装 / 插件市场
+
+将以下内容粘贴给 Claude Code、Codex、Cursor、VS Code Copilot、Gemini CLI、OpenClaw 或 Antigravity：
 
 ```text
-Install and configure Private Desktop MCP for me using the official instructions at:
+请根据官方说明为我安装并配置 Private Desktop MCP：
 https://github.com/KFCheems/private-desktop-mcp/blob/main/docs/agent-install.md
-Before changing anything, identify my OS and AI client, run `npx --yes @juexibobi/private-desktop-mcp@latest doctor --json`, preview client config changes with `setup-client <client> --dry-run --json`, and wait for my confirmation.
+在修改任何配置前，请先识别我的操作系统和 AI 客户端，运行 `npx --yes @juexibobi/private-desktop-mcp@latest doctor --json`，使用 `setup-client <client> --dry-run --json` 预览配置变更并等待我确认。
 ```
 
-Or install directly via native agent plugin / extension marketplaces:
+或通过各平台插件/扩展市场安装：
 
 ```bash
 # Claude Code
@@ -103,163 +122,50 @@ gemini extensions install https://github.com/KFCheems/private-desktop-mcp
 # Antigravity
 agy plugin install https://github.com/KFCheems/private-desktop-mcp
 
-# Agent Skill only (npx skills)
+# 仅安装 Agent Skill
 npx --yes skills add KFCheems/private-desktop-mcp
 ```
 
-## Public npm release (Device Connector)
+## 旧版 npm 连接器（Node.js 20.18.1+）
 
 ```powershell
 npx.cmd --yes --prefer-online --package=@juexibobi/private-desktop-mcp@latest -- private-desktop-mcp connect
 ```
 
-Each release gets its own immutable npm version. **Do not overwrite a fixed `.tgz` at a stable URL**: npm caching might start an old version.
+每个版本使用不可变 npm 版本号，**请勿覆盖固定 URL 上的 `.tgz` 文件**，以免 npm 缓存启动旧版本。
 
-## Quickest Start for Gemini Web (3 Steps Total, <30ms Boot)
-
-Run Google's web-only Gemini models directly against your local Windows / macOS / Linux PC with minimal steps and maximum speed:
-
-1. **Install the pure-Rust `pcc` single binary** (one command, ~5–6 MiB, zero Node.js required):
-   ```bash
-   # Linux / macOS
-   curl -fsSL https://raw.githubusercontent.com/KFCheems/private-desktop-mcp/main/install.sh | bash
-   # Windows PowerShell: irm https://raw.githubusercontent.com/KFCheems/private-desktop-mcp/main/install.ps1 | iex
-   ```
-2. **Bind in Gemini Web** ("连接到 MCP 服务器"):
-   - **MCP 服务器网址**: `https://private-desktop-device-relay.ljx2043979076.workers.dev/mcp`
-   - **OAuth 客户端 ID / 密钥**: **Leave blank** (Cloudflare Access MCP OAuth dynamic registration handles sign-in automatically).
-3. **Run `pcc` inside any project folder** (or `npx @juexibobi/private-desktop-mcp`):
-   ```bash
-   pcc
-   ```
-   - Starts in **<30ms** (~35MB RAM, **0 external child processes**) with 13 razor-sharp native Turbo tools (`turbo_read_batch`, `turbo_batch`, `turbo_locate`, `turbo_symbol`, `turbo_read_files`, `turbo_write_file`, `turbo_edit`, `turbo_fs`, `turbo_search`, `turbo_tree`, `turbo_exec` with progressive SSE & auto-async background promotion, `turbo_job`, `turbo_sysinfo`).
-   - Automatically pushes your live `cwd`, `username`, `shell`, `os`, `git` branch, and workspace file/symbol index counts (+ `indexTruncated` signal) to Gemini Web on Turn 0 (saving 2–3 discovery round-trips on every chat!) and serves `tools/list` from the Cloudflare Edge in `<2ms`.
-   - Connects **Cloudflare Relay** (for Gemini Web) AND auto-enables **Tailscale P2P** when Tailscale is running. *(Pass `--e2ee` / `--e2ee-required` for zero-knowledge blind relay, `--index-dir` for custom multi-root indexing, `--with-dc` for legacy Desktop Commander tools, or `--bridge-tailnet` so Gemini Web can control all other Tailscale computers in your tailnet!)*
-
-## What's new in v1.1.0 (Cloud AI Dogfooding Polish: Zero-Approval Read Batching, Smart Device Fallback & Smart `$HOME` Index)
-
-- **Smart Offline-Selected Device Fallback**: When the previously selected desktop is offline and exactly 1 other device is online, `DeviceHub` and `core/mcp-hub.mjs` automatically promote/route to the sole online device on connect, `tools/call`, `relay_ping_device`, `relay_set_device_policy`, and Turn-0 `instructions` — eliminating wasted "device offline" round-trips while keeping explicit `_device` / `device_id` targeting highest priority.
-- **Strictly Read-Only Batch Tools (`turbo_read_batch` + `relay_read_batch`, `readOnlyHint: true`)**: Separates pure read-only batching from mutating `turbo_batch` / `relay_batch` with 3-layer server-side read-only allowlist enforcement — letting Gemini Web & approval-gated clients collapse 4–5 exploratory round-trips (600–720ms cloud RTT each) into **ONE** zero-prompt round-trip (2–3x faster exploration).
-- **Smarter, Faster Workspace Index (`bin/workspace-index.mjs` + Rust `pcc-native`)**:
-  - Multi-root support via `--index-dir <dir>` or `~/.config/PrivateDesktopMCP/index.json` (`{ "roots": [...], "ignore": [...] }`), `.pccignore` + `.gitignore` parsing, and automatic `$HOME` noise filtering (`google-cloud-sdk`, `Android`, `Downloads`, `Library`, etc.).
-  - Eliminates serial per-file `stat` calls during directory scanning and exposes explicit `truncated` / `indexTruncated` flags in Turn-0 instructions and `turbo_locate` / `turbo_symbol` outputs so models know immediately when to fall back to `turbo_search` (ripgrep).
-  - Adds `path_prefix` filtering to `turbo_locate` (aligned with `turbo_symbol`).
-- **One-Command Persistent Native Rust Accelerator (`pcc build-native`)**: Ships the ~4 KB zero-dependency Rust crate in the npm package, adds `pcc build-native` to compile and install into `~/.config/PrivateDesktopMCP/bin/pcc-native` (persisting across all future `npx @latest` runs), and surfaces Cargo build tips in `pcc doctor`.
-- **Multi-Path `turbo_tree` (`paths[]`) & Linux Non-NVIDIA GPU Telemetry**: `turbo_tree` now snapshots up to 16 directories concurrently in one round-trip, and `turbo_sysinfo(include_gpu: true)` now probes AMD/Intel/NVIDIA GPUs via Linux `/sys/class/drm/card*/device` (utilization, VRAM, temperature, <0.5ms) and `rocm-smi` in addition to `nvidia-smi`.
-
-## What's new in v1.0.0 (The Three Ceilings: Native Rust Accelerator, Streaming WS/SSE v4 & Zero-Knowledge E2EE)
-
-- **Ceiling 1 — Native Rust Accelerator (`native/pcc-native/`) + Live Incremental Workspace & Symbol Index (`bin/workspace-index.mjs`)**:
-  - Zero-dependency multi-threaded Rust binary (`npm run build:native`, 406 KB) indexes entire repositories + extracts functions/classes/structs/traits/exports in **~2–4ms**, with automatic parallel Node.js async fallback on machines without Rust.
-  - Real-time `fs.watch` + instant write/edit hooks keep the in-memory index hot so two new sub-millisecond tools — **`turbo_locate`** (~0.2ms fuzzy file finder) and **`turbo_symbol`** (~0.5ms codebase symbol search) — answer in microseconds without disk walks or spawning subprocesses.
-- **Ceiling 2 — Streaming WebSocket Frame Chunking + True Progressive SSE Passthrough (Protocol v4)**:
-  - Breaks Cloudflare Workers' 1 MiB single WebSocket frame ceiling by automatically chunking payloads >256 KiB into `request_start`/`request_chunk`/`request_end` and `response_start`/`response_chunk`/`response_end` frames (up to **8 MiB** request / **16 MiB** response across the Worker!).
-  - Adds live **`ReadableStream`** progressive SSE streaming (`x-pcc-stream: 1` or MCP `_meta.progressToken` + `Accept: text/event-stream`) for `turbo_exec`, pushing DLP-redacted `notifications/progress` events in real time as stdout/stderr arrives over both Cloudflare WebSocket and Tailscale HTTP.
-- **Ceiling 3 — End-to-End Zero-Knowledge Blind Relay (`core/e2ee.mjs`, `pcc keygen`, `pcc e2ee-proxy`)**:
-  - Pure WebCrypto **ephemeral X25519 ECDH + HKDF-SHA256 + AES-256-GCM** with AAD binding (`X-PCC-E2EE: v1`, ~2ms round-trip).
-  - Run desktop nodes with `pcc up --e2ee` (or `--e2ee-required` to enforce 426 rejection of plaintext) and connect any local MCP client via `pcc e2ee-proxy` (`http://127.0.0.1:8722/mcp`): the Cloudflare Worker / Mesh Hub blind-relays opaque ciphertext without ever seeing tool names, file contents, or command output, while local `--readonly`, `--allow-dir`, and DLP guardrails execute identically after local decryption.
-
-## What's new in v0.9.0 (Principal-Engineer Overhaul: -51% Code, Hibernation-Safe Edge Cache & 14 Bug Fixes)
-
-- **Unified Runtime-Agnostic MCP Hub Core (`core/mcp-hub.mjs`)**: Consolidated the entire multi-device MCP state machine, WebSocket RPC/ping/manifest router (`createWsRpcChannel`), and Admin Dashboard HTML renderer (`renderAdminDashboard`) into a single pure Web-API core shared by both the Cloudflare Worker Durable Object and the Node.js Tailnet Mesh Hub — cutting total source LOC by **>50%** (~10,248 → ~5,000 lines) while keeping 100% of features and tests.
-- **Single-Parse / Single-Serialize Local Bridge & CryptoKey Cache**: Eliminated 3 redundant `JSON.parse`/`JSON.stringify` round-trips per Turbo call via zero-parse `callInfoFromRpc`, `redactRpcResultObject`, and `responseBriefFromRpc`; cached imported RS256 `CryptoKey` objects per `kid` in `worker/auth.mjs`; pre-fetches device inventory once per `relay_batch` fan-out.
-- **Hibernation-Safe Edge Cache & Turn-0 Context (`worker/index.mjs`)**: Persists tool manifests in DO storage (`manifest:<id>`, safely cleaned on real disconnect/revoke with reconnect-race protection) and Turn-0 workspace `context` in WebSocket attachments (`serializeAttachment`), so `<2ms` edge `tools/list` and Turn-0 context survive Durable Object Hibernation.
-- **14 Hardened Edge Cases & Security Fixes**:
-  - Streaming byte-capped request reader (`readLimitedBytes`) rejects oversized chunked bodies at 1 MiB without buffering into RAM.
-  - Non-blocking async `execFile` Tailscale CLI/WhoIs with single-flight in-flight deduplication and single-flight `TailnetMeshHub.ensureUpstreamSession` (eliminates parallel handshake storms under `relay_batch`).
-  - Defense-in-depth `TurboEngine` path jail + default `cwd`/`path` pinned to `--allow-dir` root; hardened shell credential guard blocking `PrivateDesktopMCP` glob bypasses; UTF-8 multi-byte safe `truncateUtf8Bytes` + dynamic total budget in `turbo_read_files`; Windows CRLF auto-compatibility in `turbo_edit`; atomic temp+rename writes (`writeFileAtomic`) for `device.json`, `hub-state.json`, and client configs; zero-polling `stopPromise` shutdown; safe 400 responses on malformed URLs; per-hub `UndiciDirectAgent` lifecycle cleanup.
-
-## What's new in v0.8.0 (Gemini Web Zero-Friction & Peak-Speed Edition)
-
-- **3-Letter `pcc` Binary & Zero-Subcommand Default**: Running bare `pcc` (or `npx @juexibobi/private-desktop-mcp`) starts the unified `up` daemon directly in **Native Turbo Mode** (0 external Desktop Commander child processes by default -> `<30ms` cold start, ~35MB RAM, ~80% smaller tool schema tokens for Gemini Web; pass `--with-dc` or `--servers` to opt into external gateways).
-- **Complete 10-Tool Native Local OS Engine (`bin/turbo-engine.mjs`)**: Added `turbo_write_file` (create/overwrite/append with auto-mkdir), `turbo_fs` (`mkdir`/`move`/`copy`/`delete`/`stat` with root/home delete guard), **auto-async `turbo_exec`** (commands running >25s automatically promote into managed background jobs instead of hitting Cloudflare's 75s / Gemini Web's tool timeout!), and **`turbo_job`** (`list`/`wait`/`output`/`input`/`kill`) for builds, test suites, and dev servers.
-- **Turn-0 Workspace Context Injection & Compact Wire Text**: Connectors push live `{ cwd, username, shell, homeDir, gitBranch }` inside the WS `manifest` frame and `/pcc/node-info`, injected directly into `initialize.result.instructions` so Gemini Web knows your exact workspace on Turn 0; responses use compact LLM-optimal text without duplicate pretty-printed JSON bloat.
-
-## What's new in v0.7.0 (Turbo Unified Edition: `up` + Zero-Hop In-Process Engine)
-
-- **All-in-One Unified Command (`private-desktop-mcp up`)**: One command starts the **In-Process Turbo Engine** (ready in `<50ms`, warming up Desktop Commander asynchronously in the background), connects **Cloudflare Relay** (for Cloud Gemini Web / Claude Web / mobile), AND auto-enables **Tailscale P2P** whenever Tailscale is running. Pass `--bridge-tailnet` so a single Cloudflare-connected machine bridges Cloud AI to **every** Tailscale node in your tailnet (`turbo_tailnet_peers` + `turbo_tailnet_call`), or `--with-hub` to embed the local multi-device Mesh Hub in the same process.
-- **Zero-Hop In-Process Turbo Engine (`bin/turbo-engine.mjs`)**: Executes hot-path tools directly in-process (~0.05–1 ms instead of crossing localhost HTTP + `mcp-proxy` + stdio + Desktop Commander) while preserving 100% of `--readonly`, `--allow-dir`, self-credential protection, and outbound DLP:
-  - `turbo_batch` (parallel multi-tool batch execution in 1 round-trip, up to 32 calls)
-  - `turbo_read_files` (parallel multi-file slice reader with line numbers & byte budget)
-  - `turbo_search` (ripgrep-accelerated / parallel async single-round-trip search)
-  - `turbo_tree` (fast parallel directory tree snapshot)
-  - `turbo_edit` (atomic multi-file/multi-hunk search-and-replace with pre-validation & `dry_run`)
-  - `turbo_exec` (one-shot direct shell command execution with bounded capture & cancellation)
-  - `turbo_sysinfo` (sub-millisecond OS/CPU/RAM/network/disk/GPU snapshot)
-  - Transparent zero-hop fast-path acceleration for standard `read_file`, `read_multiple_files`, `list_directory`, and `get_file_info`.
-- **Edge & Hub Multi-Device Acceleration (`relay_batch` + Edge Manifest Cache + WS Compression)**:
-  - `relay_batch` fans out up to 20 calls concurrently across multiple devices in ONE single WAN/Hub round-trip.
-  - Devices push a policy-filtered tool manifest on WebSocket open so `tools/list` answers in `<2ms` directly at the Cloudflare Edge without crossing the WebSocket, plus `perMessageDeflate` WebSocket compression.
-  - Run `private-desktop-mcp bench` to measure live Turbo speedup on your machine.
-
-## What's new in v0.6.0 (Tailscale P2P, Mesh Hub & Hybrid Edition)
-
-- **Zero-Cloud Tailscale P2P Node (`private-desktop-mcp serve`)**: Expose any Windows, macOS, or Linux desktop over end-to-end encrypted WireGuard using managed foreground `tailscale serve --https=8443` (official Let's Encrypt TLS, cleaned up automatically on Ctrl+C) or direct Tailnet IPv4 (`--ts-direct`), with fail-closed Tailscale user/tag WhoIs verification and no 75s/1MB Worker limits.
-- **Zero-Server Multi-Device Tailnet Mesh Hub (`private-desktop-mcp hub`)**: Shared runtime-agnostic MCP Hub core (`core/mcp-hub.mjs`) with automatic zero-pairing discovery of same-user/tagged Tailscale nodes, isolated per-device upstream MCP sessions, static `--peer` support, optional `--with-local`, `--expose-tailscale`, and compatible push-WebSocket relay (`/relay/ws`).
-- **Hybrid Dual-Transport (`private-desktop-mcp connect --hybrid`)**: Run both Tailscale P2P ingress and Cloudflare outbound WebSocket relay concurrently through the shared local policy/DLP guardrail pipeline (`bin/local-bridge.mjs`).
-- **Automatic Tailscale Proxy Bypass & Agent CLI Integration**: `bin/proxy.mjs` and the Mesh Hub automatically bypass system/Clash HTTP proxies for `*.ts.net`, `100.64.0.0/10`, and `fd7a:115c:a1e0::/48`; `doctor --json`, `status --json`, `report --json`, and `setup-client --hub | --tailscale` all support Tailscale natively.
-
-## What's new in v0.5.0 (Agent-Native Edition)
-
-### Agent-Native MCP Protocol & Multi-Device Self-Healing
-- **Edge-Always-Alive MCP Lifecycle**: `initialize`, `notifications/initialized`, `ping`, `server/discover`, `tools/list`, `resources/list`, `resources/read` (`relay://*`), `prompts/list`, and `prompts/get` succeed at the Cloudflare Worker edge **even when zero devices are online or multiple devices are online without a selection**, allowing agents to connect, inspect inventory, and guide the user instead of failing with HTTP transport errors.
-- **Dynamic Server Instructions**: `initialize` / `server/discover` automatically injects live paired-device inventory (`online/offline`, OS, read-only status, selected target) and multi-device routing guidance into MCP `instructions`.
-- **Schema-Native `_device` Parameter**: Every upstream tool in `tools/list` (`read_file`, `start_process`, `write_file`, etc.) has an optional `_device` string property injected into its `inputSchema.properties`, enabling schema-strict agents to target any paired computer per call without mutating global selection.
-- **Built-in Edge Meta-Tools, Resources & Prompts**:
-  - **Tools**: `relay_list_devices`, `relay_select_device`, `relay_ping_device`, `relay_set_device_policy` (lock/unlock read-only mode or rename a device in chat), and `relay_recent_activity`.
-  - **Resources**: `relay://devices`, `relay://status`, and `relay://audit` (`application/json`).
-  - **Prompts**: `multi-device-triage` and `safe-remote-maintenance`.
-- **Self-Healing Tool Errors**: When a `tools/call` targets an offline or ambiguous device, the relay returns a structured JSON-RPC `isError: true` result containing `errorCode`, `onlineDevices`, `selectedDeviceId`, and `nextActions` so the agent recovers autonomously.
-
-### Agent-Native CLI & Ecosystem Manifests
-- **Universal `--json` Mode**: `doctor --json`, `status --json`, `report --json`, `reset --json`, `setup-client --json`, and `connect --json` (emits `{"event":"pairing_required",...}` and `{"event":"pairing_approved",...}`).
-- **Automated Client Configurator (`setup-client`)**: Non-destructively merges the remote MCP endpoint into `claude-code`, `claude-desktop`, `cursor`, `vscode`, `codex`, `gemini`, `windsurf`, or `all`, with `--dry-run` preview support.
-- **Cross-Platform Agent Manifests & Playbooks**: Ships [AGENTS.md](AGENTS.md), [CLAUDE.md](CLAUDE.md), [docs/agent-install.md](docs/agent-install.md), [skills/private-desktop-mcp/SKILL.md](skills/private-desktop-mcp/SKILL.md), `plugin.json`, `.claude-plugin/`, `gemini-extension.json`, and `.antigravity-plugin/`.
-
-### Security, Governance & Reliability (v0.4.0+)
-- **Cryptographic Cloudflare Access JWT verification (`worker/auth.mjs`)**: Verifies RS256 signatures against `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs` (with automatic `kid` key-rotation refresh), `aud`, `iss`, `exp`, and `nbf`.
-- **Hardened local gateway (`gateway.mjs`)**: Per-launch ephemeral Bearer authentication (`MCP_LOCAL_TOKEN`), loopback `Host` validation (anti-DNS-rebinding), browser `Origin` rejection (anti-CSRF), and authenticated `/healthz`.
-- **Local policy guardrails & Outbound DLP (`bin/policy.mjs`)**: `--readonly`, `--allow-dir <dir>` (symlink-aware path jail), `--allow-tools` / `--deny-tools`, self-credential protection (`PrivateDesktopMCP/device.json`), and automatic outbound secret redaction (PEM keys, AWS/GitHub/OpenAI/Slack/Google tokens, and active relay tokens).
-- **Zero-cost WebSocket hibernation heartbeat & auto-recovery**: RFC 6455 `ws.ping()` + DO `setWebSocketAutoResponse("ping", "pong")`, jittered backoff reset, `DELETE /mcp` + client `AbortSignal` cancel propagation, and automatic local `gateway.mjs` crash recovery.
-
-## CLI commands & flags
+## 常用 CLI 命令
 
 ```powershell
-# ALL-IN-ONE unified command: Turbo Engine + Cloudflare Cloud + auto-Tailscale P2P
+# 一体化启动：Turbo 引擎 + Cloudflare 中继 + 自动 Tailscale P2P
 private-desktop-mcp up
 private-desktop-mcp up --bridge-tailnet --with-hub
 private-desktop-mcp up --fast-only --readonly --allow-dir C:\workspace
 
-# Run local Turbo performance benchmark
+# 运行本地 Turbo 基准测试
 private-desktop-mcp bench
 
-# Connect via Cloudflare relay (default)
+# 仅通过 Cloudflare 中继连接
 private-desktop-mcp connect
 
-# Serve directly over Tailscale P2P (add --cloud for hybrid cloud + Tailscale)
+# 直接通过 Tailscale P2P 暴露（加 --cloud 为混合模式）
 private-desktop-mcp serve
 private-desktop-mcp serve --cloud
 private-desktop-mcp serve --readonly --allow-dir C:\workspace
 
-# Run BOTH Tailscale P2P AND Cloudflare relay simultaneously (Hybrid mode)
+# 混合模式：同时启用 Tailscale P2P 与 Cloudflare 中继
 private-desktop-mcp connect --hybrid
 
-# Start a zero-server multi-device Tailnet Mesh Hub (auto-discovers Tailscale nodes)
+# 启动零服务器多设备 Tailnet Mesh Hub（自动发现节点）
 private-desktop-mcp hub
 private-desktop-mcp hub --with-local --expose-tailscale
 
-# Safe read-only mode jailed to a workspace directory
-private-desktop-mcp connect --readonly --allow-dir C:\workspace
-
-# Configure MCP clients (Cloudflare, local Tailnet Mesh Hub, or Tailscale node)
+# 自动配置 AI 客户端
 private-desktop-mcp setup-client claude-code --dry-run --json
 private-desktop-mcp setup-client claude-code --hub --dry-run --json
 private-desktop-mcp setup-client cursor --tailscale --dry-run --json
 
-# Aggregate extra local MCP servers alongside Desktop Commander
-private-desktop-mcp connect --servers ./client-configs/servers.example.json
-
-# Machine-readable diagnostics & status (includes Tailscale detection)
+# 机器可读诊断与状态
 private-desktop-mcp doctor --json
 private-desktop-mcp doctor --tailscale --json
 private-desktop-mcp report --json
@@ -267,58 +173,61 @@ private-desktop-mcp status --json
 private-desktop-mcp reset --json
 ```
 
-## Tailscale P2P & Multi-Device Mesh Hub (Zero Cloud)
+## Tailscale P2P 与多设备 Mesh Hub（零云部署）
 
-If your machines are on the same [Tailscale](https://tailscale.com/) tailnet, you can run Private Desktop MCP **without any Cloudflare account, domain, or pairing codes**:
+如果多台设备位于同一 [Tailscale](https://tailscale.com/) 网络中，无需 Cloudflare 账号、域名或配对码：
 
-1. **On each desktop you want to control**, run:
+1. **在每台被控桌面运行**：
    ```bash
    npx --yes --prefer-online --package=@juexibobi/private-desktop-mcp@latest -- private-desktop-mcp serve
    ```
-   - Automatically uses foreground `tailscale serve --https=8443` (valid Let's Encrypt cert at `https://<node>.<tailnet>.ts.net:8443/mcp`, torn down cleanly on Ctrl+C) or falls back to direct Tailnet IP (`--ts-direct`, `http://100.x.y.z:8718/mcp`).
-   - Enforces fail-closed Tailscale user identity (`Tailscale-User-Login` + `tailscale whois` — defaults strictly to your own Tailscale login so other users on a shared tailnet are rejected), plus the exact same `--readonly`, `--allow-dir`, self-credential guard, and outbound DLP as Cloudflare mode.
-   - Automatic proxy bypass in `bin/proxy.mjs` ensures `*.ts.net`, `100.64.0.0/10`, and `fd7a:115c:a1e0::/48` never break under Clash/system HTTP proxies.
-
-2. **On the machine running your AI client (or a homelab/NAS)**, start the **Tailnet Mesh Hub**:
+   - 默认使用前台 `tailscale serve --https=8443`（Let's Encrypt 证书 `https://<node>.<tailnet>.ts.net:8443/mcp`，Ctrl+C 自动清理），也可用 `--ts-direct` 走 Tailnet IPv4。
+   - 默认执行 Fail-Closed 的 `Tailscale-User-Login` + `tailscale whois` 校验，并自动绕过系统/Clash 代理（`*.ts.net`、`100.64.0.0/10`、`fd7a:115c:a1e0::/48`）。
+2. **在运行 AI 客户端的机器（或 Homelab/NAS）启动 Mesh Hub**：
    ```bash
    npx --yes --prefer-online --package=@juexibobi/private-desktop-mcp@latest -- private-desktop-mcp hub
    ```
-   - Automatically discovers all online same-user Tailscale peers running `private-desktop-mcp serve` (plus optional `--peer-tag tag:mcp-desktop`, static `--peer`, `--with-local`, and paired WebSocket relays).
-   - Exposes ONE unified Streamable HTTP MCP server (`http://127.0.0.1:8720/mcp`, or `https://<hub>.<tailnet>.ts.net:8443/mcp` with `--expose-tailscale`) with full `relay_list_devices`, `relay_select_device`, `relay_ping_device`, `relay_set_device_policy`, `_device` per-call routing (with isolated per-device upstream MCP sessions), `relay://*` resources, and audit logs.
-   - Configure your AI client in one command:
-     ```bash
-     npx --yes @juexibobi/private-desktop-mcp@latest setup-client claude-code --hub --dry-run --json
-     ```
+   - 暴露统一端点 `http://127.0.0.1:8720/mcp`（加 `--expose-tailscale` 可暴露至 `https://<hub>.<tailnet>.ts.net:8443/mcp`），支持完整的 `relay_list_devices`、`relay_select_device`、`_device` 单次路由和审计日志。
 
-## Current canonical endpoint
+## 当前规范端点
 
 ```text
 https://private-desktop-device-relay.ljx2043979076.workers.dev/mcp
 ```
 
-## Pairing devices
+## 设备配对流程
 
-1. On a machine with Node.js 20.18.1+ run `private-desktop-mcp connect`.
-2. If the hub runs with `--token`, pass the same `--token` to `connect` so pairing requests carry the Bearer token; relay pairing also enforces the hub's Tailscale identity allowlist (`--allow-ts-user` / `--allow-ts-tag`). That token is a tailnet secret, so it is only attached to relays reached over loopback or a `*.ts.net` / `100.64.0.0/10` address — never to the public Cloudflare Worker. A relay outside the tailnet must opt in with `--relay-token <secret>` (`PCC_RELAY_TOKEN`).
-3. The first run prints an expiring pairing code and opens (or prints) the Access-protected approval URL.
-4. Sign into Cloudflare Access and approve the **matching code** in `/admin/devices`.
-5. The device saves its scoped credential in `PrivateDesktopMCP/device.json` and connects via WebSocket. Never commit or share that credential.
-6. Leave the terminal open while using tools. Press **Ctrl+C** to disconnect. No startup tasks or system services are installed.
-7. With multiple devices online, switch devices directly in chat via `relay_list_devices` / `relay_select_device`, pass `_device: "<name>"` on a tool call, or select one at `/admin/devices`.
+1. 运行 `pcc`（或 `private-desktop-mcp connect`）。
+2. 若 Hub 启用了 `--token`，传入相同 `--token`；该令牌仅用于 loopback 或 `*.ts.net` / `100.64.0.0/10` 地址，不会发往公网 Cloudflare Worker（公网中继须显式使用 `--relay-token` / `PCC_RELAY_TOKEN`）。
+3. 首次运行会打印临时配对码及受 Cloudflare Access 保护的审批链接。
+4. 登录 Cloudflare Access，在 `/admin/devices` 核对并批准对应配对码。
+5. 设备将独立凭据保存到 `PrivateDesktopMCP/device.json` 并建立 WebSocket 连接。**切勿提交或分享该文件**。
+6. 多设备同时在线时，可直接在对话中通过 `relay_list_devices` / `relay_select_device` 切换，或在单次调用中传 `_device: "<设备名>"`。
 
-## Cloudflare deployment & self-hosting
+## Cloudflare 自托管部署
 
-The Worker source is in `worker/index.mjs` and `worker/auth.mjs`. Infrastructure is described in `wrangler.toml`.
+Worker 源码位于 `worker/index.mjs` 与 `worker/auth.mjs`，基础设施配置位于 `wrangler.toml`。
 
-1. Configure a Cloudflare Access self-hosted application protecting `/mcp` and `/admin/*` with an Owner-only policy. Never protect `/relay/*` with Access.
-2. Configure cryptographic Access JWT verification on the Worker before deploying:
+1. 在 Cloudflare Access 中为 `/mcp` 和 `/admin/*` 配置仅限 Owner 访问的保护策略。**切勿**用 Access 保护 `/relay/*`。
+2. 部署前配置 RS256 Access JWT 验签所需的 Secrets：
 
 ```bash
-wrangler secret put CF_ACCESS_TEAM_DOMAIN   # e.g. https://your-team.cloudflareaccess.com
-wrangler secret put CF_ACCESS_AUD           # Access application AUD tag
+wrangler secret put CF_ACCESS_TEAM_DOMAIN   # 例如 https://your-team.cloudflareaccess.com
+wrangler secret put CF_ACCESS_AUD           # Access 应用的 AUD 标签
 wrangler deploy
 ```
 
-## Security
+## 版本演进摘要
 
-This tool provides remote filesystem and command-execution capabilities. Restrict Cloudflare Access to your own identity, configure `CF_ACCESS_TEAM_DOMAIN` + `CF_ACCESS_AUD`, approve only devices you control, and consider running `--readonly` or `--allow-dir` for day-to-day workflows. See [SECURITY.md](SECURITY.md) and [AGENTS.md](AGENTS.md).
+- **`v2.0.1`**：修复 Windows ConPTY 子进程退出 EOF 死锁。
+- **`v2.0.0`**：纯 Rust 单文件重写（`crates/pcc/`），4.9–6.3 MiB，~15 MiB RSS，17 个进程内工具，4 平台自动化 Release 与 `.sha256` 校验。
+- **`v1.1.0`**：离线选中设备自动回退、只读批处理 `turbo_read_batch` / `relay_read_batch`、多根目录增量索引与 `pcc build-native`。
+- **`v1.0.0`**：原生 Rust 索引加速、协议 v4 WebSocket 分片（8 MiB 请求 / 16 MiB 响应）+ 渐进式 SSE、零知识 E2EE 盲中继（`--e2ee`）。
+- **`v0.9.0`**：统一纯 Web-API 核心 `core/mcp-hub.mjs`（源码缩减 >50%）、Durable Object 休眠安全边缘缓存与 14 项边界/安全修复。
+- **`v0.8.0` / `v0.7.0` / `v0.6.0` / `v0.5.0`**：三字母 `pcc` 入口、`up` 一体化命令、零跳进程内 Turbo 引擎、Tailscale P2P/Mesh Hub/混合模式、Agent-Native 元工具与 CLI `--json`。
+
+完整英文历史变更与细节请见 [README_en.md](README_en.md)。
+
+## 安全说明
+
+本工具提供远程文件系统与命令执行能力。请将 Cloudflare Access 限制为你本人身份，配置 `CF_ACCESS_TEAM_DOMAIN` 与 `CF_ACCESS_AUD`，仅批准你控制的设备，并在日常使用中考虑开启 `--readonly` 或 `--allow-dir`。详情请参阅 [SECURITY.md](SECURITY.md) 与 [AGENTS.md](AGENTS.md)。
