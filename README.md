@@ -1,6 +1,41 @@
-# Private Desktop MCP
+<div align="center">
+  <img src="assets/logo.jpg" width="128" height="128" alt="Private Desktop MCP Logo" />
+  <h1>Private Desktop MCP (<code>pcc</code>)</h1>
+  <p><strong>Ultra-light, zero-friction, pure-Rust MCP bridge for remote desktop AI agents.</strong></p>
+  <p>
+    <code>v2.0.1</code> • <code>4.9–6.3 MiB binary</code> • <code>~15 MiB RSS</code> • <code>Zero OpenSSL / Node / Python</code> • <code>X25519 E2EE</code>
+  </p>
+  <p>
+    <a href="#quick-install-pcc-v200-pure-rust-single-binary--recommended">Quick Install</a> •
+    <a href="#architecture">Architecture</a> •
+    <a href="#whats-new-in-v200-pure-rust-architecture-rewrite--cratespcc">Benchmarks</a> •
+    <a href="#17-native-in-process-tools">17 Native Tools</a>
+  </p>
+</div>
 
-Self-hosted, **Agent-Native** multi-device [Model Context Protocol](https://modelcontextprotocol.io/) bridge powered by a **Pure-Rust single-binary desktop agent (`pcc v2.0.0`, ~5–6 MiB, ~15 MiB RSS)** and a **Cloudflare Workers + Durable Objects** edge relay (plus optional **Tailscale P2P / Tailnet Mesh Hub**).
+Self-hosted, **Agent-Native** multi-device [Model Context Protocol](https://modelcontextprotocol.io/) bridge powered by a **Pure-Rust single-binary desktop agent (`pcc v2.0.1`, 4.9–6.3 MiB, ~15 MiB RSS)** and a **Cloudflare Workers + Durable Objects** edge relay (plus optional **Tailscale P2P / Tailnet Mesh Hub**).
+
+## Architecture
+
+```mermaid
+flowchart LR
+  AI["AI Clients<br/>(Gemini / Claude / Codex / Cursor)"] -->|"Streamable HTTP<br/>Cloudflare Access"| Worker["Cloudflare Worker<br/>+ Durable Object"]
+  Worker -->|"Outbound WS + Wire Gzip<br/>(Optional X25519 E2EE)"| PCC["pcc v2.0.1<br/>Pure-Rust Single Binary<br/>(~15 MiB RSS)"]
+  AI -.->|"Zero-Cloud Direct"| TS["Tailscale P2P<br/>WireGuard HTTPS"]
+  TS -.-> PCC
+  PCC --> Tools["17 In-Process Tokio Tools<br/>FS • Index • PTY/ConPTY • Git • HUD"]
+```
+
+## 17 Native In-Process Tools
+
+| Category | Tools | Highlights |
+| :--- | :--- | :--- |
+| **Files & Docs** | `turbo_read_files`, `turbo_write_file`, `turbo_edit`, `turbo_fs`, `turbo_tree` | O(1) reverse-seek tail, zero-dep `.docx`/`.xlsx`/`.pptx`/`.pdf` reader, inline images, atomic multi-hunk CRLF edit with O(N) fuzzy diff |
+| **Search & Index** | `turbo_locate`, `turbo_symbol`, `turbo_search` | Sub-ms in-memory file/symbol lookup + ripgrep with pure-Rust fallback |
+| **Shell & PTY** | `turbo_exec`, `turbo_job` | POSIX libc PTY + Windows ConPTY (clean EOF), auto-async promotion, smart `interact` debounce/expect, `kill_pid` |
+| **System & Git** | `turbo_sysinfo`, `turbo_git` | Linux `/proc`, macOS `ps`, Windows `tasklist` + 4 MiB rotating `tool-history.jsonl` |
+| **Visual & Transfer** | `turbo_screenshot`, `turbo_annotate`, `turbo_file_transfer` | Zero-focus HUD overlay via Unix socket + streaming SHA-256 file transfer |
+| **Concurrency** | `turbo_batch`, `turbo_read_batch` | Up to 32 parallel calls in one single round-trip with zero approval friction |
 
 ## Quick Install (`pcc v2.0.0` Pure-Rust Single Binary — Recommended)
 
