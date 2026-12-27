@@ -323,6 +323,7 @@ let localBridge = null;
 const turboEngine = opts.turboEnabled
   ? createTurboEngine({
       policy, fastPathStandardTools: true, tailnetBridgeHub, workspaceIndex,
+      getHistory: (limit) => localBridge?.getHistory?.(limit) || [],
       fallbackForwarder: async ({ tool, arguments: args, signal }) => {
         if (!gatewayHealthy) return { ok: false, error: `Upstream gateway still warming up for tool "${tool}"` };
         const res = await localBridge.forwardRequest({
@@ -346,6 +347,7 @@ const turboEngine = opts.turboEnabled
 localBridge = createLocalBridge({
   localBaseUrl, localGatewayToken, policy, isGatewayHealthy: () => gatewayHealthy, turboEngine, version: PKG_VERSION,
   e2eeKeyPair, e2eeRequired: opts.e2eeRequired,
+  historyFilePath: isDaemonCommand ? path.join(configDir, "tool-history.jsonl") : "",
   getExtraSecrets: () => [activeCreds?.token || "", opts.sharedToken || "", opts.relayToken || "", opts.peerToken || "", e2eeKeyPair?.privateKeyPkcs8 || ""],
   debug, trace, inflightControllers,
   onStats: ({ failed }) => { sessionCalls++; if (failed) sessionFails++; }
@@ -642,6 +644,16 @@ async function connectWs(creds, { onHealthy, tsNode = null, hubHandle = null } =
       if (m.kind === "pong") { awaitingPong = false; return; }
       if (m.kind === "ping" && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ kind: "pong", id: m.id, sessionId: opts.sessionId, uptimeMs: connectedSince ? Date.now() - connectedSince : 0, gatewayReady: gatewayHealthy || Boolean(turboEngine), turboReady: Boolean(turboEngine), mode: policy.readonly ? "READONLY" : "FULL", version: PKG_VERSION }));
+        return;
+      }
+      if (m.kind === "shutdown") {
+        logLine("warn", `🛑 Remote shutdown requested: ${sanitizeText(m.reason || "relay control", 120)}`);
+        stopping = true;
+        stopGateway();
+        releaseTailscaleLock();
+        cleanupEmptyAutoWorkspace();
+        try { ws.close(1000, "Remote shutdown"); } catch {}
+        setTimeout(() => process.exit(0), 100).unref?.();
         return;
       }
       if (m.kind === "cancel" && m.id) {

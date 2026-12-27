@@ -313,8 +313,9 @@ test("Ceiling 2: Streaming WS Frame Chunking breaks Cloudflare 1 MiB ceiling (1.
     assert.equal(readJson.result.isError, false);
     assert.equal(readJson.result.structuredContent.files[0].bytes, bigPayload.length);
     assert.ok(readJson.result.content[0].text.includes(bigPayload));
-    assert.ok(observedResFrames.some((f) => f.kind === "response_start"));
-    assert.ok(observedResFrames.filter((f) => f.kind === "response_chunk").length >= 5);
+    // With v1.8.0 wire gzip, a 1.4 MiB compressible file compresses to 1 tiny frame; incompressible payloads chunk into response_start/response_chunk
+    const totalResWireBytes = observedResFrames.reduce((sum, f) => sum + f.bytes, 0);
+    assert.ok(observedResFrames.some((f) => f.kind === "response_start") || totalResWireBytes < bigPayload.length * 0.2, "1.4 MiB response must either chunk or wire-gzip below 20% size");
     assert.ok(observedResFrames.every((f) => f.bytes < 512 * 1024), "Every WS response frame stays far below 1 MiB Cloudflare limit");
 
     // 3. True progressive SSE streaming on turbo_exec with outbound DLP redaction on live chunks
@@ -488,7 +489,7 @@ test("Ceiling 3: Zero-Knowledge E2EE (X25519+HKDF+AES-256-GCM) blind-relays ciph
     // /relay/status advertises v1.1.0 protocol 4 and all three ceilings
     const statusRes = await worker.fetch(new Request(`${base}/relay/status`), { HUB: { getByName: () => hub } });
     const statusJson = await statusRes.json();
-    assert.equal(statusJson.version, "1.7.1");
+    assert.equal(statusJson.version, "1.8.0");
     assert.equal(statusJson.protocol, 4);
     assert.ok(statusJson.features.includes("ws-streaming-chunks"));
     assert.ok(statusJson.features.includes("e2ee-blind-relay"));
@@ -1177,5 +1178,217 @@ test("v1.4.0: Single-PCC multi-lane auto-allocation, unified tagged console logs
   } finally {
     engine.shutdown();
     restore();
+  }
+});
+
+function buildMinimalZip(entries) {
+  const localParts = [];
+  const cdParts = [];
+  let offset = 0;
+  for (const [name, content] of entries) {
+    const nameBuf = Buffer.from(name, "utf8");
+    const dataBuf = Buffer.from(content, "utf8");
+    const lh = Buffer.alloc(30);
+    lh.writeUInt32LE(0x04034b50, 0);
+    lh.writeUInt16LE(20, 4);
+    lh.writeUInt16LE(0, 8); // STORE
+    lh.writeUInt32LE(dataBuf.length, 18);
+    lh.writeUInt32LE(dataBuf.length, 22);
+    lh.writeUInt16LE(nameBuf.length, 26);
+    localParts.push(lh, nameBuf, dataBuf);
+
+    const cd = Buffer.alloc(46);
+    cd.writeUInt32LE(0x02014b50, 0);
+    cd.writeUInt16LE(20, 4);
+    cd.writeUInt16LE(20, 6);
+    cd.writeUInt16LE(0, 10);
+    cd.writeUInt32LE(dataBuf.length, 20);
+    cd.writeUInt32LE(dataBuf.length, 24);
+    cd.writeUInt16LE(nameBuf.length, 28);
+    cd.writeUInt32LE(offset, 42);
+    cdParts.push(cd, nameBuf);
+    offset += 30 + nameBuf.length + dataBuf.length;
+  }
+  const cdBuf = Buffer.concat(cdParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...localParts, cdBuf, eocd]);
+}
+
+test("v1.8.0: Wire gzip, fuzzy edit diff, O(1) tail + native DOCX/XLSX reader, real Rust PTY interact, zero-shell procfs, persistent history & remote shutdown", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pcc-v180-"));
+  const historyPath = path.join(tmpDir, "tool-history.jsonl");
+  const { hub, restore } = createHubEnv();
+  const base = "https://private-desktop-device-relay.ljx2043979076.workers.dev";
+  let bridge = null;
+  const engine = createTurboEngine({
+    policy: createPolicy({ allowDirs: [tmpDir], dlp: false }),
+    getHistory: (limit) => bridge?.getHistory?.(limit) || []
+  });
+  bridge = createLocalBridge({
+    localBaseUrl: "http://127.0.0.1:1/mcp",
+    policy: createPolicy({ allowDirs: [tmpDir], dlp: false }),
+    isGatewayHealthy: () => false,
+    turboEngine: engine,
+    historyFilePath: historyPath,
+    log: () => {}
+  });
+
+  try {
+    // 1. O(1) negative-offset tail + zero-dep DOCX + XLSX in a single turbo_read_files call
+    const logFile = path.join(tmpDir, "app.log");
+    fs.writeFileSync(logFile, Array.from({ length: 200 }, (_, i) => `log-line-${i + 1}`).join("\n") + "\n");
+
+    const docxFile = path.join(tmpDir, "spec.docx");
+    fs.writeFileSync(docxFile, buildMinimalZip([
+      ["word/document.xml", `<w:document><w:body><w:p><w:r><w:t>Hello DOCX v1.8.0</w:t></w:r></w:p><w:p><w:r><w:t>Second Paragraph</w:t></w:r></w:p></w:body></w:document>`]
+    ]));
+
+    const xlsxFile = path.join(tmpDir, "metrics.xlsx");
+    fs.writeFileSync(xlsxFile, buildMinimalZip([
+      ["xl/workbook.xml", `<workbook><sheets><sheet name="Summary" sheetId="1"/></sheets></workbook>`],
+      ["xl/sharedStrings.xml", `<sst><si><t>Metric</t></si><si><t>Speedup</t></si><si><t>WireGzip</t></si></sst>`],
+      ["xl/worksheets/sheet1.xml", `<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row><row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2"><v>100</v></c></row></sheetData></worksheet>`]
+    ]));
+
+    const readRes = await engine.executeTool("turbo_read_files", {
+      paths: [
+        { path: logFile, start_line: -3 },
+        { path: docxFile },
+        { path: xlsxFile, sheet: "Summary" }
+      ]
+    });
+    assert.equal(readRes.isError, false);
+    const [tailRec, docxRec, xlsxRec] = readRes.structuredContent.files;
+    assert.equal(tailRec.tailMode, true);
+    assert.equal(tailRec.startLine, 198);
+    assert.ok(tailRec.content.includes("200: log-line-200"));
+    assert.equal(docxRec.documentFormat, "docx");
+    assert.ok(docxRec.content.includes("Hello DOCX v1.8.0"));
+    assert.equal(xlsxRec.documentFormat, "xlsx");
+    assert.ok(xlsxRec.content.includes("| Metric | Speedup |"));
+    assert.ok(xlsxRec.content.includes("| WireGzip | 100 |"));
+
+    // 2. turbo_edit fuzzy match diagnostics + expected_replacements guard
+    const codeFile = path.join(tmpDir, "sample.js");
+    fs.writeFileSync(codeFile, "function greet(name) {\n  return `Hello, ${name}!`;\n}\nconst a = 1;\nconst b = 1;\n");
+    const fuzzyErr = await engine.executeTool("turbo_edit", {
+      edits: [{ path: codeFile, old_text: "  return `Hello, ${user}!`;", new_text: "  return `Hi, ${user}!`;" }]
+    });
+    assert.equal(fuzzyErr.isError, true);
+    assert.ok(fuzzyErr.structuredContent.closestMatch);
+    assert.equal(fuzzyErr.structuredContent.closestMatch.startLine, 2);
+    assert.ok(fuzzyErr.structuredContent.closestMatch.similarity >= 70);
+    assert.ok(fuzzyErr.structuredContent.closestMatch.charDiff.includes("{-user-}{+name+}"));
+
+    const guardErr = await engine.executeTool("turbo_edit", {
+      edits: [{ path: codeFile, old_text: "= 1;", new_text: "= 2;", expected_replacements: 3 }]
+    });
+    assert.equal(guardErr.isError, true);
+    assert.equal(guardErr.structuredContent.actualOccurrences, 2);
+
+    // 3. Real POSIX PTY + stateful turbo_job(interact)
+    if (process.platform !== "win32") {
+      const ptyStart = await engine.executeTool("turbo_exec", {
+        command: "/bin/sh",
+        cwd: tmpDir,
+        pty: true,
+        background: true
+      });
+      assert.equal(ptyStart.isError, false);
+      const ptyJobId = ptyStart.structuredContent.jobId;
+      assert.equal(ptyStart.structuredContent.pty, true);
+
+      const step1 = await engine.executeTool("turbo_job", {
+        action: "interact",
+        job_id: ptyJobId,
+        input: "export PCC_PTY_TOKEN=turbo180\n",
+        wait_ms: 4000,
+        idle_ms: 150
+      });
+      assert.equal(step1.isError, false);
+
+      const step2 = await engine.executeTool("turbo_job", {
+        action: "interact",
+        job_id: ptyJobId,
+        input: "echo TOKEN=$PCC_PTY_TOKEN\n",
+        expect: "TOKEN=turbo180",
+        wait_ms: 4000
+      });
+      assert.equal(step2.isError, false);
+      assert.equal(step2.structuredContent.matchedExpect, true);
+      assert.ok(step2.structuredContent.output.includes("TOKEN=turbo180"));
+
+      await engine.executeTool("turbo_job", { action: "kill", job_id: ptyJobId });
+    }
+
+    // 4. End-to-end Hub -> WS wire gzip compression + zero-shell procfs + persistent history + remote shutdown
+    let sawGzipWire = false;
+    let sawShutdownFrame = false;
+    const dev = await pairAndConnect(hub, "V180Host", async (raw, ws) => {
+      const m = JSON.parse(raw);
+      if (m.kind === "shutdown") {
+        sawShutdownFrame = true;
+        return;
+      }
+      if (m.kind === "request") {
+        const res = await bridge.forwardRequest({ id: m.id, method: m.method, headers: m.headers || {}, body: m.body || "" });
+        if (res.headers?.["x-pcc-encoding"] === "gzip") sawGzipWire = true;
+        hub.webSocketMessage(ws, JSON.stringify({ kind: "response", id: m.id, status: res.status, headers: res.headers, body: res.body }));
+      }
+    });
+    assert.ok(dev);
+
+    // Big compressible file triggers x-pcc-encoding: gzip over WS and transparently decodes in Hub
+    const bigText = path.join(tmpDir, "big.txt");
+    fs.writeFileSync(bigText, "export const line = 'compressible_wire_gzip_payload';\n".repeat(400));
+    const gzRes = await hub.fetch(new Request(`${base}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0", id: 201, method: "tools/call",
+        params: { name: "turbo_read_files", arguments: { paths: [bigText] } }
+      })
+    }));
+    const gzJson = await gzRes.json();
+    assert.equal(gzJson.result.isError, false);
+    assert.ok(gzJson.result.content[0].text.includes("compressible_wire_gzip_payload"));
+    assert.equal(sawGzipWire, true);
+
+    // turbo_sysinfo with zero-shell procfs processes + persistent local tool history
+    const sysRes = await hub.fetch(new Request(`${base}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0", id: 202, method: "tools/call",
+        params: { name: "turbo_sysinfo", arguments: { include_processes: true, process_filter: "node", include_history: true } }
+      })
+    }));
+    const sysJson = await sysRes.json();
+    assert.equal(sysJson.result.isError, false);
+    assert.ok(sysJson.result.structuredContent.processes.processes.length >= 1);
+    assert.ok(sysJson.result.structuredContent.recentHistory.length >= 1);
+    assert.ok(fs.existsSync(historyPath), "tool-history.jsonl persisted on disk");
+
+    // Remote graceful shutdown control frame via relay_set_device_policy
+    const shutRes = await hub.fetch(new Request(`${base}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0", id: 203, method: "tools/call",
+        params: { name: "relay_set_device_policy", arguments: { device_name: "V180Host", shutdown: true } }
+      })
+    }));
+    const shutJson = await shutRes.json();
+    assert.equal(shutJson.result.structuredContent.shutdownSent, true);
+    assert.equal(sawShutdownFrame, true);
+  } finally {
+    engine.shutdown();
+    restore();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import path from "node:path";
+import zlib from "node:zlib";
 import { DEFAULT_HUB_VERSION, SUPPORTED_PROTOCOL_VERSIONS, HUB_EXTENSIONS, negotiateProtocolVersion, transformRpcJsonOrSse, createLaneRegistry } from "../core/mcp-hub.mjs";
 import { E2EE_VERSION, E2EE_HEADER, isEncryptedEnvelope, encryptEnvelope, decryptEnvelope, isValidPublicKey } from "../core/e2ee.mjs";
 import {
@@ -69,10 +72,28 @@ function attachTimeoutAbort(reqId, signal, timeoutMs, label, inflightControllers
   };
 }
 
+const GZIP_WIRE_THRESHOLD_BYTES = 8192;
+const HISTORY_MAX_MEM = 500;
+const HISTORY_MAX_FILE_BYTES = 4 * 1024 * 1024;
+
+function compressWireIfAccepted(res, incomingHeaders) {
+  if (!res || res.streamed || typeof res.body !== "string" || res.body.length < GZIP_WIRE_THRESHOLD_BYTES) return res;
+  const acceptEnc = headerVal(incomingHeaders, "x-pcc-accept-encoding").toLowerCase();
+  if (!acceptEnc.includes("gzip")) return res;
+  try {
+    const gzB64 = zlib.gzipSync(Buffer.from(res.body, "utf8"), { level: 6 }).toString("base64");
+    if (gzB64.length < res.body.length * 0.85) {
+      return { ...res, headers: { ...(res.headers || {}), "x-pcc-encoding": "gzip" }, body: gzB64 };
+    }
+  } catch {}
+  return res;
+}
+
 export function createLocalBridge({
   localBaseUrl, localGatewayToken, policy, isGatewayHealthy, turboEngine = null,
   version = DEFAULT_HUB_VERSION, getExtraSecrets = () => [], defaultTimeoutMs = 70000,
   maxResponseBytes = 16 * 1024 * 1024, e2eeKeyPair = null, e2eeRequired = false,
+  historyFilePath = "",
   debug = false, trace = false,
   log = logLine, fetcher = fetch, inflightControllers = new Map(), onStats = null
 } = {}) {
@@ -81,11 +102,52 @@ export function createLocalBridge({
 
   let cachedGatewayTools = null;
   const laneRegistry = createLaneRegistry();
+  const toolHistory = [];
 
-  function logAndReturn({ callId, name, prefix, started, status, headers, finalBody, result, redactedCount, isTurbo }) {
+  if (historyFilePath) {
+    try {
+      if (fs.existsSync(historyFilePath)) {
+        const lines = fs.readFileSync(historyFilePath, "utf8").trim().split(/\r?\n/).filter(Boolean).slice(-HISTORY_MAX_MEM);
+        for (const l of lines) {
+          try { toolHistory.push(JSON.parse(l)); } catch {}
+        }
+      }
+    } catch {}
+  }
+
+  function recordHistory(entry) {
+    toolHistory.push(entry);
+    if (toolHistory.length > HISTORY_MAX_MEM) toolHistory.splice(0, toolHistory.length - HISTORY_MAX_MEM);
+    if (!historyFilePath) return;
+    try {
+      fs.mkdirSync(path.dirname(historyFilePath), { recursive: true, mode: 0o700 });
+      fs.appendFileSync(historyFilePath, JSON.stringify(entry) + "\n", { mode: 0o600 });
+      const st = fs.statSync(historyFilePath);
+      if (st.size > HISTORY_MAX_FILE_BYTES) {
+        fs.writeFileSync(historyFilePath, toolHistory.map((e) => JSON.stringify(e)).join("\n") + "\n", { mode: 0o600 });
+      }
+    } catch {}
+  }
+
+  function getHistory(limit = 30) {
+    const n = Math.min(200, Math.max(1, Number(limit) || 30));
+    return toolHistory.slice(-n).reverse();
+  }
+
+  function logAndReturn({ callId, name, laneId = "", prefix, started, status, headers, finalBody, result, redactedCount, isTurbo }) {
     const elapsedMs = Date.now() - started;
     const failed = result.failed;
     onStats?.({ failed, blocked: false, elapsedMs, redactedCount, turbo: isTurbo });
+    recordHistory({
+      ts: new Date().toISOString(),
+      ...(laneId ? { laneId } : {}),
+      tool: name,
+      status,
+      failed,
+      blocked: false,
+      elapsedMs,
+      summary: String(result.summary || "").slice(0, 400)
+    });
     log(
       failed ? "error" : "info",
       `${failed ? "❌" : isTurbo ? "⚡" : "✅"} ${prefix}[${callId}] ${name} | ${result.kind}${isTurbo ? " (turbo)" : ""} | HTTP ${status} | ${formatElapsed(elapsedMs)}`
@@ -101,7 +163,7 @@ export function createLocalBridge({
    * Zero-reparse hot-path finalizer for in-process Turbo objects:
    * runs DLP directly on the JS object, serializes ONCE, and computes activity brief without re-parsing.
    */
-  function finalizeTurboRpcObject({ callId, name, prefix, started, status = 200, headers = { "content-type": "application/json" }, rpcObj, maxBytes }) {
+  function finalizeTurboRpcObject({ callId, name, laneId = "", prefix, started, status = 200, headers = { "content-type": "application/json" }, rpcObj, maxBytes }) {
     const extraSecrets = [localGatewayToken || "", ...(getExtraSecrets() || [])].filter(Boolean);
     let redactedCount = 0;
     if (policy.dlp && rpcObj?.result) {
@@ -113,10 +175,10 @@ export function createLocalBridge({
     let finalBody = JSON.stringify(rpcObj);
     if (typeof maxBytes === "number" && maxBytes > 0 && finalBody.length > maxBytes) finalBody = finalBody.slice(0, maxBytes);
     const result = responseBriefFromRpc(rpcObj, finalBody.length, status);
-    return logAndReturn({ callId, name, prefix, started, status, headers, finalBody, result, redactedCount, isTurbo: true });
+    return logAndReturn({ callId, name, laneId, prefix, started, status, headers, finalBody, result, redactedCount, isTurbo: true });
   }
 
-  function finalizeTextResponse({ callId, name, prefix, started, status, headers, body, maxBytes, isTurbo = false }) {
+  function finalizeTextResponse({ callId, name, laneId = "", prefix, started, status, headers, body, maxBytes, isTurbo = false }) {
     const ct = headers["content-type"] || "";
     const extraSecrets = [localGatewayToken || "", ...(getExtraSecrets() || [])].filter(Boolean);
     const dlp = redactOutboundResponse(body, ct, { enabled: policy.dlp, extraSecrets });
@@ -174,7 +236,7 @@ export function createLocalBridge({
     }
 
     async function wrapE2ee(res) {
-      if (!e2eeReplyPub || res.streamed) return res;
+      if (!e2eeReplyPub || res.streamed) return compressWireIfAccepted(res, incomingHeaders);
       if ((res.status === 202 || res.status === 204) && !res.body) {
         return { ...res, headers: { ...(res.headers || {}), [E2EE_HEADER]: E2EE_VERSION } };
       }
@@ -200,7 +262,7 @@ export function createLocalBridge({
       cwd: callCwd
     });
     const laneTag = formatLaneTag(lane);
-    const common = { callId, name, prefix: `${laneTag} ${isE2eeReq ? `${prefix}🔐 ` : prefix}`, started, maxBytes };
+    const common = { callId, name, laneId: lane.id, prefix: `${laneTag} ${isE2eeReq ? `${prefix}🔐 ` : prefix}`, started, maxBytes };
 
     if (laneAllocated && activeLaneCount > 1) {
       log("info", `🧵 ${laneTag} Auto-allocated concurrent lane (active lanes: ${activeLaneCount})`);
@@ -384,5 +446,5 @@ export function createLocalBridge({
     try { return JSON.parse(baseBody)?.result?.tools || []; } catch { return []; }
   }
 
-  return { forwardRequest, getToolManifest, getLanes: () => laneRegistry.list() };
+  return { forwardRequest, getToolManifest, getLanes: () => laneRegistry.list(), getHistory };
 }

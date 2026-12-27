@@ -516,8 +516,169 @@ fn run_stdio_worker() {
     }
 }
 
+#[cfg(unix)]
+mod pty_unix {
+    use std::ffi::{CStr, CString};
+    use std::io::{self, Read, Write};
+    use std::os::raw::{c_char, c_int, c_ulong, c_ushort, c_void};
+    use std::thread;
+
+    #[repr(C)]
+    struct Winsize {
+        ws_row: c_ushort,
+        ws_col: c_ushort,
+        ws_xpixel: c_ushort,
+        ws_ypixel: c_ushort,
+    }
+
+    #[cfg(target_os = "linux")]
+    const TIOCSCTTY: c_ulong = 0x540E;
+    #[cfg(target_os = "linux")]
+    const TIOCSWINSZ: c_ulong = 0x5414;
+    #[cfg(target_os = "linux")]
+    const O_RDWR: c_int = 2;
+    #[cfg(target_os = "linux")]
+    const O_NOCTTY: c_int = 0x100;
+
+    #[cfg(target_os = "macos")]
+    const TIOCSCTTY: c_ulong = 0x20007461;
+    #[cfg(target_os = "macos")]
+    const TIOCSWINSZ: c_ulong = 0x80087467;
+    #[cfg(target_os = "macos")]
+    const O_RDWR: c_int = 2;
+    #[cfg(target_os = "macos")]
+    const O_NOCTTY: c_int = 0x20000;
+
+    unsafe extern "C" {
+        fn posix_openpt(flags: c_int) -> c_int;
+        fn grantpt(fd: c_int) -> c_int;
+        fn unlockpt(fd: c_int) -> c_int;
+        fn ptsname(fd: c_int) -> *const c_char;
+        fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
+        fn close(fd: c_int) -> c_int;
+        fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
+        fn fork() -> c_int;
+        fn setsid() -> c_int;
+        fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+        fn execvp(file: *const c_char, argv: *const *const c_char) -> c_int;
+        fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+        fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+        fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+        fn _exit(status: c_int) -> !;
+    }
+
+    pub fn run_pty(cols: u16, rows: u16, cmd: &[String]) -> i32 {
+        if cmd.is_empty() {
+            eprintln!("pcc-native pty: missing command");
+            return 2;
+        }
+        unsafe {
+            let master = posix_openpt(O_RDWR | O_NOCTTY);
+            if master < 0 || grantpt(master) != 0 || unlockpt(master) != 0 {
+                eprintln!("pcc-native pty: failed to allocate master PTY");
+                if master >= 0 { close(master); }
+                return 1;
+            }
+            let slave_ptr = ptsname(master);
+            if slave_ptr.is_null() {
+                eprintln!("pcc-native pty: ptsname failed");
+                close(master);
+                return 1;
+            }
+            let slave_path = CStr::from_ptr(slave_ptr).to_owned();
+            let ws = Winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
+            let _ = ioctl(master, TIOCSWINSZ, &ws as *const Winsize);
+
+            let pid = fork();
+            if pid < 0 {
+                close(master);
+                eprintln!("pcc-native pty: fork failed");
+                return 1;
+            }
+            if pid == 0 {
+                close(master);
+                setsid();
+                let slave = open(slave_path.as_ptr(), O_RDWR);
+                if slave < 0 {
+                    _exit(126);
+                }
+                let _ = ioctl(slave, TIOCSCTTY, 0 as c_int);
+                let _ = ioctl(slave, TIOCSWINSZ, &ws as *const Winsize);
+                dup2(slave, 0);
+                dup2(slave, 1);
+                dup2(slave, 2);
+                if slave > 2 {
+                    close(slave);
+                }
+                let c_args: Vec<CString> = cmd
+                    .iter()
+                    .map(|s| CString::new(s.as_str()).unwrap_or_else(|_| CString::new("").unwrap()))
+                    .collect();
+                let mut ptrs: Vec<*const c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
+                ptrs.push(std::ptr::null());
+                execvp(ptrs[0], ptrs.as_ptr());
+                _exit(127);
+            }
+
+            // Parent: forward stdin -> master PTY in background thread
+            thread::spawn(move || {
+                let mut stdin = io::stdin();
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = stdin.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    let mut off = 0;
+                    while off < n {
+                        let w = write(master, buf[off..n].as_ptr() as *const c_void, n - off);
+                        if w <= 0 {
+                            return;
+                        }
+                        off += w as usize;
+                    }
+                }
+            });
+
+            // Forward master PTY -> stdout immediately
+            let mut stdout = io::stdout();
+            let mut out_buf = [0u8; 8192];
+            loop {
+                let n = read(master, out_buf.as_mut_ptr() as *mut c_void, out_buf.len());
+                if n <= 0 {
+                    break;
+                }
+                let _ = stdout.write_all(&out_buf[..n as usize]);
+                let _ = stdout.flush();
+            }
+            close(master);
+
+            let mut status: c_int = 0;
+            waitpid(pid, &mut status as *mut c_int, 0);
+            if (status & 0x7f) == 0 {
+                (status >> 8) & 0xff
+            } else {
+                128 + (status & 0x7f)
+            }
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().map(|s| s.as_str()) == Some("pty") {
+        #[cfg(unix)]
+        {
+            let cols = args.get(1).and_then(|s| s.parse::<u16>().ok()).unwrap_or(120).clamp(20, 400);
+            let rows = args.get(2).and_then(|s| s.parse::<u16>().ok()).unwrap_or(36).clamp(5, 200);
+            let cmd = if args.len() > 3 { &args[3..] } else { &[] };
+            std::process::exit(pty_unix::run_pty(cols, rows, cmd));
+        }
+        #[cfg(not(unix))]
+        {
+            eprintln!("pcc-native pty is only supported on Unix platforms");
+            std::process::exit(1);
+        }
+    }
     if args.first().map(|s| s.as_str()) == Some("--stdio") {
         run_stdio_worker();
         return;

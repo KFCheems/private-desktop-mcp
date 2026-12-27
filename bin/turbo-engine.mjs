@@ -8,7 +8,76 @@ import { fileURLToPath } from "node:url";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { runPool, isCallPermittedUnderReadOnlyLock } from "../core/mcp-hub.mjs";
 import { isPathInside, isProtectedException } from "./policy.mjs";
-import { createWorkspaceIndex, searchWithNativeRust } from "./workspace-index.mjs";
+import { createWorkspaceIndex, searchWithNativeRust, findNativeBinary } from "./workspace-index.mjs";
+import { DOCUMENT_EXTS, readTailLines, extractDocumentText } from "./doc-reader.mjs";
+import { findClosestMatch } from "./fuzzy-diff.mjs";
+
+// eslint-disable-next-line no-control-regex
+const ANSI_RE = /(?:\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_])/g;
+function stripAnsiCodes(s) {
+  return String(s || "").replace(ANSI_RE, "");
+}
+
+async function listSystemProcesses({ platform = process.platform, filter = "", limit = 25 } = {}) {
+  const maxItems = Math.min(100, Math.max(1, Number(limit) || 25));
+  const q = String(filter || "").trim().toLowerCase();
+  if (platform === "linux") {
+    try {
+      const entries = await fsp.readdir("/proc");
+      const pids = entries.filter((e) => /^\d+$/.test(e));
+      const procs = [];
+      await runPool(pids, 32, async (pidStr) => {
+        try {
+          const [statusRaw, cmdRaw] = await Promise.all([
+            fsp.readFile(`/proc/${pidStr}/status`, "utf8").catch(() => ""),
+            fsp.readFile(`/proc/${pidStr}/cmdline`, "utf8").catch(() => "")
+          ]);
+          if (!statusRaw) return;
+          const name = (/^Name:\s*(.+)$/m.exec(statusRaw)?.[1] || "").trim();
+          const ppid = Number(/^PPid:\s*(\d+)/m.exec(statusRaw)?.[1] || 0);
+          const state = (/^State:\s*(\S+)/m.exec(statusRaw)?.[1] || "").trim();
+          const rssKb = Number(/^VmRSS:\s*(\d+)/m.exec(statusRaw)?.[1] || 0);
+          const threads = Number(/^Threads:\s*(\d+)/m.exec(statusRaw)?.[1] || 1);
+          const cmdline = cmdRaw.replace(/\0+/g, " ").trim() || name;
+          if (q && !name.toLowerCase().includes(q) && !cmdline.toLowerCase().includes(q) && pidStr !== q) return;
+          procs.push({ pid: Number(pidStr), ppid, name, state, threads, rssMB: Math.round((rssKb / 1024) * 10) / 10, command: cmdline.slice(0, 240) });
+        } catch {}
+      });
+      procs.sort((a, b) => b.rssMB - a.rssMB || a.pid - b.pid);
+      return { engine: "procfs", totalMatched: procs.length, processes: procs.slice(0, maxItems) };
+    } catch {}
+  }
+  if (platform !== "win32") {
+    const r = spawnSync("ps", ["-axo", "pid=,ppid=,pcpu=,rss=,comm=,args="], { encoding: "utf8", timeout: 3000, maxBuffer: 2 * 1024 * 1024 });
+    if (!r.error && r.status === 0) {
+      const procs = [];
+      for (const line of String(r.stdout || "").split(/\r?\n/)) {
+        const m = /^\s*(\d+)\s+(\d+)\s+([\d.]+)\s+(\d+)\s+(\S+)\s*(.*)$/.exec(line);
+        if (!m) continue;
+        const pid = Number(m[1]), ppid = Number(m[2]), cpuPct = Number(m[3]), rssMB = Math.round((Number(m[4]) / 1024) * 10) / 10, name = m[5], command = (m[6] || m[5]).trim().slice(0, 240);
+        if (q && !name.toLowerCase().includes(q) && !command.toLowerCase().includes(q) && String(pid) !== q) continue;
+        procs.push({ pid, ppid, name, cpuPct, rssMB, command });
+      }
+      procs.sort((a, b) => b.rssMB - a.rssMB || b.cpuPct - a.cpuPct);
+      return { engine: "ps", totalMatched: procs.length, processes: procs.slice(0, maxItems) };
+    }
+  } else {
+    const r = spawnSync("tasklist", ["/FO", "CSV", "/NH"], { encoding: "utf8", timeout: 3000, windowsHide: true });
+    if (!r.error && r.status === 0) {
+      const procs = [];
+      for (const line of String(r.stdout || "").split(/\r?\n/)) {
+        const parts = line.split('","').map((s) => s.replace(/^"|"$/g, ""));
+        if (parts.length < 5) continue;
+        const name = parts[0], pid = Number(parts[1]), memKb = Number(parts[4].replace(/[^\d]/g, "")) || 0;
+        if (q && !name.toLowerCase().includes(q) && String(pid) !== q) continue;
+        procs.push({ pid, name, rssMB: Math.round((memKb / 1024) * 10) / 10 });
+      }
+      procs.sort((a, b) => b.rssMB - a.rssMB);
+      return { engine: "tasklist", totalMatched: procs.length, processes: procs.slice(0, maxItems) };
+    }
+  }
+  return { engine: "unavailable", totalMatched: 0, processes: [] };
+}
 
 const SKIP_DIRS = new Set([".git", "node_modules", ".next", ".nuxt", ".venv", "__pycache__", "target", ".cache"]);
 const BINARY_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".pdf", ".zip", ".gz", ".tar", ".7z", ".rar", ".exe", ".dll", ".so", ".dylib", ".wasm", ".bin", ".mp3", ".mp4", ".mov", ".avi", ".woff", ".woff2", ".ttf", ".xlsx", ".xls", ".docx", ".pptx", ".sqlite", ".db"]);
@@ -38,16 +107,16 @@ export const TURBO_TOOLS = [
     calls: { type: "array", minItems: 1, maxItems: 32, items: { type: "object", properties: { tool: S("Tool name"), arguments: { type: "object", description: "Arguments object" } }, required: ["tool"] } },
     continue_on_error: B("Continue remaining calls if one fails (default true)")
   }, ["calls"], WR),
-  toolDef("turbo_read_files", "Zero-hop parallel multi-file reader with optional per-file line slicing, UTF-8 byte budget, and inline image support (.png/.jpg/.webp/.gif). Reads 10+ files in ~1ms in a single round-trip.", {
-    paths: { type: "array", minItems: 1, maxItems: 64, description: "File paths or { path, start_line, end_line } slice objects", items: { oneOf: [{ type: "string" }, { type: "object", properties: { path: S(), start_line: I("", 1), end_line: I("", 1) }, required: ["path"] }] } },
+  toolDef("turbo_read_files", "Zero-hop parallel multi-file reader with line slicing, O(1) negative-offset tail reading (start_line < 0 or tail_lines), inline images (.png/.jpg/.webp/.gif), and native zero-dep Office/PDF extraction (.docx/.xlsx/.pptx/.pdf).", {
+    paths: { type: "array", minItems: 1, maxItems: 64, description: "File paths or { path, start_line, end_line, tail_lines, sheet } slice objects (negative start_line reads from EOF)", items: { oneOf: [{ type: "string" }, { type: "object", properties: { path: S(), start_line: I("1-based start line, or negative integer (e.g. -100) to tail from EOF"), end_line: I("", 1), tail_lines: I("Read last N lines from EOF in O(1) memory", 1, 50000), sheet: S("Optional sheet name or 1-based index for .xlsx files") }, required: ["path"] }] } },
     line_numbers: B("Prefix lines with 1-based line numbers (default true)"),
     max_total_bytes: I("Max combined UTF-8 bytes (default 524288)", 1024, 4194304)
   }, ["paths"], RO),
   toolDef("turbo_write_file", "Create, overwrite, or append a local text file in-process (auto-creates parent dirs). Prefer turbo_edit for targeted patches.", {
     path: S("Target file path"), content: S("Full text content to write or append"), append: B("Append instead of overwriting (default false)"), create_dirs: B("Auto-create missing parent dirs (default true)")
   }, ["path", "content"], WR_IDEM),
-  toolDef("turbo_edit", "Atomic multi-hunk / multi-file exact search-and-replace editor with CRLF auto-compatibility, all-or-nothing pre-validation, and optional dry_run preview.", {
-    edits: { type: "array", minItems: 1, maxItems: 50, items: { type: "object", properties: { path: S("Target file path"), old_text: S("Exact existing text"), new_text: S("Replacement text"), replace_all: B("Replace every occurrence (default false)") }, required: ["path", "old_text", "new_text"] } },
+  toolDef("turbo_edit", "Atomic multi-hunk / multi-file exact search-and-replace editor with CRLF auto-compatibility, all-or-nothing pre-validation, expected_replacements guard, smart fuzzy-match character diff diagnostics on mismatch, and optional dry_run preview.", {
+    edits: { type: "array", minItems: 1, maxItems: 50, items: { type: "object", properties: { path: S("Target file path"), old_text: S("Exact existing text"), new_text: S("Replacement text"), replace_all: B("Replace every occurrence (default false)"), expected_replacements: I("Optional exact occurrence count guard", 1) }, required: ["path", "old_text", "new_text"] } },
     dry_run: B("Validate and preview changes without writing (default false)")
   }, ["edits"], WR),
   toolDef("turbo_fs", "Fast native filesystem operations: mkdir, move, copy, delete (refuses root/home deletion), or stat.", {
@@ -70,12 +139,12 @@ export const TURBO_TOOLS = [
   toolDef("turbo_symbol", "Sub-millisecond code symbol definition lookup (functions, classes, interfaces, structs, traits, defs) from the live incremental workspace index.", {
     query: S("Symbol name or fragment (optional — omit to list top symbols)"), kind: S("Optional kind filter: function, class, interface, type, fn, struct, enum, trait, def, func, const"), path_prefix: S("Optional relative path prefix filter (e.g. 'bin/' or 'core/')"), max_results: I("Max symbols returned (default 50)", 1, 200)
   }, [], RO),
-  toolDef("turbo_exec", "Direct shell execution with smart auto-async promotion: fast commands return in 1 round-trip; long builds/servers auto-promote to a background job_id (manage via turbo_job) so cloud requests NEVER time out.", {
-    command: S("Shell command to execute"), cwd: S("Working directory (defaults to allow-dir root or connector cwd)"), yield_after_ms: I("Auto-promote threshold ms (default 25000)", 100, 55000), timeout_ms: I("Hard wall-clock timeout ms (default 600000)", 100, 3600000), background: B("Immediately return a job_id without waiting"), max_output_bytes: I("Max capture per stream (default 262144)", 1024, 2097152), webhook_url: S("Optional http(s) webhook URL to POST completion event JSON when a background/promoted job finishes"), env: { type: "object", description: "Optional additional env vars" }
+  toolDef("turbo_exec", "Direct shell or persistent POSIX PTY execution (via Rust pcc-native) with smart auto-async promotion: fast commands return in 1 round-trip; long builds/servers/REPLs/SSH auto-promote to a background job_id (manage & interact via turbo_job).", {
+    command: S("Shell command to execute"), cwd: S("Working directory (defaults to allow-dir root or connector cwd)"), pty: B("Allocate a real interactive POSIX PTY for SSH, REPLs, gdb, or stateful shells (default false)"), cols: I("PTY columns (default 120)", 20, 400), rows: I("PTY rows (default 36)", 5, 200), shell: S("Optional shell override (e.g. /bin/bash, /bin/zsh, fish)"), strip_ansi: B("Strip ANSI escape codes from output (default false)"), yield_after_ms: I("Auto-promote threshold ms (default 25000)", 100, 55000), timeout_ms: I("Hard wall-clock timeout ms (default 600000)", 100, 3600000), background: B("Immediately return a job_id without waiting"), max_output_bytes: I("Max capture per stream (default 262144)", 1024, 2097152), webhook_url: S("Optional http(s) webhook URL to POST completion event JSON when a background/promoted job finishes"), env: { type: "object", description: "Optional additional env vars" }
   }, ["command"], EXEC_ANN),
-  toolDef("turbo_job", "Manage background jobs started by turbo_exec: list, wait for completion, read output, send stdin input, subscribe a completion webhook, or kill.", {
-    action: { type: "string", enum: ["list", "wait", "output", "input", "subscribe", "kill"], description: "Job action" },
-    job_id: S("Target job ID (wait, output, input, subscribe, kill)"), wait_ms: I("Max ms to wait (default 20000)", 100, 50000), input: S("Stdin text for 'input' action"), webhook_url: S("http(s) callback URL for 'subscribe' action"), offset: I("Character offset into stdout/stderr", 0), all_lanes: B("For list: include background jobs across all concurrent lanes (default false, scoped to current lane)")
+  toolDef("turbo_job", "Manage background & interactive PTY jobs started by turbo_exec (list, wait, output, input, interact with smart prompt-ready detection, subscribe webhook, kill) or terminate any OS process by PID (kill_pid).", {
+    action: { type: "string", enum: ["list", "wait", "output", "input", "interact", "subscribe", "kill", "kill_pid"], description: "Job or process action" },
+    job_id: S("Target job ID (wait, output, input, interact, subscribe, kill)"), wait_ms: I("Max ms to wait (default 20000; 10000 for interact)", 100, 50000), input: S("Stdin text for 'input'/'interact' action (include \\n to submit)"), expect: S("Optional regex to wait for in 'interact' action"), idle_ms: I("Idle-debounce ms to detect prompt readiness in 'interact' (default 250)", 50, 5000), webhook_url: S("http(s) callback URL for 'subscribe' action"), offset: I("Character offset into stdout/stderr", 0), length: I("Optional max characters to return from offset", 64, 524288), strip_ansi: B("Strip ANSI escape codes from output (default true for PTY interact)"), pid: I("Target OS process PID for 'kill_pid' action", 2), signal: S("Signal for 'kill_pid' (default SIGTERM)"), all_lanes: B("For list: include background jobs across all concurrent lanes (default false, scoped to current lane)")
   }, ["action"], WR),
   toolDef("turbo_file_transfer", "MCP out-of-band file transfer (x-mcp-file / upload_required / download) with streaming SHA-256 verification and Tailscale P2P direct transfer URLs, keeping large binary files out of LLM context.", {
     action: { type: "string", enum: ["prepare_download", "prepare_upload", "verify_upload"], description: "Transfer action" },
@@ -86,8 +155,8 @@ export const TURBO_TOOLS = [
     expected_sha256: S("For verify_upload: expected lowercase hex SHA-256 digest"),
     ttl_sec: I("Transfer token expiry in seconds (default 300, max 3600)", 30, 3600)
   }, ["action", "path"], WR),
-  toolDef("turbo_sysinfo", "Instant sub-millisecond machine telemetry snapshot: OS, CPU cores/load, RAM, uptime, cwd, network/Tailscale IPs, workspace index stats, optional disk and GPU stats (NVIDIA, AMD ROCm, Linux DRM AMD/Intel).", {
-    include_disk: B("Include disk usage summary (default true)"), include_gpu: B("Probe GPU telemetry via nvidia-smi, rocm-smi, or Linux /sys/class/drm (default false)")
+  toolDef("turbo_sysinfo", "Instant sub-millisecond machine telemetry snapshot: OS, CPU cores/load, RAM, uptime, cwd, network/Tailscale IPs, workspace index stats, optional disk, GPU, zero-shell OS process list, and persistent local tool-call history.", {
+    include_disk: B("Include disk usage summary (default true)"), include_gpu: B("Probe GPU telemetry via nvidia-smi, rocm-smi, or Linux /sys/class/drm (default false)"), include_processes: B("Include top OS processes (zero-shell /proc scan on Linux, default false)"), process_filter: S("Optional substring filter for process name or command"), process_limit: I("Max processes to return (default 25)", 1, 100), include_history: B("Include recent persistent local tool-call history (default false)"), history_limit: I("Max history records to return (default 30)", 1, 200)
   }, [], RO),
   toolDef("turbo_git", "Read-only Git repository inspection (status, diff, or recent log) without spawning a shell.", {
     action: { type: "string", enum: ["status", "diff", "log"], description: "Git inspection action (default status)" },
@@ -424,7 +493,8 @@ async function execNativeAsyncSearch({ rootPath, query, isRegex, caseSensitive, 
 export function createTurboEngine({
   policy, fastPathStandardTools = true, exposeLegacyAliases = false,
   tailnetBridgeHub = null, fallbackForwarder = null, platform = process.platform,
-  defaultYieldAfterMs = DEFAULT_YIELD_AFTER_MS, workspaceIndex = null, watchIndex = false
+  defaultYieldAfterMs = DEFAULT_YIELD_AFTER_MS, workspaceIndex = null, watchIndex = false,
+  getHistory = null
 } = {}) {
   const enableTailnetBridge = Boolean(tailnetBridgeHub);
   const jobs = new Map();
@@ -541,10 +611,19 @@ export function createTurboEngine({
     return name === "read_multiple_files" || name === "list_directory" || name === "get_file_info";
   }
 
-  async function execReadSingleFile(filePath, { startLine = null, endLine = null, offset = null, length = null, lineNumbers = false, maxBytes = 512 * 1024 } = {}) {
+  async function execReadSingleFile(filePath, { startLine = null, endLine = null, tailLines = null, sheet = "", offset = null, length = null, lineNumbers = false, maxBytes = 512 * 1024 } = {}) {
     const resolved = resolveAndCheck(filePath);
     const ext = path.extname(resolved).toLowerCase();
     const mimeType = IMAGE_MIME_TYPES[ext];
+    // O(1) reverse-seek tail reading for negative start_line or explicit tail_lines on non-binary/non-doc files
+    const reqTail = typeof tailLines === "number" && tailLines > 0
+      ? tailLines
+      : typeof startLine === "number" && startLine < 0
+        ? Math.abs(startLine)
+        : 0;
+    if (reqTail > 0 && !mimeType && !DOCUMENT_EXTS.has(ext)) {
+      return await readTailLines(resolved, reqTail, { lineNumbers, maxBytes });
+    }
     const buf = await fsp.readFile(resolved);
     if (mimeType && buf.length <= MAX_IMAGE_BYTES) {
       return {
@@ -552,6 +631,24 @@ export function createTurboEngine({
         base64: buf.toString("base64"),
         content: `[Image: ${path.basename(resolved)} (${mimeType}, ${buf.length} bytes)]`
       };
+    }
+    if (DOCUMENT_EXTS.has(ext)) {
+      const doc = extractDocumentText(resolved, ext, buf, { sheet });
+      if (doc) {
+        const allLines = String(doc.text || "").split(/\r?\n/);
+        const totalLines = allLines.length;
+        const fromIdx = typeof startLine === "number" && startLine >= 1 ? Math.min(totalLines, startLine - 1) : 0;
+        const toIdx = typeof endLine === "number" && endLine >= 1 ? Math.min(totalLines, endLine) : totalLines;
+        const sliced = allLines.slice(fromIdx, toIdx);
+        const joined = lineNumbers ? sliced.map((l, i) => `${fromIdx + i + 1}: ${l}`).join("\n") : sliced.join("\n");
+        const { text: out, bytes, truncated } = truncateUtf8Bytes(joined, maxBytes);
+        return {
+          path: resolved, ok: true, binary: false, documentFormat: doc.format,
+          ...(doc.engine ? { documentEngine: doc.engine } : {}),
+          ...(doc.metadata ? { documentMetadata: doc.metadata } : {}),
+          startLine: fromIdx + 1, endLine: fromIdx + sliced.length, totalLines, bytes, truncated, content: out
+        };
+      }
     }
     if (isBinaryBuffer(buf)) return { path: resolved, ok: true, binary: true, bytes: buf.length, content: `[Binary file: ${buf.length} bytes]` };
     const allLines = buf.toString("utf8").split(/\r?\n/);
@@ -611,7 +708,7 @@ export function createTurboEngine({
     ...(res.stderr ? ["--- stderr ---\n" + res.stderr.trimEnd()] : [])
   ].join("\n");
 
-  async function runShellExecWithPromotion({ command, cwd, yieldAfterMs = defaultYieldAfterMs, timeoutMs = 600000, background = false, maxOutputBytes = 262144, webhookUrl = "", env, signal, onChunk = null, laneId = "" }) {
+  async function runShellExecWithPromotion({ command, cwd, pty = false, cols = 120, rows = 36, shell = "", stripAnsi = false, yieldAfterMs = defaultYieldAfterMs, timeoutMs = 600000, background = false, maxOutputBytes = 262144, webhookUrl = "", env, signal, onChunk = null, laneId = "" }) {
     pruneOldJobs();
     const activeCount = [...jobs.values()].filter((j) => j.status === "running").length;
     if (activeCount >= MAX_ACTIVE_JOBS) {
@@ -621,9 +718,28 @@ export function createTurboEngine({
     const started = Date.now();
     const resolvedCwd = resolveAndCheck(cwd, true);
     const cap = Math.min(MAX_JOB_BUFFER_BYTES, maxOutputBytes);
-    const child = spawn(platform === "win32" ? "cmd.exe" : "/bin/sh", platform === "win32" ? ["/d", "/s", "/c", command] : ["-lc", command], {
+    const baseEnv = env && typeof env === "object" ? { ...process.env, ...Object.fromEntries(Object.entries(env).map(([k, v]) => [k, String(v)])) } : { ...process.env };
+    const shellBin = String(shell || "").trim() || (platform === "win32" ? "cmd.exe" : "/bin/sh");
+    let spawnBin = shellBin;
+    let spawnArgs = platform === "win32" ? ["/d", "/s", "/c", command] : ["-lc", command];
+    let ptyBackend = "";
+    if (pty && platform !== "win32") {
+      baseEnv.TERM = baseEnv.TERM || "xterm-256color";
+      baseEnv.COLORTERM = baseEnv.COLORTERM || "truecolor";
+      const nativeBin = findNativeBinary({ platform });
+      if (nativeBin) {
+        spawnBin = nativeBin;
+        spawnArgs = ["pty", String(cols), String(rows), shellBin, "-lc", command];
+        ptyBackend = "rust-native-pty";
+      } else {
+        spawnBin = "script";
+        spawnArgs = platform === "darwin" ? ["-q", "/dev/null", shellBin, "-lc", command] : ["-qefc", command, "/dev/null"];
+        ptyBackend = "script-pty";
+      }
+    }
+    const child = spawn(spawnBin, spawnArgs, {
       cwd: resolvedCwd,
-      env: env && typeof env === "object" ? { ...process.env, ...Object.fromEntries(Object.entries(env).map(([k, v]) => [k, String(v)])) } : process.env,
+      env: baseEnv,
       stdio: ["pipe", "pipe", "pipe"],
       detached: platform !== "win32",
       windowsHide: true
@@ -631,31 +747,35 @@ export function createTurboEngine({
 
     const jobId = `job_${crypto.randomBytes(4).toString("hex")}`;
     const job = {
-      id: jobId, laneId: String(laneId || ""), command: command.slice(0, 240), cwd: resolvedCwd, pid: child.pid || null, child,
+      id: jobId, laneId: String(laneId || ""), pty: Boolean(pty), ptyBackend, command: command.slice(0, 240), cwd: resolvedCwd, pid: child.pid || null, child,
       status: "running", exitCode: null, signal: null, stdout: "", stderr: "", truncated: false,
-      timedOut: false, aborted: false, startedAt: started, finishedAt: null, hardTimer: null, waiters: new Set(),
+      timedOut: false, aborted: false, startedAt: started, finishedAt: null, hardTimer: null, waiters: new Set(), dataWaiters: new Set(),
       webhooks: cleanWebhook ? new Set([cleanWebhook]) : new Set()
     };
     const notify = () => { for (const fn of [...job.waiters]) { job.waiters.delete(fn); fn(); } };
+    const notifyData = () => { for (const fn of [...job.dataWaiters]) fn(); };
     const finalize = (code, sig, errMsg = "") => {
       if (job.hardTimer) { clearTimeout(job.hardTimer); job.hardTimer = null; }
       if (errMsg) { const r = appendBounded(job.stderr, errMsg, cap); job.stderr = r.next; if (r.truncated) job.truncated = true; }
       job.status = job.timedOut ? "timeout" : job.aborted ? "killed" : "exited";
       job.exitCode = code; job.signal = sig || null; job.finishedAt = Date.now();
+      notifyData();
       notify();
       dispatchJobWebhooks(job);
     };
     job.hardTimer = setTimeout(() => { if (job.status === "running") { job.timedOut = true; killProcessTree(child, platform); } }, timeoutMs);
     job.hardTimer.unref?.();
-    child.stdout.on("data", (c) => { const s = c.toString("utf8"); const r = appendBounded(job.stdout, s, cap); job.stdout = r.next; if (r.truncated) job.truncated = true; onChunk?.({ stream: "stdout", chunk: s }); });
-    child.stderr.on("data", (c) => { const s = c.toString("utf8"); const r = appendBounded(job.stderr, s, cap); job.stderr = r.next; if (r.truncated) job.truncated = true; onChunk?.({ stream: "stderr", chunk: s }); });
+    child.stdout.on("data", (c) => { const s = c.toString("utf8"); const r = appendBounded(job.stdout, s, cap); job.stdout = r.next; if (r.truncated) job.truncated = true; notifyData(); onChunk?.({ stream: "stdout", chunk: s }); });
+    child.stderr.on("data", (c) => { const s = c.toString("utf8"); const r = appendBounded(job.stderr, s, cap); job.stderr = r.next; if (r.truncated) job.truncated = true; notifyData(); onChunk?.({ stream: "stderr", chunk: s }); });
     child.on("error", (err) => finalize(-1, null, err.message));
     child.on("close", (code, sig) => finalize(code, sig));
     jobs.set(jobId, job);
 
+    const fmtOut = (s) => (stripAnsi ? stripAnsiCodes(s) : s);
+
     if (background) {
-      await new Promise((r) => setTimeout(r, 60));
-      return { ok: true, status: job.status, jobId: job.id, pid: job.pid, exitCode: job.exitCode, stdout: job.stdout, stderr: job.stderr, truncated: job.truncated, durationMs: Date.now() - started };
+      await new Promise((r) => setTimeout(r, 80));
+      return { ok: true, status: job.status, jobId: job.id, pid: job.pid, ...(job.pty ? { pty: true, ptyBackend } : {}), exitCode: job.exitCode, stdout: fmtOut(job.stdout), stderr: fmtOut(job.stderr), truncated: job.truncated, durationMs: Date.now() - started };
     }
 
     await new Promise((resolve) => {
@@ -673,10 +793,10 @@ export function createTurboEngine({
     });
 
     if (job.status === "running") {
-      return { ok: true, status: "running", promoted: true, jobId: job.id, pid: job.pid, exitCode: null, stdout: job.stdout, stderr: job.stderr, truncated: job.truncated, durationMs: Date.now() - started };
+      return { ok: true, status: "running", promoted: true, jobId: job.id, pid: job.pid, ...(job.pty ? { pty: true, ptyBackend } : {}), exitCode: null, stdout: fmtOut(job.stdout), stderr: fmtOut(job.stderr), truncated: job.truncated, durationMs: Date.now() - started };
     }
     jobs.delete(jobId);
-    return { ok: job.exitCode === 0 && !job.timedOut && !job.aborted, status: job.status, exitCode: job.exitCode, signal: job.signal, stdout: job.stdout, stderr: job.stderr, truncated: job.truncated, timedOut: job.timedOut, aborted: job.aborted, durationMs: Date.now() - started };
+    return { ok: job.exitCode === 0 && !job.timedOut && !job.aborted, status: job.status, ...(job.pty ? { pty: true, ptyBackend } : {}), exitCode: job.exitCode, signal: job.signal, stdout: fmtOut(job.stdout), stderr: fmtOut(job.stderr), truncated: job.truncated, timedOut: job.timedOut, aborted: job.aborted, durationMs: Date.now() - started };
   }
 
   async function executeTool(name, args = {}, { signal = null, onChunk = null, laneId = "" } = {}) {
@@ -690,7 +810,14 @@ export function createTurboEngine({
         const raw = await runPool(items, 16, async (spec) => {
           const p = typeof spec === "string" ? spec : spec?.path;
           try {
-            return await execReadSingleFile(p, { startLine: typeof spec === "object" ? spec.start_line : null, endLine: typeof spec === "object" ? spec.end_line : null, lineNumbers, maxBytes: budget });
+            return await execReadSingleFile(p, {
+              startLine: typeof spec === "object" ? spec.start_line : null,
+              endLine: typeof spec === "object" ? spec.end_line : null,
+              tailLines: typeof spec === "object" ? spec.tail_lines : null,
+              sheet: typeof spec === "object" && spec.sheet ? String(spec.sheet) : "",
+              lineNumbers,
+              maxBytes: budget
+            });
           } catch (e) {
             return { path: String(p || ""), ok: false, error: e?.message || "Read failed" };
           }
@@ -898,12 +1025,29 @@ export function createTurboEngine({
               occurrences = crlfCount;
             }
           }
-          if (occurrences === 0) return formatToolResult({ error: `old_text not found in ${resolved}` }, true);
-          if (occurrences > 1 && !edit.replace_all) {
+          if (occurrences === 0) {
+            const closestMatch = findClosestMatch(current, oldText);
+            const hintLine = closestMatch
+              ? `\nClosest match in ${resolved} (lines ${closestMatch.startLine}-${closestMatch.endLine}, ${closestMatch.similarity}% similar${closestMatch.hints.length ? `; hints: ${closestMatch.hints.join(", ")}` : ""}):\nDiff: ${closestMatch.charDiff}`
+              : "";
+            return formatToolResult({
+              error: `old_text not found in ${resolved}`,
+              ...(closestMatch ? { closestMatch } : {})
+            }, true, `old_text not found in ${resolved}${hintLine}`);
+          }
+          if (typeof edit.expected_replacements === "number" && occurrences !== edit.expected_replacements) {
+            return formatToolResult({
+              error: `expected_replacements mismatch in ${resolved}: expected ${edit.expected_replacements}, found ${occurrences}`,
+              expectedReplacements: edit.expected_replacements,
+              actualOccurrences: occurrences
+            }, true);
+          }
+          if (occurrences > 1 && !edit.replace_all && typeof edit.expected_replacements !== "number") {
             return formatToolResult({ error: `old_text matched ${occurrences} times in ${resolved}; make it unique or set replace_all: true` }, true);
           }
-          fileBuffers.set(resolved, edit.replace_all ? current.split(oldText).join(newText) : current.replace(oldText, newText));
-          fileStats.get(resolved).replacements += edit.replace_all ? occurrences : 1;
+          const doReplaceAll = Boolean(edit.replace_all) || (typeof edit.expected_replacements === "number" && edit.expected_replacements > 1);
+          fileBuffers.set(resolved, doReplaceAll ? current.split(oldText).join(newText) : current.replace(oldText, newText));
+          fileStats.get(resolved).replacements += doReplaceAll ? occurrences : 1;
         }
         if (!dryRun) {
           await runPool([...fileBuffers.entries()], 8, async ([p, c]) => { await fsp.writeFile(p, c, "utf8"); activeIndex?.notifyFileChanged(p).catch(() => {}); });
@@ -918,6 +1062,11 @@ export function createTurboEngine({
         if (!command) return formatToolResult({ error: "Empty command" }, true);
         const res = await runShellExecWithPromotion({
           command, cwd: args.cwd,
+          pty: Boolean(args.pty),
+          cols: Math.min(400, Math.max(20, Number(args.cols) || 120)),
+          rows: Math.min(200, Math.max(5, Number(args.rows) || 36)),
+          shell: typeof args.shell === "string" ? args.shell : "",
+          stripAnsi: Boolean(args.strip_ansi),
           yieldAfterMs: Math.min(55000, Math.max(100, Number(args.yield_after_ms) || defaultYieldAfterMs)),
           timeoutMs: Math.min(3600000, Math.max(100, Number(args.timeout_ms) || 600000)),
           background: Boolean(args.background),
@@ -948,9 +1097,87 @@ export function createTurboEngine({
             jobs: list
           });
         }
+        if (action === "kill_pid") {
+          const targetPid = Number(args.pid);
+          if (!Number.isInteger(targetPid) || targetPid <= 1) return formatToolResult({ error: "kill_pid requires an integer pid > 1" }, true);
+          if (targetPid === process.pid) return formatToolResult({ error: "Refused to kill the active PCC connector process via kill_pid" }, true);
+          const sig = String(args.signal || "SIGTERM").trim().toUpperCase();
+          try {
+            process.kill(targetPid, sig);
+            return formatToolResult({ ok: true, action: "kill_pid", pid: targetPid, signal: sig });
+          } catch (e) {
+            return formatToolResult({ ok: false, action: "kill_pid", pid: targetPid, signal: sig, error: e?.message || "Failed to signal process" }, true);
+          }
+        }
         const jobId = String(args.job_id || "").trim();
         const job = jobs.get(jobId);
         if (!job) return formatToolResult({ error: `Unknown job_id "${jobId}"` }, true);
+        if (action === "interact") {
+          if (job.status !== "running" || !job.child?.stdin?.writable) return formatToolResult({ error: `Job "${jobId}" is not accepting stdin (status=${job.status})` }, true);
+          const interactStarted = Date.now();
+          const beforeOut = job.stdout.length;
+          const beforeErr = job.stderr.length;
+          const text = String(args.input ?? "");
+          if (text) job.child.stdin.write(text);
+          const waitMs = Math.min(50000, Math.max(100, Number(args.wait_ms) || 10000));
+          const idleMs = Math.min(5000, Math.max(50, Number(args.idle_ms) || 250));
+          let expectRe = null;
+          if (args.expect) {
+            try { expectRe = new RegExp(String(args.expect), "m"); } catch (e) { return formatToolResult({ error: `Invalid expect regex: ${e.message}` }, true); }
+          }
+          const strip = args.strip_ansi !== undefined ? Boolean(args.strip_ansi) : Boolean(job.pty);
+          let matchedExpect = false;
+          let ready = false;
+          await new Promise((resolve) => {
+            let settled = false;
+            let idleTimer = null;
+            const finish = (isReady = false) => {
+              if (settled) return;
+              settled = true;
+              ready = isReady;
+              clearTimeout(maxTimer);
+              if (idleTimer) clearTimeout(idleTimer);
+              if (signal) signal.removeEventListener("abort", onAbort);
+              job.dataWaiters.delete(onData);
+              resolve();
+            };
+            const onAbort = () => finish(false);
+            const onData = () => {
+              if (job.status !== "running") return finish(true);
+              const delta = strip ? stripAnsiCodes(job.stdout.slice(beforeOut)) : job.stdout.slice(beforeOut);
+              if (expectRe && expectRe.test(delta)) {
+                matchedExpect = true;
+                return finish(true);
+              }
+              if (!expectRe && (job.stdout.length > beforeOut || job.stderr.length > beforeErr)) {
+                if (idleTimer) clearTimeout(idleTimer);
+                idleTimer = setTimeout(() => finish(true), idleMs);
+              }
+            };
+            const maxTimer = setTimeout(() => finish(job.stdout.length > beforeOut || job.stderr.length > beforeErr), waitMs);
+            if (signal) { if (signal.aborted) return finish(false); signal.addEventListener("abort", onAbort, { once: true }); }
+            job.dataWaiters.add(onData);
+            if (job.status !== "running") finish(true);
+          });
+          const rawDeltaOut = job.stdout.slice(beforeOut);
+          const rawDeltaErr = job.stderr.slice(beforeErr);
+          const outDelta = strip ? stripAnsiCodes(rawDeltaOut) : rawDeltaOut;
+          const errDelta = strip ? stripAnsiCodes(rawDeltaErr) : rawDeltaErr;
+          const payload = {
+            ok: job.status === "running" || job.exitCode === 0,
+            jobId: job.id,
+            ...(job.pty ? { pty: true } : {}),
+            status: job.status,
+            exitCode: job.exitCode,
+            ready,
+            ...(expectRe ? { matchedExpect } : {}),
+            output: outDelta,
+            ...(errDelta ? { stderr: errDelta } : {}),
+            offset: job.stdout.length,
+            durationMs: Date.now() - interactStarted
+          };
+          return formatToolResult(payload, !payload.ok, outDelta || errDelta || `[${job.status} offset=${job.stdout.length} ready=${ready}]`);
+        }
         if (action === "kill") {
           job.aborted = true; job.status = "killed"; job.finishedAt = Date.now();
           if (job.hardTimer) { clearTimeout(job.hardTimer); job.hardTimer = null; }
@@ -984,9 +1211,16 @@ export function createTurboEngine({
           });
         }
         const offset = Math.max(0, Number(args.offset) || 0);
+        const maxLen = typeof args.length === "number" && args.length > 0 ? Math.min(524288, Math.floor(args.length)) : 0;
+        const strip = Boolean(args.strip_ansi);
+        const sliceStream = (s) => {
+          const part = offset > 0 ? s.slice(offset) : s;
+          const bounded = maxLen > 0 ? part.slice(0, maxLen) : part;
+          return strip ? stripAnsiCodes(bounded) : bounded;
+        };
         const payload = {
-          ok: job.status === "running" || job.exitCode === 0, jobId: job.id, status: job.status, pid: job.pid, exitCode: job.exitCode,
-          stdout: offset > 0 ? job.stdout.slice(offset) : job.stdout, stderr: offset > 0 ? job.stderr.slice(offset) : job.stderr,
+          ok: job.status === "running" || job.exitCode === 0, jobId: job.id, ...(job.pty ? { pty: true } : {}), status: job.status, pid: job.pid, exitCode: job.exitCode,
+          stdout: sliceStream(job.stdout), stderr: sliceStream(job.stderr),
           stdoutLength: job.stdout.length, stderrLength: job.stderr.length, truncated: job.truncated, durationMs: (job.finishedAt || Date.now()) - job.startedAt
         };
         return formatToolResult(payload, !payload.ok, formatExecCompactText(payload));
@@ -1059,6 +1293,12 @@ export function createTurboEngine({
         }
         if (args.include_gpu) {
           info.gpu = probeGpuTelemetry(platform);
+        }
+        if (args.include_processes) {
+          info.processes = await listSystemProcesses({ platform, filter: args.process_filter, limit: args.process_limit });
+        }
+        if (args.include_history && typeof getHistory === "function") {
+          info.recentHistory = getHistory(Math.min(200, Math.max(1, Number(args.history_limit) || 30)));
         }
         if (activeIndex) {
           info.index = activeIndex.getStats();

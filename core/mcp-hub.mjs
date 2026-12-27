@@ -1,6 +1,6 @@
 export const HUB_PROTOCOL_VERSION = 4;
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
-export const DEFAULT_HUB_VERSION = "1.7.1";
+export const DEFAULT_HUB_VERSION = "1.8.0";
 export const HUB_EXTENSIONS = {
   tasks: { list: true, get: true, result: true, cancel: true, subscribe: true },
   files: { maxInlineBytes: 262144, upload: true, download: true, sha256: true }
@@ -93,11 +93,12 @@ export const RELAY_META_TOOLS = [
     device_name: { type: "string", description: "Optional target device name or 'deviceName#sessionId'" },
     session_id: { type: "string", description: "Optional PCC connection session ID" }
   }),
-  metaTool("relay_set_device_policy", "Configure device settings on the hub: toggle read-only lock or rename the device.", {
+  metaTool("relay_set_device_policy", "Configure device settings on the hub: toggle read-only lock, rename the device, or gracefully shut down the remote PCC agent.", {
     device_id: { type: "string", description: "Target device ID" },
     device_name: { type: "string", description: "Target device name" },
     read_only: { type: "boolean", description: "Set true to lock device to read-only tools, false to unlock" },
-    new_name: { type: "string", description: "Optional new display name (max 40 chars)" }
+    new_name: { type: "string", description: "Optional new display name (max 40 chars)" },
+    shutdown: { type: "boolean", description: "Set true to send a graceful shutdown signal to the online PCC device agent" }
   }, [], MUT_IDEM_ANN),
   metaTool("relay_recent_activity", "View recent sanitized hub audit metadata (timestamps, actor, device, tool name, status, duration). Never exposes file contents or command output.", {
     limit: { type: "integer", minimum: 1, maximum: 50, description: "Number of recent entries (default 20)" }
@@ -465,6 +466,33 @@ export function sendChunkedWsFrame(ws, baseMeta, bodyStr, { singleKind, startKin
   return seq;
 }
 
+async function gunzipBase64ToUtf8(b64) {
+  const binStr = atob(String(b64 || ""));
+  const bytes = new Uint8Array(binStr.length);
+  for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+  const ds = new DecompressionStream("gzip");
+  const writer = ds.writable.getWriter();
+  writer.write(bytes);
+  writer.close();
+  return await new Response(ds.readable).text();
+}
+
+async function decodeWireResponse(status, headers, body) {
+  const hdrs = { ...(headers || {}) };
+  let encKey = "";
+  for (const k of Object.keys(hdrs)) {
+    if (k.toLowerCase() === "x-pcc-encoding") { encKey = k; break; }
+  }
+  if (encKey && String(hdrs[encKey] || "").toLowerCase() === "gzip" && typeof DecompressionStream === "function") {
+    try {
+      const decoded = await gunzipBase64ToUtf8(body);
+      delete hdrs[encKey];
+      return { status, headers: hdrs, body: decoded };
+    } catch {}
+  }
+  return { status, headers: hdrs, body };
+}
+
 export function createWsRpcChannel({ defaultTimeoutMs = 75000, onManifest = null } = {}) {
   const inflight = new Map();
   const pings = new Map();
@@ -475,6 +503,9 @@ export function createWsRpcChannel({ defaultTimeoutMs = 75000, onManifest = null
     const cleanHeaders = {};
     for (const k of ["accept", "content-type", "mcp-session-id", "mcp-protocol-version", "last-event-id", "mcp-method", "mcp-name", "x-pcc-e2ee", "x-pcc-stream", "x-pcc-lane"]) {
       if (headers?.[k]) cleanHeaders[k] = headers[k];
+    }
+    if (typeof DecompressionStream === "function") {
+      cleanHeaders["x-pcc-accept-encoding"] = "gzip";
     }
     return new Promise((resolve) => {
       let onAbort;
@@ -552,7 +583,8 @@ export function createWsRpcChannel({ defaultTimeoutMs = 75000, onManifest = null
     if (!slot || slot.ws !== ws) return;
 
     if (d.kind === "response") {
-      slot.resolve({ status: Number(d.status) || 500, headers: d.headers || {}, body: String(d.body || "") });
+      const decoded = await decodeWireResponse(Number(d.status) || 500, d.headers || {}, String(d.body || ""));
+      slot.resolve(decoded);
       return;
     }
     if (d.kind === "response_start") {
@@ -598,7 +630,8 @@ export function createWsRpcChannel({ defaultTimeoutMs = 75000, onManifest = null
       } else if (slot.chunks) {
         const body = slot.chunks.join("");
         slot.chunks = null;
-        slot.resolve({ status: slot.status, headers: slot.headers, body });
+        const decoded = await decodeWireResponse(slot.status, slot.headers, body);
+        slot.resolve(decoded);
       }
     }
   }
@@ -899,8 +932,12 @@ export function createMcpHubCore(adapter) {
         ...(typeof args.new_name === "string" && args.new_name.trim() ? { newName: sanitizeLabel(args.new_name, resolved.device.name, 40) } : {})
       });
       if (!updated) return okJson(jsonRpcPayload(rpc.id, { error: "Unknown device" }, true));
+      let shutdownSent = false;
+      if (args.shutdown === true && typeof adapter.sendControlFrame === "function") {
+        shutdownSent = Boolean(await adapter.sendControlFrame(resolved.device, { kind: "shutdown", reason: "Remote shutdown via relay_set_device_policy" }));
+      }
       audit({ deviceId: updated.deviceId, deviceName: updated.name, status: 200, ok: true });
-      return okJson(jsonRpcPayload(rpc.id, updated));
+      return okJson(jsonRpcPayload(rpc.id, { ...updated, ...(args.shutdown === true ? { shutdownSent } : {}) }));
     }
     if (name === "relay_recent_activity") {
       const entries = adapter.listAudit(args.limit ?? 20);
