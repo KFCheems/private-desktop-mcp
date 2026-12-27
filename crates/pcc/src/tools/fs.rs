@@ -1,0 +1,516 @@
+use crate::doc_reader::{extract_rich_document, is_rich_document, read_tail_lines};
+use crate::fuzzy_diff::find_closest_match;
+use crate::index::WorkspaceIndex;
+use crate::policy::Policy;
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use regex::Regex;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
+
+const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", ".next", ".venv", "__pycache__"];
+
+fn resolve_input_path(raw: &str, cwd: &Path) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        return crate::config::home_dir();
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        return crate::config::home_dir().join(rest);
+    }
+    let p = PathBuf::from(trimmed);
+    if p.is_absolute() {
+        p
+    } else {
+        cwd.join(p)
+    }
+}
+
+pub fn turbo_tree(args: &Value, cwd: &Path, policy: &Policy) -> Result<String, String> {
+    let max_depth = args.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(3).clamp(1, 8) as usize;
+    let max_entries = args.get("max_entries").and_then(|v| v.as_u64()).unwrap_or(300).clamp(1, 2000) as usize;
+    let include_hidden = args.get("include_hidden").and_then(|v| v.as_bool()).unwrap_or(false);
+    let show_sizes = args.get("sizes").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    let mut roots = Vec::new();
+    if let Some(arr) = args.get("paths").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                roots.push(resolve_input_path(s, cwd));
+            }
+        }
+    }
+    if roots.is_empty() {
+        let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+        roots.push(if raw.is_empty() { cwd.to_path_buf() } else { resolve_input_path(raw, cwd) });
+    }
+
+    let mut sections = Vec::new();
+    for r in roots {
+        let root = policy.check_path(&r, false)?;
+        let mut lines = Vec::new();
+        let mut stack = vec![(root.clone(), 0usize)];
+        while let Some((dir, depth)) = stack.pop() {
+            if depth >= max_depth || lines.len() >= max_entries {
+                continue;
+            }
+            let Ok(rd) = fs::read_dir(&dir) else { continue; };
+            let mut entries: Vec<_> = rd.flatten().collect();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                if lines.len() >= max_entries {
+                    break;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !include_hidden && name.starts_with('.') {
+                    continue;
+                }
+                let p = entry.path();
+                let Ok(ft) = entry.file_type() else { continue; };
+                let rel = p.strip_prefix(&root).unwrap_or(&p).to_string_lossy().to_string();
+                if ft.is_dir() {
+                    if !include_hidden && SKIP_DIRS.contains(&name.as_str()) {
+                        continue;
+                    }
+                    lines.push(format!("{}/", rel));
+                    if depth + 1 < max_depth {
+                        stack.push((p, depth + 1));
+                    }
+                } else if show_sizes {
+                    let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    lines.push(format!("{} ({}B)", rel, sz));
+                } else {
+                    lines.push(rel);
+                }
+            }
+        }
+        sections.push(format!("{} ({} entries)\n{}", root.display(), lines.len(), lines.join("\n")));
+    }
+    Ok(sections.join("\n\n"))
+}
+
+pub fn turbo_read_files(args: &Value, cwd: &Path, policy: &Policy) -> Result<Value, String> {
+    let items = args
+        .get("paths")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "paths array is required".to_string())?;
+    let line_numbers = args.get("line_numbers").and_then(|v| v.as_bool()).unwrap_or(true);
+    let max_total = args.get("max_total_bytes").and_then(|v| v.as_u64()).unwrap_or(524288).clamp(1024, 4194304) as usize;
+
+    let mut blocks = Vec::<Value>::new();
+    let mut text_parts = Vec::<String>::new();
+    let mut used = 0usize;
+
+    for item in items.iter().take(64) {
+        let (raw_path, start_line, end_line, tail_lines, sheet) = if let Some(s) = item.as_str() {
+            (s.to_string(), None, None, None, None)
+        } else if let Some(obj) = item.as_object() {
+            let p = obj.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let sl = obj.get("start_line").and_then(|v| v.as_i64());
+            let el = obj.get("end_line").and_then(|v| v.as_u64()).map(|n| n as usize);
+            let tl = obj.get("tail_lines").and_then(|v| v.as_u64()).map(|n| n as usize);
+            let sh = obj.get("sheet").and_then(|v| v.as_str()).map(|s| s.to_string());
+            (p, sl, el, tl, sh)
+        } else {
+            continue;
+        };
+
+        let resolved = match policy.check_path(&resolve_input_path(&raw_path, cwd), false) {
+            Ok(p) => p,
+            Err(e) => {
+                text_parts.push(format!("=== {} [ERROR] ===\n{}", raw_path, e));
+                continue;
+            }
+        };
+
+        // Inline images
+        let ext = resolved.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif") {
+            let mime = match ext.as_str() {
+                "png" => "image/png",
+                "webp" => "image/webp",
+                "gif" => "image/gif",
+                _ => "image/jpeg",
+            };
+            match fs::read(&resolved) {
+                Ok(bytes) if bytes.len() <= 8 * 1024 * 1024 => {
+                    blocks.push(json!({
+                        "type": "image",
+                        "data": B64.encode(&bytes),
+                        "mimeType": mime
+                    }));
+                    text_parts.push(format!("=== {} [image {} bytes] ===", resolved.display(), bytes.len()));
+                }
+                Ok(bytes) => text_parts.push(format!("=== {} [ERROR] ===\nImage too large ({} bytes)", resolved.display(), bytes.len())),
+                Err(e) => text_parts.push(format!("=== {} [ERROR] ===\n{}", resolved.display(), e)),
+            }
+            continue;
+        }
+
+        // Rich Office / PDF documents
+        if is_rich_document(&resolved) {
+            match extract_rich_document(&resolved, sheet.as_deref()) {
+                Ok(extracted) => {
+                    let body = if extracted.len() + used > max_total {
+                        let rem = max_total.saturating_sub(used);
+                        let mut cut = rem.min(extracted.len());
+                        while cut > 0 && !extracted.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        format!("{}\n[TRUNCATED]", &extracted[..cut])
+                    } else {
+                        extracted
+                    };
+                    used += body.len();
+                    text_parts.push(format!("=== {} [extracted .{}] ===\n{}", resolved.display(), ext, body));
+                }
+                Err(e) => text_parts.push(format!("=== {} [ERROR] ===\n{}", resolved.display(), e)),
+            }
+            continue;
+        }
+
+        // O(1) reverse-seek tail read
+        let effective_tail = tail_lines.or_else(|| start_line.and_then(|s| if s < 0 { Some((-s) as usize) } else { None }));
+        if let Some(n) = effective_tail {
+            match read_tail_lines(&resolved, n, max_total.saturating_sub(used).max(4096)) {
+                Ok(res) => {
+                    let body = res.lines.join("\n");
+                    used += body.len();
+                    text_parts.push(format!(
+                        "=== {} (tail {} lines, {} bytes{}) ===\n{}",
+                        resolved.display(),
+                        res.lines.len(),
+                        res.total_bytes,
+                        if res.truncated { ", truncated" } else { "" },
+                        body
+                    ));
+                }
+                Err(e) => text_parts.push(format!("=== {} [ERROR] ===\n{}", resolved.display(), e)),
+            }
+            continue;
+        }
+
+        // Standard UTF-8 read with optional line slice
+        match fs::read_to_string(&resolved) {
+            Ok(content) => {
+                let lines: Vec<&str> = content.split('\n').collect();
+                let total = lines.len();
+                let s = start_line.unwrap_or(1).max(1) as usize;
+                let e = end_line.unwrap_or(total).min(total);
+                let mut body = String::new();
+                if s <= e && s <= total {
+                    for idx in (s - 1)..e {
+                        let line = lines[idx].trim_end_matches('\r');
+                        if line_numbers {
+                            body.push_str(&format!("{}: {}\n", idx + 1, line));
+                        } else {
+                            body.push_str(line);
+                            body.push('\n');
+                        }
+                        if used + body.len() >= max_total {
+                            body.push_str("[TRUNCATED]\n");
+                            break;
+                        }
+                    }
+                }
+                used += body.len();
+                text_parts.push(format!("=== {} ({}-{}/{}) ===\n{}", resolved.display(), s, e, total, body.trim_end_matches('\n')));
+            }
+            Err(e) => text_parts.push(format!("=== {} [ERROR] ===\n{}", resolved.display(), e)),
+        }
+    }
+
+    let mut content = vec![json!({ "type": "text", "text": text_parts.join("\n\n") })];
+    content.extend(blocks);
+    Ok(json!({ "content": content, "isError": false }))
+}
+
+pub fn turbo_write_file(args: &Value, cwd: &Path, policy: &Policy) -> Result<String, String> {
+    let raw = args.get("path").and_then(|v| v.as_str()).ok_or("path is required")?;
+    let content = args.get("content").and_then(|v| v.as_str()).ok_or("content is required")?;
+    let append = args.get("append").and_then(|v| v.as_bool()).unwrap_or(false);
+    let create_dirs = args.get("create_dirs").and_then(|v| v.as_bool()).unwrap_or(true);
+
+    let target = policy.check_path(&resolve_input_path(raw, cwd), true)?;
+    if create_dirs {
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    if append {
+        let mut f = OpenOptions::new().create(true).append(true).open(&target).map_err(|e| e.to_string())?;
+        f.write_all(content.as_bytes()).map_err(|e| e.to_string())?;
+    } else {
+        fs::write(&target, content).map_err(|e| e.to_string())?;
+    }
+    let lines = content.lines().count();
+    Ok(format!("{} {} bytes ({} lines) → {}", if append { "Appended" } else { "Wrote" }, content.len(), lines, target.display()))
+}
+
+pub fn turbo_edit(args: &Value, cwd: &Path, policy: &Policy) -> Result<String, String> {
+    let edits = args.get("edits").and_then(|v| v.as_array()).ok_or("edits array is required")?;
+    let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    // Stage all file contents in memory for all-or-nothing atomicity
+    let mut staged: HashMap<PathBuf, (String, bool)> = HashMap::new();
+    let mut summary = Vec::new();
+
+    for (idx, edit) in edits.iter().enumerate() {
+        let raw_path = edit.get("path").and_then(|v| v.as_str()).ok_or("edit.path is required")?;
+        let old_text = edit.get("old_text").and_then(|v| v.as_str()).ok_or("edit.old_text is required")?;
+        let new_text = edit.get("new_text").and_then(|v| v.as_str()).ok_or("edit.new_text is required")?;
+        let replace_all = edit.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
+        let expected = edit.get("expected_replacements").and_then(|v| v.as_u64()).map(|n| n as usize);
+
+        let target = policy.check_path(&resolve_input_path(raw_path, cwd), true)?;
+        if !staged.contains_key(&target) {
+            let raw = fs::read_to_string(&target).map_err(|e| format!("edit[{}] {}: {}", idx, target.display(), e))?;
+            let is_crlf = raw.contains("\r\n");
+            let norm = if is_crlf { raw.replace("\r\n", "\n") } else { raw };
+            staged.insert(target.clone(), (norm, is_crlf));
+        }
+
+        let (buf, _) = staged.get_mut(&target).unwrap();
+        let needle = old_text.replace("\r\n", "\n");
+        let repl = new_text.replace("\r\n", "\n");
+        let count = buf.matches(&needle).count();
+        if count == 0 {
+            let mut err_obj = json!({
+                "error": format!("edit[{}]: old_text not found in {}", idx, target.display()),
+            });
+            if let Some(cm) = find_closest_match(buf, &needle) {
+                err_obj["closestMatch"] = cm;
+            }
+            return Err(err_obj.to_string());
+        }
+        if let Some(exp) = expected {
+            if count != exp {
+                return Err(format!(
+                    "edit[{}]: expected {} replacements in {}, found {}",
+                    idx,
+                    exp,
+                    target.display(),
+                    count
+                ));
+            }
+        } else if !replace_all && count > 1 {
+            return Err(format!(
+                "edit[{}]: old_text matched {} times in {} (pass replace_all: true or provide more context)",
+                idx,
+                count,
+                target.display()
+            ));
+        }
+        if replace_all {
+            *buf = buf.replace(&needle, &repl);
+            summary.push(format!("{}: replaced {} occurrence(s)", target.display(), count));
+        } else {
+            *buf = buf.replacen(&needle, &repl, 1);
+            summary.push(format!("{}: replaced 1 occurrence", target.display()));
+        }
+    }
+
+    if !dry_run {
+        for (path, (norm, is_crlf)) in staged {
+            let out = if is_crlf { norm.replace('\n', "\r\n") } else { norm };
+            fs::write(&path, out).map_err(|e| format!("Failed writing {}: {}", path.display(), e))?;
+        }
+    }
+    Ok(format!(
+        "{} {} edit(s):\n{}",
+        if dry_run { "[dry_run] Validated" } else { "Applied" },
+        edits.len(),
+        summary.join("\n")
+    ))
+}
+
+pub fn turbo_fs(args: &Value, cwd: &Path, policy: &Policy) -> Result<String, String> {
+    let op = args.get("op").and_then(|v| v.as_str()).ok_or("op is required")?;
+    let raw = args.get("path").and_then(|v| v.as_str()).ok_or("path is required")?;
+    let is_write = op != "stat";
+    let target = policy.check_path(&resolve_input_path(raw, cwd), is_write)?;
+
+    match op {
+        "stat" => {
+            let meta = fs::metadata(&target).map_err(|e| e.to_string())?;
+            Ok(json!({
+                "path": target.display().to_string(),
+                "isFile": meta.is_file(),
+                "isDir": meta.is_dir(),
+                "size": meta.len(),
+            })
+            .to_string())
+        }
+        "mkdir" => {
+            fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+            Ok(format!("Created directory {}", target.display()))
+        }
+        "move" => {
+            let dest_raw = args.get("dest").and_then(|v| v.as_str()).ok_or("dest is required")?;
+            let dest = policy.check_path(&resolve_input_path(dest_raw, cwd), true)?;
+            if let Some(parent) = dest.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            fs::rename(&target, &dest).map_err(|e| e.to_string())?;
+            Ok(format!("Moved {} → {}", target.display(), dest.display()))
+        }
+        "copy" => {
+            let dest_raw = args.get("dest").and_then(|v| v.as_str()).ok_or("dest is required")?;
+            let dest = policy.check_path(&resolve_input_path(dest_raw, cwd), true)?;
+            if let Some(parent) = dest.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            fs::copy(&target, &dest).map_err(|e| e.to_string())?;
+            Ok(format!("Copied {} → {}", target.display(), dest.display()))
+        }
+        "delete" => {
+            if target == Path::new("/") || target == crate::config::home_dir() {
+                return Err("Refusing to delete root or home directory".into());
+            }
+            let recursive = args.get("recursive").and_then(|v| v.as_bool()).unwrap_or(false);
+            if target.is_dir() {
+                if recursive {
+                    fs::remove_dir_all(&target).map_err(|e| e.to_string())?;
+                } else {
+                    fs::remove_dir(&target).map_err(|e| e.to_string())?;
+                }
+            } else {
+                fs::remove_file(&target).map_err(|e| e.to_string())?;
+            }
+            Ok(format!("Deleted {}", target.display()))
+        }
+        _ => Err(format!("Unknown turbo_fs op: {}", op)),
+    }
+}
+
+pub fn turbo_locate(args: &Value, index: &WorkspaceIndex) -> Result<String, String> {
+    let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+    let limit = args.get("max_results").and_then(|v| v.as_u64()).unwrap_or(50).clamp(1, 500) as usize;
+    let t0 = Instant::now();
+    let hits = index.locate(query, limit);
+    let lines: Vec<String> = hits.iter().map(|f| f.path.clone()).collect();
+    Ok(format!("[rust-index] {} match(es) in {}ms\n{}", hits.len(), t0.elapsed().as_millis(), lines.join("\n")))
+}
+
+pub fn turbo_symbol(args: &Value, index: &WorkspaceIndex) -> Result<String, String> {
+    let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+    let limit = args.get("max_results").and_then(|v| v.as_u64()).unwrap_or(50).clamp(1, 500) as usize;
+    let t0 = Instant::now();
+    let hits = index.find_symbols(query, limit);
+    let lines: Vec<String> = hits
+        .iter()
+        .map(|s| format!("{}:{} [{}] {}", s.path, s.line, s.kind, s.name))
+        .collect();
+    Ok(format!("[rust-index] {} symbol(s) in {}ms\n{}", hits.len(), t0.elapsed().as_millis(), lines.join("\n")))
+}
+
+pub fn turbo_search(args: &Value, cwd: &Path, policy: &Policy) -> Result<String, String> {
+    let query = args.get("query").and_then(|v| v.as_str()).ok_or("query is required")?;
+    let is_regex = args.get("regex").and_then(|v| v.as_bool()).unwrap_or(false);
+    let case_sensitive = args.get("case_sensitive").and_then(|v| v.as_bool()).unwrap_or(false);
+    let max_results = args.get("max_results").and_then(|v| v.as_u64()).unwrap_or(100).clamp(1, 1000) as usize;
+
+    let mut roots = Vec::new();
+    if let Some(arr) = args.get("paths").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                roots.push(policy.check_path(&resolve_input_path(s, cwd), false)?);
+            }
+        }
+    }
+    if roots.is_empty() {
+        let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+        let r = if raw.is_empty() { cwd.to_path_buf() } else { resolve_input_path(raw, cwd) };
+        roots.push(policy.check_path(&r, false)?);
+    }
+
+    let t0 = Instant::now();
+    // Try ripgrep first for maximum speed
+    let mut cmd = Command::new("rg");
+    cmd.arg("--no-heading").arg("--line-number").arg("--color=never");
+    if !is_regex {
+        cmd.arg("--fixed-strings");
+    }
+    if !case_sensitive {
+        cmd.arg("--ignore-case");
+    }
+    cmd.arg("--max-count").arg("50");
+    cmd.arg(query);
+    for r in &roots {
+        cmd.arg(r);
+    }
+    if let Ok(out) = cmd.output() {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<&str> = stdout.lines().take(max_results).collect();
+        return Ok(format!(
+            "[ripgrep] {} match(es) in {}ms\n{}",
+            lines.len(),
+            t0.elapsed().as_millis(),
+            lines.join("\n")
+        ));
+    }
+
+    // Native Rust fallback if ripgrep is not installed
+    let pattern = if is_regex {
+        if case_sensitive { query.to_string() } else { format!("(?i){}", query) }
+    } else if case_sensitive {
+        regex::escape(query)
+    } else {
+        format!("(?i){}", regex::escape(query))
+    };
+    let re = Regex::new(&pattern).map_err(|e| format!("Invalid regex: {}", e))?;
+    let mut hits = Vec::new();
+    for root in roots {
+        if root.is_file() {
+            search_file(&root, &re, &mut hits, max_results);
+            continue;
+        }
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            if hits.len() >= max_results {
+                break;
+            }
+            let Ok(rd) = fs::read_dir(&dir) else { continue; };
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let p = entry.path();
+                let Ok(ft) = entry.file_type() else { continue; };
+                if ft.is_dir() {
+                    if !name.starts_with('.') && !SKIP_DIRS.contains(&name.as_str()) {
+                        stack.push(p);
+                    }
+                } else if ft.is_file() {
+                    search_file(&p, &re, &mut hits, max_results);
+                }
+            }
+        }
+    }
+    Ok(format!(
+        "[rust-native] {} match(es) in {}ms\n{}",
+        hits.len(),
+        t0.elapsed().as_millis(),
+        hits.join("\n")
+    ))
+}
+
+fn search_file(path: &Path, re: &Regex, hits: &mut Vec<String>, max_results: usize) {
+    if hits.len() >= max_results {
+        return;
+    }
+    if path.metadata().map(|m| m.len()).unwrap_or(u64::MAX) > 2 * 1024 * 1024 {
+        return;
+    }
+    let Ok(content) = fs::read_to_string(path) else { return; };
+    for (idx, line) in content.lines().enumerate() {
+        if hits.len() >= max_results {
+            break;
+        }
+        if re.is_match(line) {
+            hits.push(format!("{}:{}: {}", path.display(), idx + 1, line.chars().take(240).collect::<String>()));
+        }
+    }
+}

@@ -1,0 +1,465 @@
+use crate::policy::Policy;
+use regex::Regex;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
+
+pub fn strip_ansi_codes(s: &str) -> String {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"\x1B\[[0-?]*[ -/]*[@-~]|\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)|\x1B[@-Z\\-_]").unwrap()
+    });
+    re.replace_all(s, "").into_owned()
+}
+
+struct JobState {
+    id: String,
+    command: String,
+    lane: String,
+    pty: bool,
+    pid: Option<u32>,
+    started: Instant,
+    done: bool,
+    exit_code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    last_output_at: Instant,
+    stdin_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+}
+
+#[derive(Clone, Default)]
+pub struct JobManager {
+    jobs: Arc<Mutex<HashMap<String, Arc<Mutex<JobState>>>>>,
+}
+
+impl JobManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn exec(&self, args: &Value, default_cwd: &Path, lane: &str, policy: &Policy) -> Result<String, String> {
+        let command = args.get("command").and_then(|v| v.as_str()).ok_or("command is required")?;
+        let cwd_raw = args.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
+        let cwd = if cwd_raw.is_empty() {
+            default_cwd.to_path_buf()
+        } else {
+            let p = PathBuf::from(cwd_raw);
+            if p.is_absolute() { p } else { default_cwd.join(p) }
+        };
+        let cwd = policy.check_path(&cwd, false)?;
+        let background = args.get("background").and_then(|v| v.as_bool()).unwrap_or(false);
+        let pty_mode = args.get("pty").and_then(|v| v.as_bool()).unwrap_or(false);
+        let cols = args.get("cols").and_then(|v| v.as_u64()).unwrap_or(120).clamp(20, 400) as u16;
+        let rows = args.get("rows").and_then(|v| v.as_u64()).unwrap_or(36).clamp(5, 200) as u16;
+        let strip_ansi = args.get("strip_ansi").and_then(|v| v.as_bool()).unwrap_or(false);
+        let yield_after_ms = args.get("yield_after_ms").and_then(|v| v.as_u64()).unwrap_or(25000).clamp(100, 55000);
+        let max_bytes = args.get("max_output_bytes").and_then(|v| v.as_u64()).unwrap_or(262144).clamp(1024, 2097152) as usize;
+
+        let shell_override = args.get("shell").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let mut extra_env = Vec::new();
+        if let Some(env_map) = args.get("env").and_then(|v| v.as_object()) {
+            for (k, v) in env_map {
+                if let Some(sv) = v.as_str() {
+                    extra_env.push((k.clone(), sv.to_string()));
+                }
+            }
+        }
+
+        let job_id = format!("job_{}", &uuid::Uuid::new_v4().to_string()[..8]);
+        let (stdin_tx, mut stdin_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+
+        let state = Arc::new(Mutex::new(JobState {
+            id: job_id.clone(),
+            command: command.to_string(),
+            lane: lane.to_string(),
+            pty: pty_mode,
+            pid: None,
+            started: Instant::now(),
+            done: false,
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            last_output_at: Instant::now(),
+            stdin_tx: Some(stdin_tx),
+        }));
+
+        self.jobs.lock().unwrap().insert(job_id.clone(), state.clone());
+
+        #[cfg(unix)]
+        if pty_mode {
+            let shell = shell_override.unwrap_or_else(|| {
+                std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string())
+            });
+            let pty = crate::pty::spawn_unix_pty(&shell, command, &cwd, cols, rows, &extra_env)?;
+            let pid = pty.child_pid;
+            state.lock().unwrap().pid = Some(pid as u32);
+
+            let mut reader = pty.master_read;
+            let mut writer = pty.master_write;
+            let st_read = state.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let chunk = String::from_utf8_lossy(&buf[..n]).to_string();
+                            let mut g = st_read.lock().unwrap();
+                            if g.stdout.len() < max_bytes {
+                                g.stdout.push_str(&chunk);
+                            }
+                            g.last_output_at = Instant::now();
+                        }
+                    }
+                }
+                let mut status: libc::c_int = 0;
+                unsafe { libc::waitpid(pid, &mut status, 0); }
+                let code = if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) } else { -1 };
+                let mut g = st_read.lock().unwrap();
+                g.done = true;
+                g.exit_code = Some(code);
+                g.stdin_tx = None;
+            });
+
+            tokio::spawn(async move {
+                while let Some(input) = stdin_rx.recv().await {
+                    if writer.write_all(input.as_bytes()).is_err() {
+                        break;
+                    }
+                    let _ = writer.flush();
+                }
+            });
+        } else {
+            spawn_pipe_command(command, &cwd, shell_override, &extra_env, max_bytes, state.clone(), stdin_rx)?;
+        }
+
+        #[cfg(not(unix))]
+        {
+            spawn_pipe_command(command, &cwd, shell_override, &extra_env, max_bytes, state.clone(), stdin_rx)?;
+        }
+
+        if background {
+            let pid = state.lock().unwrap().pid;
+            return Ok(json!({
+                "job_id": job_id,
+                "status": "running",
+                "pty": pty_mode,
+                "pid": pid
+            })
+            .to_string());
+        }
+
+        let deadline = Instant::now() + Duration::from_millis(yield_after_ms);
+        loop {
+            {
+                let g = state.lock().unwrap();
+                if g.done {
+                    let elapsed = g.started.elapsed().as_millis();
+                    let out = if strip_ansi { strip_ansi_codes(&g.stdout) } else { g.stdout.clone() };
+                    let err = if strip_ansi { strip_ansi_codes(&g.stderr) } else { g.stderr.clone() };
+                    let mut text = format!("[EXIT {} elapsed={}ms]\n{}", g.exit_code.unwrap_or(-1), elapsed, out);
+                    if !err.is_empty() {
+                        text.push_str("\n--- stderr ---\n");
+                        text.push_str(&err);
+                    }
+                    return Ok(text);
+                }
+            }
+            if Instant::now() >= deadline {
+                let g = state.lock().unwrap();
+                let out = if strip_ansi { strip_ansi_codes(&g.stdout) } else { g.stdout.clone() };
+                return Ok(format!(
+                    "[BACKGROUND promoted job_id={} elapsed={}ms pid={:?}]\n{}",
+                    job_id,
+                    g.started.elapsed().as_millis(),
+                    g.pid,
+                    out
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    pub async fn job_action(&self, args: &Value, lane: &str) -> Result<String, String> {
+        let action = args.get("action").and_then(|v| v.as_str()).ok_or("action is required")?;
+        match action {
+            "list" => {
+                let all_lanes = args.get("all_lanes").and_then(|v| v.as_bool()).unwrap_or(false);
+                let map = self.jobs.lock().unwrap();
+                let mut rows = Vec::new();
+                for st in map.values() {
+                    let g = st.lock().unwrap();
+                    if !all_lanes && !lane.is_empty() && g.lane != lane {
+                        continue;
+                    }
+                    rows.push(json!({
+                        "job_id": g.id,
+                        "command": g.command,
+                        "pty": g.pty,
+                        "pid": g.pid,
+                        "done": g.done,
+                        "exit_code": g.exit_code,
+                        "elapsed_ms": g.started.elapsed().as_millis() as u64,
+                        "stdout_bytes": g.stdout.len(),
+                    }));
+                }
+                Ok(serde_json::to_string_pretty(&rows).unwrap())
+            }
+            "kill_pid" => {
+                let pid = args.get("pid").and_then(|v| v.as_i64()).ok_or("pid is required")?;
+                if pid <= 1 || pid as u32 == std::process::id() {
+                    return Err(format!("Refusing to signal protected PID {}", pid));
+                }
+                let sig = args.get("signal").and_then(|v| v.as_str()).unwrap_or("SIGTERM");
+                #[cfg(unix)]
+                {
+                    let signum = match sig.to_ascii_uppercase().as_str() {
+                        "SIGKILL" | "KILL" | "9" => libc::SIGKILL,
+                        "SIGINT" | "INT" | "2" => libc::SIGINT,
+                        "SIGHUP" | "HUP" | "1" => libc::SIGHUP,
+                        _ => libc::SIGTERM,
+                    };
+                    let rc = unsafe { libc::kill(pid as i32, signum) };
+                    if rc != 0 {
+                        return Err(format!("kill({}, {}) failed", pid, sig));
+                    }
+                    Ok(format!("Sent {} to PID {}", sig, pid))
+                }
+                #[cfg(not(unix))]
+                {
+                    let status = std::process::Command::new("taskkill")
+                        .args(["/PID", &pid.to_string(), "/F"])
+                        .status()
+                        .map_err(|e| e.to_string())?;
+                    Ok(format!("taskkill PID {} exited {}", pid, status))
+                }
+            }
+            _ => {
+                let job_id = args.get("job_id").and_then(|v| v.as_str()).ok_or("job_id is required")?;
+                let st = self
+                    .jobs
+                    .lock()
+                    .unwrap()
+                    .get(job_id)
+                    .cloned()
+                    .ok_or_else(|| format!("Unknown job_id: {}", job_id))?;
+
+                match action {
+                    "input" => {
+                        let input = args.get("input").and_then(|v| v.as_str()).ok_or("input is required")?;
+                        let tx = st.lock().unwrap().stdin_tx.clone().ok_or("Job stdin closed")?;
+                        tx.send(input.to_string()).map_err(|e| e.to_string())?;
+                        Ok(format!("Sent {} bytes to {}", input.len(), job_id))
+                    }
+                    "output" | "wait" => {
+                        let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                        let length = args.get("length").and_then(|v| v.as_u64()).map(|n| n as usize);
+                        let strip_ansi = args.get("strip_ansi").and_then(|v| v.as_bool()).unwrap_or(false);
+                        if action == "wait" {
+                            let wait_ms = args.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(20000).clamp(50, 50000);
+                            let dl = Instant::now() + Duration::from_millis(wait_ms);
+                            while !st.lock().unwrap().done && Instant::now() < dl {
+                                tokio::time::sleep(Duration::from_millis(30)).await;
+                            }
+                        }
+                        let g = st.lock().unwrap();
+                        let slice = if offset < g.stdout.len() { &g.stdout[offset..] } else { "" };
+                        let mut out = if strip_ansi { strip_ansi_codes(slice) } else { slice.to_string() };
+                        if let Some(lim) = length {
+                            if out.len() > lim {
+                                let mut cut = lim;
+                                while cut > 0 && !out.is_char_boundary(cut) { cut -= 1; }
+                                out.truncate(cut);
+                            }
+                        }
+                        Ok(json!({
+                            "job_id": g.id,
+                            "done": g.done,
+                            "exit_code": g.exit_code,
+                            "offset": g.stdout.len(),
+                            "output": out,
+                            "stderr": g.stderr,
+                        })
+                        .to_string())
+                    }
+                    "interact" => {
+                        let input = args.get("input").and_then(|v| v.as_str()).unwrap_or("");
+                        let expect = args.get("expect").and_then(|v| v.as_str());
+                        let expect_re = match expect {
+                            Some(pat) if !pat.is_empty() => Some(Regex::new(pat).map_err(|e| e.to_string())?),
+                            _ => None,
+                        };
+                        let wait_ms = args.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(10000).clamp(50, 50000);
+                        let idle_ms = args.get("idle_ms").and_then(|v| v.as_u64()).unwrap_or(250).clamp(50, 5000);
+                        let is_pty = st.lock().unwrap().pty;
+                        let strip_ansi = args.get("strip_ansi").and_then(|v| v.as_bool()).unwrap_or(is_pty);
+
+                        let base_offset = st.lock().unwrap().stdout.len();
+                        if !input.is_empty() {
+                            let tx = st.lock().unwrap().stdin_tx.clone().ok_or("Job stdin closed")?;
+                            tx.send(input.to_string()).map_err(|e| e.to_string())?;
+                        }
+
+                        let dl = Instant::now() + Duration::from_millis(wait_ms);
+                        let mut matched_expect = false;
+                        let mut ready = false;
+                        loop {
+                            {
+                                let g = st.lock().unwrap();
+                                let delta_raw = if base_offset <= g.stdout.len() { &g.stdout[base_offset..] } else { "" };
+                                let delta = if strip_ansi { strip_ansi_codes(delta_raw) } else { delta_raw.to_string() };
+                                if let Some(ref re) = expect_re {
+                                    if re.is_match(&delta) {
+                                        matched_expect = true;
+                                        ready = true;
+                                        break;
+                                    }
+                                } else if !delta.is_empty() && g.last_output_at.elapsed() >= Duration::from_millis(idle_ms) {
+                                    ready = true;
+                                    break;
+                                }
+                                if g.done {
+                                    ready = true;
+                                    break;
+                                }
+                            }
+                            if Instant::now() >= dl {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+
+                        let g = st.lock().unwrap();
+                        let delta_raw = if base_offset <= g.stdout.len() { &g.stdout[base_offset..] } else { "" };
+                        let delta = if strip_ansi { strip_ansi_codes(delta_raw) } else { delta_raw.to_string() };
+                        Ok(json!({
+                            "job_id": g.id,
+                            "done": g.done,
+                            "exit_code": g.exit_code,
+                            "ready": ready,
+                            "matchedExpect": matched_expect,
+                            "offset": g.stdout.len(),
+                            "output": delta,
+                        })
+                        .to_string())
+                    }
+                    "kill" => {
+                        let pid = st.lock().unwrap().pid;
+                        if let Some(p) = pid {
+                            #[cfg(unix)]
+                            unsafe { libc::kill(p as i32, libc::SIGTERM); }
+                            #[cfg(not(unix))]
+                            let _ = std::process::Command::new("taskkill").args(["/PID", &p.to_string(), "/T", "/F"]).status();
+                        }
+                        st.lock().unwrap().stdin_tx = None;
+                        Ok(format!("Terminated job {} (pid={:?})", job_id, pid))
+                    }
+                    _ => Err(format!("Unsupported turbo_job action: {}", action)),
+                }
+            }
+        }
+    }
+}
+
+fn spawn_pipe_command(
+    command: &str,
+    cwd: &Path,
+    shell_override: Option<String>,
+    extra_env: &[(String, String)],
+    max_bytes: usize,
+    state: Arc<Mutex<JobState>>,
+    mut stdin_rx: tokio::sync::mpsc::UnboundedReceiver<String>,
+) -> Result<(), String> {
+    let mut cmd = if cfg!(windows) {
+        let sh = shell_override.unwrap_or_else(|| "cmd.exe".to_string());
+        let mut c = Command::new(sh);
+        c.arg("/C").arg(command);
+        c
+    } else {
+        let sh = shell_override.unwrap_or_else(|| "/bin/sh".to_string());
+        let mut c = Command::new(sh);
+        c.arg("-c").arg(command);
+        c
+    };
+    cmd.current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd.spawn().map_err(|e| format!("Failed spawning command: {}", e))?;
+    state.lock().unwrap().pid = child.id();
+
+    let mut stdin = child.stdin.take();
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+
+    tokio::spawn(async move {
+        if let Some(ref mut w) = stdin {
+            while let Some(data) = stdin_rx.recv().await {
+                if w.write_all(data.as_bytes()).await.is_err() {
+                    break;
+                }
+                let _ = w.flush().await;
+            }
+        }
+    });
+
+    let st_out = state.clone();
+    tokio::spawn(async move {
+        if let Some(ref mut r) = stdout {
+            let mut buf = [0u8; 4096];
+            loop {
+                match r.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let s = String::from_utf8_lossy(&buf[..n]);
+                        let mut g = st_out.lock().unwrap();
+                        if g.stdout.len() < max_bytes {
+                            g.stdout.push_str(&s);
+                        }
+                        g.last_output_at = Instant::now();
+                    }
+                }
+            }
+        }
+    });
+
+    let st_err = state.clone();
+    tokio::spawn(async move {
+        if let Some(ref mut r) = stderr {
+            let mut buf = [0u8; 4096];
+            loop {
+                match r.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let s = String::from_utf8_lossy(&buf[..n]);
+                        let mut g = st_err.lock().unwrap();
+                        if g.stderr.len() < max_bytes {
+                            g.stderr.push_str(&s);
+                        }
+                        g.last_output_at = Instant::now();
+                    }
+                }
+            }
+        }
+    });
+
+    tokio::spawn(async move {
+        let code = child.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1);
+        let mut g = state.lock().unwrap();
+        g.done = true;
+        g.exit_code = Some(code);
+        g.stdin_tx = None;
+    });
+
+    Ok(())
+}
