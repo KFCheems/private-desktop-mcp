@@ -148,6 +148,28 @@ impl JobManager {
             let mut writer = conpty.master_write;
             let hpc = conpty.hpc;
             let ph_raw = conpty.process_handle as usize;
+
+            // Process-waiter thread: wait for child exit, record exit code,
+            // then call ClosePseudoConsole(hpc) so ConPTY flushes buffered output
+            // and closes the write end of out_read (unblocking the reader with EOF).
+            let st_wait = state.clone();
+            std::thread::spawn(move || {
+                unsafe {
+                    let ph = ph_raw as windows_sys::Win32::Foundation::HANDLE;
+                    windows_sys::Win32::System::Threading::WaitForSingleObject(ph, u32::MAX);
+                    let mut code: u32 = 0;
+                    windows_sys::Win32::System::Threading::GetExitCodeProcess(ph, &mut code);
+                    windows_sys::Win32::Foundation::CloseHandle(ph);
+                    {
+                        let mut g = st_wait.lock().unwrap();
+                        g.exit_code = Some(code as i32);
+                        g.stdin_tx = None;
+                    }
+                    windows_sys::Win32::System::Console::ClosePseudoConsole(hpc);
+                }
+            });
+
+            // Reader thread: drains all ConPTY output until EOF after ClosePseudoConsole.
             let st_read = state.clone();
             std::thread::spawn(move || {
                 let mut buf = [0u8; 4096];
@@ -164,18 +186,9 @@ impl JobManager {
                         }
                     }
                 }
-                unsafe {
-                    let ph = ph_raw as windows_sys::Win32::Foundation::HANDLE;
-                    windows_sys::Win32::System::Threading::WaitForSingleObject(ph, 5000);
-                    let mut code: u32 = 0;
-                    windows_sys::Win32::System::Threading::GetExitCodeProcess(ph, &mut code);
-                    windows_sys::Win32::Foundation::CloseHandle(ph);
-                    windows_sys::Win32::System::Console::ClosePseudoConsole(hpc);
-                    let mut g = st_read.lock().unwrap();
-                    g.done = true;
-                    g.exit_code = Some(code as i32);
-                    g.stdin_tx = None;
-                }
+                let mut g = st_read.lock().unwrap();
+                g.done = true;
+                g.stdin_tx = None;
             });
             tokio::spawn(async move {
                 while let Some(input) = stdin_rx.recv().await {
