@@ -1,6 +1,7 @@
 pub mod exec;
 pub mod fs;
 pub mod git;
+pub mod media;
 pub mod sysinfo;
 
 use crate::config::HistoryStore;
@@ -173,6 +174,27 @@ impl ToolEngine {
                     "history_limit": { "type": "integer" }
                 }
             })),
+            tool_def("turbo_screenshot", "Capture a desktop screenshot and return it as an inline PNG image block.", json!({
+                "type": "object",
+                "properties": { "max_bytes": { "type": "integer" } }
+            })),
+            tool_def("turbo_annotate", "Render zero-focus click-through HUD annotations on the desktop.", json!({
+                "type": "object",
+                "properties": { "items": { "type": "array" }, "duration_ms": { "type": "integer" } }
+            })),
+            tool_def("turbo_file_transfer", "Streaming SHA-256 verified file transfer (stat, chunked download, or upload).", json!({
+                "type": "object",
+                "required": ["action", "path"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["stat", "download", "upload"] },
+                    "path": { "type": "string" },
+                    "offset": { "type": "integer" },
+                    "length": { "type": "integer" },
+                    "data_base64": { "type": "string" },
+                    "sha256": { "type": "string" },
+                    "append": { "type": "boolean" }
+                }
+            })),
             tool_def("turbo_read_batch", "Execute up to 32 strictly READ-ONLY local tool calls concurrently in ONE MCP round-trip.", json!({
                 "type": "object",
                 "required": ["calls"],
@@ -226,6 +248,9 @@ impl ToolEngine {
             "turbo_job" => self.jobs.job_action(args, lane).await.map(|t| mcp_text_result(self.policy.redact(&t), false)),
             "turbo_git" => git::turbo_git(args, &self.cwd, &self.policy).map(|t| mcp_text_result(self.policy.redact(&t), false)),
             "turbo_sysinfo" => sysinfo::turbo_sysinfo(args, &self.cwd, &self.index, &self.history).map(|t| mcp_text_result(self.policy.redact(&t), false)),
+            "turbo_screenshot" => media::turbo_screenshot(args),
+            "turbo_annotate" => media::turbo_annotate(args).map(|t| mcp_text_result(t, false)),
+            "turbo_file_transfer" => media::turbo_file_transfer(args, &self.cwd, &self.policy).map(|t| mcp_text_result(t, false)),
             _ => Err(format!("Unknown tool: {}", name)),
         };
 

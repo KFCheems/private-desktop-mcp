@@ -139,8 +139,52 @@ impl JobManager {
             spawn_pipe_command(command, &cwd, shell_override, &extra_env, max_bytes, state.clone(), stdin_rx)?;
         }
 
-        #[cfg(not(unix))]
-        {
+        #[cfg(windows)]
+        if pty_mode {
+            let shell = shell_override.unwrap_or_else(|| "cmd.exe".to_string());
+            let conpty = crate::pty::spawn_windows_conpty(&shell, command, &cwd, cols, rows)?;
+            state.lock().unwrap().pid = Some(conpty.child_pid);
+            let mut reader = conpty.master_read;
+            let mut writer = conpty.master_write;
+            let hpc = conpty.hpc;
+            let ph = conpty.process_handle;
+            let st_read = state.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let chunk = String::from_utf8_lossy(&buf[..n]).to_string();
+                            let mut g = st_read.lock().unwrap();
+                            if g.stdout.len() < max_bytes {
+                                g.stdout.push_str(&chunk);
+                            }
+                            g.last_output_at = Instant::now();
+                        }
+                    }
+                }
+                unsafe {
+                    windows_sys::Win32::System::Threading::WaitForSingleObject(ph, 5000);
+                    let mut code: u32 = 0;
+                    windows_sys::Win32::System::Threading::GetExitCodeProcess(ph, &mut code);
+                    windows_sys::Win32::Foundation::CloseHandle(ph);
+                    windows_sys::Win32::System::Console::ClosePseudoConsole(hpc);
+                    let mut g = st_read.lock().unwrap();
+                    g.done = true;
+                    g.exit_code = Some(code as i32);
+                    g.stdin_tx = None;
+                }
+            });
+            tokio::spawn(async move {
+                while let Some(input) = stdin_rx.recv().await {
+                    if writer.write_all(input.as_bytes()).is_err() {
+                        break;
+                    }
+                    let _ = writer.flush();
+                }
+            });
+        } else {
             spawn_pipe_command(command, &cwd, shell_override, &extra_env, max_bytes, state.clone(), stdin_rx)?;
         }
 

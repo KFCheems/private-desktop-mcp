@@ -114,9 +114,51 @@ fn list_processes(filter: &str, limit: usize) -> (&'static str, Vec<Value>) {
         return ("procfs", procs);
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let mut procs = Vec::new();
+        if let Ok(out) = std::process::Command::new("ps").args(["-eo", "pid=,rss=,comm=,args="]).output() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() < 3 { continue; }
+                let pid = parts[0].parse::<u32>().unwrap_or(0);
+                let rss_kb = parts[1].parse::<u64>().unwrap_or(0);
+                let name = parts[2];
+                let cmd = parts[3..].join(" ");
+                let hay = format!("{} {}", name, cmd).to_ascii_lowercase();
+                if !filter.is_empty() && !hay.contains(filter) { continue; }
+                procs.push(json!({
+                    "pid": pid,
+                    "name": name,
+                    "rssMiB": (rss_kb as f64 / 1024.0 * 10.0).round() / 10.0,
+                    "cmd": cmd.chars().take(180).collect::<String>(),
+                }));
+                if procs.len() >= limit { break; }
+            }
+        }
+        return ("ps", procs);
+    }
+
+    #[cfg(windows)]
+    {
+        let mut procs = Vec::new();
+        if let Ok(out) = std::process::Command::new("tasklist").args(["/FO", "CSV", "/NH"]).output() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let cols: Vec<&str> = line.split("\",\"").map(|s| s.trim_matches('"')).collect();
+                if cols.len() < 5 { continue; }
+                let name = cols[0];
+                let pid = cols[1].parse::<u32>().unwrap_or(0);
+                if !filter.is_empty() && !name.to_ascii_lowercase().contains(filter) { continue; }
+                procs.push(json!({ "pid": pid, "name": name, "mem": cols[4] }));
+                if procs.len() >= limit { break; }
+            }
+        }
+        return ("tasklist", procs);
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = (filter, limit);
-        ("fallback", Vec::new())
+        ("unsupported", Vec::new())
     }
 }

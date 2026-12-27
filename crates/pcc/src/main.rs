@@ -1,12 +1,14 @@
 mod bridge;
 mod config;
 mod doc_reader;
+mod e2ee;
 mod fuzzy_diff;
 mod index;
 mod policy;
 mod protocol;
 mod pty;
 mod tools;
+mod upgrade;
 mod ws_client;
 
 use bridge::LocalBridge;
@@ -59,6 +61,10 @@ struct Cli {
     /// Output structured JSON events
     #[arg(long, global = true)]
     json: bool,
+
+    /// Enable X25519 + AES-256-GCM end-to-end encryption
+    #[arg(long, global = true, env = "PCC_E2EE")]
+    e2ee: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -71,6 +77,12 @@ enum Commands {
     Status,
     /// Run quick local diagnostics (config, ripgrep, PTY)
     Doctor,
+    /// Self-update pcc binary from GitHub Releases (with SHA-256 verification)
+    Upgrade {
+        /// Optional release tag (e.g. v2.0.0); defaults to latest
+        #[arg(long)]
+        tag: Option<String>,
+    },
 }
 
 #[tokio::main]
@@ -110,6 +122,12 @@ async fn main() {
         Commands::Pair => {
             if let Err(e) = pair_device(&cli.relay, &device_name).await {
                 eprintln!("Error: {}", e);
+                std::process::exit(1);
+            }
+        }
+        Commands::Upgrade { tag } => {
+            if let Err(e) = upgrade::run_upgrade(tag.as_deref()).await {
+                eprintln!("Upgrade failed: {}", e);
                 std::process::exit(1);
             }
         }
@@ -156,9 +174,24 @@ async fn main() {
                 idx_stats.elapsed_ms, idx_stats.files, idx_stats.symbols
             );
 
+            let e2ee_kp = if cli.e2ee {
+                match e2ee::load_or_create_keypair(&config_dir().join("e2ee-v2.json")) {
+                    Ok(kp) => {
+                        eprintln!("🔐 E2EE enabled: {}", kp.public_key);
+                        Some(kp)
+                    }
+                    Err(e) => {
+                        eprintln!("⚠️ Failed loading E2EE keypair: {}", e);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
             let history = Arc::new(HistoryStore::open(history_file_path()));
             let engine = Arc::new(ToolEngine::new(cwd, policy, index, history));
-            let bridge = Arc::new(LocalBridge::new(engine, cli.json));
+            let bridge = Arc::new(LocalBridge::new(engine, cli.json, e2ee_kp));
 
             let relay_cfg = RelayConfig {
                 relay_url,

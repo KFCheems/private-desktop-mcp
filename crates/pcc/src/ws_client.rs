@@ -139,7 +139,7 @@ pub async fn run_relay_loop(
 
                 // Push tool manifest immediately
                 let idx_stats = bridge.engine.index.stats();
-                let manifest_frame = json!({
+                let mut manifest_frame = json!({
                     "kind": "manifest",
                     "tools": bridge.engine.manifest(),
                     "context": {
@@ -154,6 +154,9 @@ pub async fn run_relay_loop(
                         "indexedSymbols": idx_stats.symbols,
                     }
                 });
+                if let Some(ref kp) = bridge.e2ee {
+                    manifest_frame["e2eePublicKey"] = json!(kp.public_key);
+                }
                 let _ = tx.send(Message::Text(manifest_frame.to_string().into()));
 
                 eprintln!("✅ Pure-Rust PCC v{} connected in {}ms", PKG_VERSION, started.elapsed().as_millis());

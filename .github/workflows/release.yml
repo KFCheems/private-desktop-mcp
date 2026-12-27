@@ -2,7 +2,7 @@ name: Release npm and GitHub
 on:
   push:
     tags:
-      - 'v*'
+      - 'v1*'
 permissions:
   contents: write
   id-token: write

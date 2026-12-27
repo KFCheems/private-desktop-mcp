@@ -1,4 +1,5 @@
 use crate::config::{HistoryEntry, PKG_VERSION};
+use crate::e2ee::{decrypt_envelope, encrypt_envelope, E2eeEnvelope, E2eeKeyPair};
 use crate::protocol::{header_val, jsonrpc_err, jsonrpc_ok, RpcResponse};
 use crate::tools::ToolEngine;
 use chrono::Utc;
@@ -12,11 +13,12 @@ pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 pub struct LocalBridge {
     pub engine: Arc<ToolEngine>,
     pub json_logs: bool,
+    pub e2ee: Option<E2eeKeyPair>,
 }
 
 impl LocalBridge {
-    pub fn new(engine: Arc<ToolEngine>, json_logs: bool) -> Self {
-        Self { engine, json_logs }
+    pub fn new(engine: Arc<ToolEngine>, json_logs: bool, e2ee: Option<E2eeKeyPair>) -> Self {
+        Self { engine, json_logs, e2ee }
     }
 
     pub async fn handle_rpc(&self, method: &str, headers: &HashMap<String, String>, body: &str) -> RpcResponse {
@@ -28,7 +30,28 @@ impl LocalBridge {
             };
         }
 
-        let rpc: Value = match serde_json::from_str(body) {
+        // Transparent E2EE envelope decryption if encrypted
+        let mut reply_e2ee_pub: Option<String> = None;
+        let decrypted_owned: String;
+        let effective_body: &str = if let Ok(env) = serde_json::from_str::<E2eeEnvelope>(body) {
+            let Some(ref kp) = self.e2ee else {
+                return RpcResponse::json(400, &jsonrpc_err(Value::Null, -32001, "E2EE envelope received but E2EE is not enabled on this device"));
+            };
+            match decrypt_envelope(&env, &kp.private_key_raw, "") {
+                Ok(pt) => {
+                    reply_e2ee_pub = env.reply_pub;
+                    decrypted_owned = pt;
+                    &decrypted_owned
+                }
+                Err(e) => {
+                    return RpcResponse::json(400, &jsonrpc_err(Value::Null, -32002, &format!("E2EE decrypt failed: {}", e)));
+                }
+            }
+        } else {
+            body
+        };
+
+        let rpc: Value = match serde_json::from_str(effective_body) {
             Ok(v) => v,
             Err(e) => {
                 return RpcResponse::json(400, &jsonrpc_err(Value::Null, -32700, &format!("Parse error: {}", e)));
@@ -108,7 +131,20 @@ impl LocalBridge {
             ),
         };
 
-        res.compress_wire_if_accepted(headers)
+        let final_res = if let Some(ref peer_pub) = reply_e2ee_pub {
+            match encrypt_envelope(&res.body, peer_pub, "", None) {
+                Ok(enc) => {
+                    let mut out = RpcResponse::json(res.status, &serde_json::to_value(enc).unwrap_or_default());
+                    out.headers.insert("x-pcc-e2ee".to_string(), "v1".to_string());
+                    out
+                }
+                Err(_) => res,
+            }
+        } else {
+            res
+        };
+
+        final_res.compress_wire_if_accepted(headers)
     }
 }
 
