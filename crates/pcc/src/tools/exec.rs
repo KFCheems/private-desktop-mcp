@@ -147,7 +147,7 @@ impl JobManager {
             let mut reader = conpty.master_read;
             let mut writer = conpty.master_write;
             let hpc = conpty.hpc;
-            let ph = conpty.process_handle;
+            let ph_raw = conpty.process_handle as usize;
             let st_read = state.clone();
             std::thread::spawn(move || {
                 let mut buf = [0u8; 4096];
@@ -165,6 +165,7 @@ impl JobManager {
                     }
                 }
                 unsafe {
+                    let ph = ph_raw as windows_sys::Win32::Foundation::HANDLE;
                     windows_sys::Win32::System::Threading::WaitForSingleObject(ph, 5000);
                     let mut code: u32 = 0;
                     windows_sys::Win32::System::Threading::GetExitCodeProcess(ph, &mut code);
@@ -260,6 +261,7 @@ impl JobManager {
                 if pid <= 1 || pid as u32 == std::process::id() {
                     return Err(format!("Refusing to signal protected PID {}", pid));
                 }
+                #[cfg_attr(not(unix), allow(unused_variables))]
                 let sig = args.get("signal").and_then(|v| v.as_str()).unwrap_or("SIGTERM");
                 #[cfg(unix)]
                 {

@@ -124,7 +124,6 @@ pub fn spawn_windows_conpty(
 ) -> Result<WinConPty, String> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::FromRawFd;
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Console::{CreatePseudoConsole, COORD, HPCON};
