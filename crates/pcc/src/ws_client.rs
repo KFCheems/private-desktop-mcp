@@ -44,6 +44,7 @@ pub async fn pair_device(relay_url: &str, device_name: &str) -> Result<DeviceCre
         .map_err(|e| format!("Pairing request failed: {}", e))?;
     let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
     let pair_id = val["pairId"].as_str().ok_or("Missing pairId in response")?.to_string();
+    let proof = val["proof"].as_str().ok_or("Missing proof in response")?.to_string();
     let code = val["code"].as_str().unwrap_or("?");
     let approval_url = val["approvalUrl"].as_str().unwrap_or(relay_url);
 
@@ -53,11 +54,20 @@ pub async fn pair_device(relay_url: &str, device_name: &str) -> Result<DeviceCre
 
     let poll_url = format!("{}/relay/pair/poll", relay_url.trim_end_matches('/'));
     for _ in 0..720 {
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        let Ok(r) = client.post(&poll_url).json(&json!({ "pairId": pair_id })).send().await else {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let Ok(r) = client
+            .post(&poll_url)
+            .json(&json!({ "pairId": pair_id, "proof": proof }))
+            .send()
+            .await
+        else {
             continue;
         };
+        let status = r.status();
         let Ok(j) = r.json::<serde_json::Value>().await else { continue; };
+        if status.as_u16() == 404 {
+            return Err(j["error"].as_str().unwrap_or("Pairing expired").to_string());
+        }
         if j["status"].as_str() == Some("approved") {
             let device_id = j["deviceId"].as_str().unwrap_or("").to_string();
             let token = j["token"].as_str().unwrap_or("").to_string();

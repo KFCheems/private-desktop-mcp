@@ -1,6 +1,6 @@
 [package]
 name = "pcc"
-version = "2.1.0"
+version = "2.1.1"
 edition = "2021"
 description = "Pure-Rust single-binary Private Desktop MCP Turbo agent"
 license = "MIT"
