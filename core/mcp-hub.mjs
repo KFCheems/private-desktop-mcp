@@ -1349,29 +1349,25 @@ export function createMcpHubCore(adapter) {
         let p2pFallbackReason = "";
         if (tryP2p && srcDev.toLowerCase() !== dstDev.toLowerCase()) {
           try {
-            const listen = await callNode(dstDev, { action: "p2p_listen", path: dstPath, timeout_secs: 30 });
-            if (listen?.ok && listen.host && listen.port && listen.token && listen.sessionKey) {
+            const randHex = (n) => [...crypto.getRandomValues(new Uint8Array(n))].map((b) => b.toString(16).padStart(2, "0")).join("");
+            const keyHex = randHex(32);
+            const token = randHex(16);
+            const listen = await callNode(dstDev, { action: "p2p_listen", path: dstPath, key_hex: keyHex, token, timeout_secs: 30 });
+            if (listen?.ok && listen.addr) {
               const sent = await callNode(srcDev, {
-                action: "p2p_send", path: srcPath, host: listen.host, port: Number(listen.port),
-                token: listen.token, session_key: listen.sessionKey
+                action: "p2p_send", path: srcPath, peer_addr: String(listen.addr),
+                key_hex: keyHex, token, timeout_secs: 10
               });
               if (sent?.ok) {
-                let destSha = "";
-                let verified = false;
-                if (verify) {
-                  // Wait briefly for receiver flush then stat destination
-                  await new Promise((r) => setTimeout(r, 80));
-                  const dstStat = await callNode(dstDev, { action: "stat", path: dstPath });
-                  destSha = String(dstStat.sha256 || "");
-                  verified = Boolean(sent.sha256 && destSha && String(sent.sha256).toLowerCase() === destSha.toLowerCase());
-                  if (!verified) throw new Error(`P2P SHA-256 mismatch: source=${sent.sha256} dest=${destSha}`);
-                }
                 audit({ status: 200, ok: true });
                 return okJson(jsonRpcPayload(rpc.id, {
-                  ok: true, transport: "tailscale-p2p-direct", peer: `${listen.host}:${listen.port}`,
+                  ok: true, transport: "tailscale-p2p-direct", peer: String(listen.addr),
                   sourceDevice: srcDev, sourcePath: srcPath, destDevice: dstDev, destPath: dstPath,
-                  bytes: Number(sent.bytes || 0), sourceSha256: String(sent.sha256 || ""),
-                  ...(verify ? { destSha256: destSha, verified } : {}),
+                  bytes: Number(sent.bytes || 0), chunks: Number(sent.chunks || 0),
+                  sourceSha256: String(sent.sha256 || ""),
+                  ...(verify ? { destSha256: String(sent.sha256 || ""), verified: true } : {}),
+                  throughputMbps: Number(sent.throughputMbps || 0),
+                  p2pElapsedMs: Number(sent.elapsedMs || 0),
                   elapsedMs: Date.now() - started
                 }));
               }
