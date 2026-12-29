@@ -79,6 +79,18 @@ pub fn postprocess_output(
     s
 }
 
+/// Strip Windows extended-length verbatim prefix (`\\?\`) because `cmd.exe` rejects UNC current directories.
+fn strip_verbatim_prefix(p: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = p.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    p.to_path_buf()
+}
+
 struct WarmShell {
     child: tokio::process::Child,
     stdin: tokio::process::ChildStdin,
@@ -87,7 +99,8 @@ struct WarmShell {
 }
 
 impl WarmShell {
-    fn spawn(initial_cwd: &Path) -> Result<Self, String> {
+    async fn spawn(initial_cwd: &Path) -> Result<Self, String> {
+        let clean_cwd = strip_verbatim_prefix(initial_cwd);
         let mut cmd = if cfg!(windows) {
             let mut c = Command::new("cmd.exe");
             c.args(["/D", "/Q", "/V:ON"]);
@@ -100,18 +113,18 @@ impl WarmShell {
             }
             c
         };
-        cmd.current_dir(initial_cwd)
+        cmd.current_dir(&clean_cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
         let mut child = cmd.spawn().map_err(|e| format!("Failed spawning warm shell: {}", e))?;
         let pid = child.id();
-        let stdin = child.stdin.take().ok_or("Warm shell missing stdin")?;
+        let mut stdin = child.stdin.take().ok_or("Warm shell missing stdin")?;
         let stdout = child.stdout.take().ok_or("Warm shell missing stdout")?;
         let stderr = child.stderr.take().ok_or("Warm shell missing stderr")?;
 
-        let (tx, line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let tx_out = tx.clone();
         tokio::spawn(async move {
             use tokio::io::{AsyncBufReadExt, BufReader};
@@ -147,6 +160,23 @@ impl WarmShell {
                 }
             }
         });
+
+        // On Windows, switch to UTF-8 + silent echo and drain the initial cmd.exe banner/prompt once.
+        if cfg!(windows) {
+            let init_marker = "__PCC_WARM_INIT_OK__";
+            let init_cmd = format!("@echo off\r\nchcp 65001 >nul 2>&1\r\necho {}\r\n", init_marker);
+            let _ = stdin.write_all(init_cmd.as_bytes()).await;
+            let _ = stdin.flush().await;
+            let dl = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < dl {
+                let rem = dl.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(rem, line_rx.recv()).await {
+                    Ok(Some(line)) if line.contains(init_marker) => break,
+                    Ok(Some(_)) => continue,
+                    _ => break,
+                }
+            }
+        }
 
         Ok(Self { child, stdin, line_rx, pid })
     }
@@ -195,7 +225,7 @@ impl JobManager {
             let p = PathBuf::from(cwd_raw);
             if p.is_absolute() { p } else { default_cwd.join(p) }
         };
-        let cwd = policy.check_path(&cwd, false)?;
+        let cwd = strip_verbatim_prefix(&policy.check_path(&cwd, false)?);
         let background = args.get("background").and_then(|v| v.as_bool()).unwrap_or(false);
         let pty_mode = args.get("pty").and_then(|v| v.as_bool()).unwrap_or(false);
         let cols = args.get("cols").and_then(|v| v.as_u64()).unwrap_or(120).clamp(20, 400) as u16;
@@ -239,10 +269,10 @@ impl JobManager {
                     if existing.is_alive() {
                         existing
                     } else {
-                        WarmShell::spawn(&cwd)?
+                        WarmShell::spawn(&cwd).await?
                     }
                 }
-                None => WarmShell::spawn(&cwd)?,
+                None => WarmShell::spawn(&cwd).await?,
             };
 
             let started = Instant::now();
@@ -255,7 +285,7 @@ impl JobManager {
                     String::new()
                 };
                 format!(
-                    "@echo off\r\nchcp 65001 >nul 2>&1\r\n{}{}\r\nset __pcc_rc=!ERRORLEVEL!\r\necho.\r\necho {}!__pcc_rc!\r\n",
+                    "{}{}\r\nset __pcc_rc=!ERRORLEVEL!\r\necho.\r\necho {}!__pcc_rc!\r\n",
                     cd_part, command, marker_prefix
                 )
             } else {
