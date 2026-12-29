@@ -90,7 +90,7 @@ impl WarmShell {
     fn spawn(initial_cwd: &Path) -> Result<Self, String> {
         let mut cmd = if cfg!(windows) {
             let mut c = Command::new("cmd.exe");
-            c.args(["/D", "/Q", "/V:ON", "/K", "chcp 65001 >nul"]);
+            c.args(["/D", "/Q", "/V:ON", "/K", "@echo off & chcp 65001 >nul 2>&1 & prompt"]);
             c
         } else {
             let sh = if Path::new("/bin/bash").exists() { "/bin/bash" } else { "/bin/sh" };
@@ -285,7 +285,8 @@ impl JobManager {
                     match tokio::time::timeout(rem, sh.line_rx.recv()).await {
                         Ok(Some(line)) => {
                             let trimmed = line.trim();
-                            if let Some(rc_str) = trimmed.strip_prefix(&marker_prefix) {
+                            if let Some(pos) = trimmed.find(&marker_prefix) {
+                                let rc_str = &trimmed[pos + marker_prefix.len()..];
                                 exit_code = rc_str.trim().parse::<i32>().ok().or(Some(0));
                                 break;
                             }
@@ -364,7 +365,9 @@ impl JobManager {
                 tokio::spawn(async move {
                     let mut sh = sh;
                     while let Some(line) = sh.line_rx.recv().await {
-                        if let Some(rc_str) = line.trim().strip_prefix(&marker_bg) {
+                        let trimmed = line.trim();
+                        if let Some(pos) = trimmed.find(&marker_bg) {
+                            let rc_str = &trimmed[pos + marker_bg.len()..];
                             let code = rc_str.trim().parse::<i32>().ok().unwrap_or(0);
                             {
                                 let mut g = st_bg.lock().unwrap();
@@ -889,8 +892,13 @@ mod tests {
             .expect("warm call 1");
         assert!(r1.contains("[EXIT 0") && r1.contains("warm=true") && r1.contains("hello_warm"));
 
+        let fail_cmd = if cfg!(windows) {
+            "echo second_call && cmd /c exit 1"
+        } else {
+            "echo second_call && false"
+        };
         let r2 = mgr
-            .exec(&json!({ "command": "echo second_call && false", "warm": true }), &cwd, "test-lane", &policy)
+            .exec(&json!({ "command": fail_cmd, "warm": true }), &cwd, "test-lane", &policy)
             .await
             .expect("warm call 2");
         assert!(r2.contains("[EXIT 1") && r2.contains("warm=true") && r2.contains("second_call"));
