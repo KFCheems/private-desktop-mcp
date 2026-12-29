@@ -141,7 +141,12 @@ export const RELAY_META_TOOLS = [
     dest_path: { type: "string", description: "Destination file path on dest_device" },
     chunk_size: { type: "integer", minimum: 16384, maximum: 2097152, description: "Chunk size in bytes (default 524288 = 512 KiB)" },
     verify: { type: "boolean", description: "Verify final destination SHA-256 against source SHA-256 (default true)" }
-  }, ["source_device", "source_path", "dest_device", "dest_path"], { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true })
+  }, ["source_device", "source_path", "dest_device", "dest_path"], { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true }),
+  metaTool("relay_fleet_upgrade", "One-click parallel rolling upgrade of Pure-Rust pcc across all (or selected) online desktop nodes with SHA-256 verification and optional detached service restart.", {
+    devices: { type: "array", items: { type: "string" }, description: "Optional list of target device IDs or names; defaults to ALL currently online devices." },
+    tag: { type: "string", description: "Optional GitHub release tag (e.g. 'v2.2.0'); defaults to latest release." },
+    restart: { type: "boolean", description: "Automatically schedule a clean detached pcc restart on each upgraded node (default true)." }
+  }, [], { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true })
 ];
 
 export const RELAY_RESOURCES = [
@@ -260,8 +265,8 @@ export function buildRelayInstructions(devices = [], { version = DEFAULT_HUB_VER
     "2) Multi-step write/edit/build/test/deploy workflows: ALWAYS pack dependent steps into ONE `turbo_batch(sequential:true, checkpoint:true)` or `relay_batch(sequential:true)` call (supports `${steps[i].trim}` / `${steps[i].json.key}` variable passing & `rollback_on_error:true`) so the user approves ONCE per workflow; " +
     "3) Cross-device file copy: ALWAYS use `relay_transfer` (zero-Token streaming with SHA-256 verification) instead of base64 in chat; " +
     "4) Desktop GUI control: `turbo_screenshot` + `turbo_gui` (`windows`, `focus`, `ui_tree`, `click`, `type_text`, `hotkey`) + `turbo_clipboard`; " +
-    "5) Files/data/config: `turbo_locate`, `turbo_symbol`, `turbo_tree`, `turbo_search`, `turbo_read_files` (also fetches http(s) URLs), `turbo_edit`, `turbo_patch_data`, `turbo_checkpoint`, `turbo_config`; " +
-    "6) Multi-device: `relay_list_devices`, `relay_select_device`, `relay_ping_device`, `relay_set_device_policy`, `_device`. " +
+    "5) Files/data/config: `turbo_locate`, `turbo_symbol`, `turbo_tree`, `turbo_search`, `turbo_read_files` (returns 8-char hash & supports `since_hash` UNCHANGED/diff delta reads + http(s) URLs), `turbo_edit`, `turbo_patch_data`, `turbo_checkpoint`, `turbo_config`; " +
+    "6) Multi-device: `relay_list_devices`, `relay_select_device`, `relay_ping_device`, `relay_set_device_policy`, `relay_fleet_upgrade`, `_device`. " +
     "Resources `relay://devices`, `relay://status`, `relay://audit` are always available." + (extraHint ? ` ${extraHint}` : "")
   );
 }
@@ -1307,6 +1312,78 @@ export function createMcpHubCore(adapter) {
         audit({ status: 500, ok: false });
         return okJson(jsonRpcPayload(rpc.id, { ok: false, error: String(err?.message || err), elapsedMs: Date.now() - started }, true));
       }
+    }
+    if (name === "relay_fleet_upgrade") {
+      const wantTag = String(args.tag || "").trim().replace(/[^a-zA-Z0-9._-]/g, "");
+      const restart = args.restart !== false;
+      const filterRaw = Array.isArray(args.devices) ? args.devices.map((s) => String(s || "").trim().toLowerCase()).filter(Boolean) : [];
+      const allDevices = await adapter.listDevices({ refresh: true });
+      const targets = allDevices.filter((d) => {
+        if (!d.online) return false;
+        if (!filterRaw.length) return true;
+        return filterRaw.some((q) => String(d.id || "").toLowerCase() === q || String(d.name || "").toLowerCase() === q);
+      });
+      if (!targets.length) {
+        return okJson(jsonRpcPayload(rpc.id, { ok: false, error: "No matching online devices found for fleet upgrade" }, true));
+      }
+      const mcpSessionId = String(headers?.["mcp-session-id"] || "").trim();
+      const subHeaders = { "content-type": "application/json", accept: "application/json", ...(mcpSessionId ? { "mcp-session-id": mcpSessionId } : {}), ...(headers?.["mcp-protocol-version"] ? { "mcp-protocol-version": headers["mcp-protocol-version"] } : {}) };
+      const tagFlag = wantTag ? ` --tag ${wantTag}` : "";
+      const results = await Promise.all(targets.map(async (dev) => {
+        const t0 = Date.now();
+        const isWin = String(dev.platform || "").toLowerCase() === "win32";
+        const cmd = isWin
+          ? (restart
+            ? `pcc upgrade${tagFlag} && pcc --version && powershell -NoProfile -Command "Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 2; Get-Process pcc* -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Milliseconds 400; Start-Process pcc -ArgumentList up -WindowStyle Hidden'"`
+            : `pcc upgrade${tagFlag} && pcc --version`)
+          : (restart
+            ? `pcc upgrade${tagFlag} && pcc --version && (systemd-run --user --on-active=2s systemctl --user restart pcc.service 2>/dev/null || nohup sh -c 'sleep 2; pkill -TERM pcc 2>/dev/null; sleep 1; exec pcc up' >/dev/null 2>&1 &)`
+            : `pcc upgrade${tagFlag} && pcc --version`);
+        try {
+          const res = await handleMcp({
+            method: "POST", headers: subHeaders,
+            body: JSON.stringify({ jsonrpc: "2.0", id: `fleet-${crypto.randomUUID()}`, method: "tools/call", params: { name: "turbo_exec", arguments: { _device: dev.id, command: cmd, warm: false, yield_after_ms: 45000 } } }),
+            actor, signal, preloadedDevices: allDevices
+          });
+          let p = null;
+          try { p = JSON.parse(res.body || "{}"); } catch {}
+          const text = p?.result?.content?.[0]?.text || p?.error?.message || "";
+          const ok = (res.status || 500) < 400 && !p?.error && !p?.result?.isError && !text.includes("[EXIT 1") && !text.includes("Upgrade failed");
+          const verMatch = text.match(/\bpcc\s+(\d+\.\d+\.\d+[^\s]*)/);
+          return {
+            deviceId: dev.id,
+            name: dev.name,
+            platform: `${dev.platform}/${dev.arch || ""}`,
+            beforeVersion: dev.cliVersion || "",
+            afterVersion: verMatch ? verMatch[1] : "",
+            restartScheduled: ok && restart,
+            ok,
+            elapsedMs: Date.now() - t0,
+            output: text.slice(0, 1200)
+          };
+        } catch (err) {
+          return {
+            deviceId: dev.id,
+            name: dev.name,
+            platform: `${dev.platform}/${dev.arch || ""}`,
+            beforeVersion: dev.cliVersion || "",
+            ok: false,
+            elapsedMs: Date.now() - t0,
+            error: String(err?.message || err)
+          };
+        }
+      }));
+      const okCount = results.filter((r) => r.ok).length;
+      audit({ status: okCount === results.length ? 200 : 207, ok: okCount > 0 });
+      return okJson(jsonRpcPayload(rpc.id, {
+        ok: okCount === results.length,
+        upgraded: okCount,
+        total: results.length,
+        tag: wantTag || "latest",
+        restart,
+        elapsedMs: Date.now() - started,
+        results
+      }, okCount === 0));
     }
     return okJson(jsonRpcPayload(rpc.id, { error: "Unknown relay tool" }, true));
   }

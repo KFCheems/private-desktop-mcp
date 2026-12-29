@@ -1,9 +1,10 @@
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 pub const DEFAULT_RELAY: &str = "https://private-desktop-device-relay.ljx2043979076.workers.dev";
 pub const PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -133,6 +134,71 @@ pub fn arch_name() -> &'static str {
         "aarch64" => "arm64",
         other => other,
     }
+}
+
+/// Stable, privacy-preserving hardware fingerprint (SHA-256 prefix) for idempotent pairing dedup.
+pub fn machine_id() -> String {
+    static MID: OnceLock<String> = OnceLock::new();
+    MID.get_or_init(|| {
+        let mut raw = String::new();
+        #[cfg(target_os = "linux")]
+        {
+            for p in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
+                if let Ok(s) = fs::read_to_string(p) {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        raw = t.to_string();
+                        break;
+                    }
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(out) = std::process::Command::new("ioreg")
+                .args(["-rd1", "-c", "IOPlatformExpertDevice"])
+                .output()
+            {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    if line.contains("IOPlatformUUID") {
+                        if let Some(v) = line.split('"').nth(3) {
+                            raw = v.trim().to_string();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            if let Ok(out) = std::process::Command::new("reg")
+                .args([
+                    "query",
+                    r"HKLM\SOFTWARE\Microsoft\Cryptography",
+                    "/v",
+                    "MachineGuid",
+                ])
+                .output()
+            {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    if line.contains("MachineGuid") {
+                        if let Some(v) = line.split_whitespace().last() {
+                            raw = v.trim().to_string();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if raw.is_empty() {
+            raw = format!("{}:{}:{}:{}", hostname(), username(), platform_name(), arch_name());
+        }
+        let digest = format!("{:x}", Sha256::digest(raw.as_bytes()));
+        format!("m-{}", &digest[..16])
+    })
+    .clone()
 }
 
 pub struct HistoryStore {

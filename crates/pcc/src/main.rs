@@ -87,6 +87,7 @@ enum Commands {
 
 #[tokio::main]
 async fn main() {
+    upgrade::cleanup_old_binaries();
     let cli = Cli::parse();
     let cmd = cli.command.unwrap_or(Commands::Up);
     let device_name = cli.name.unwrap_or_else(hostname);
@@ -99,6 +100,7 @@ async fn main() {
                 "engine": "pcc-rust-v2",
                 "configPath": device_config_path().display().to_string(),
                 "paired": creds.is_some(),
+                "machineId": config::machine_id(),
                 "deviceId": creds.as_ref().map(|c| c.device_id.as_str()).unwrap_or(""),
                 "relay": creds.as_ref().and_then(|c| c.relay.as_deref()).unwrap_or(&cli.relay),
             });

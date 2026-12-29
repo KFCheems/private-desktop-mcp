@@ -5,12 +5,81 @@ use crate::policy::Policy;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use regex::Regex;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
+
+const MAX_READ_CACHE_ENTRIES: usize = 64;
+
+fn read_snapshot_cache() -> &'static Mutex<HashMap<(PathBuf, String), Vec<String>>> {
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), Vec<String>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn short_sha256(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))[..8].to_string()
+}
+
+fn cache_snapshot(path: &Path, hash: &str, lines: &[&str]) {
+    if lines.len() > 8000 {
+        return;
+    }
+    let Ok(mut map) = read_snapshot_cache().lock() else { return; };
+    if map.len() >= MAX_READ_CACHE_ENTRIES {
+        map.clear();
+    }
+    map.insert(
+        (path.to_path_buf(), hash.to_string()),
+        lines.iter().map(|s| s.trim_end_matches('\r').to_string()).collect(),
+    );
+}
+
+fn compute_compact_delta(old_lines: &[String], new_lines: &[&str]) -> Option<String> {
+    let mut prefix = 0usize;
+    let min_len = old_lines.len().min(new_lines.len());
+    while prefix < min_len && old_lines[prefix] == new_lines[prefix].trim_end_matches('\r') {
+        prefix += 1;
+    }
+    let mut old_end = old_lines.len();
+    let mut new_end = new_lines.len();
+    while old_end > prefix
+        && new_end > prefix
+        && old_lines[old_end - 1] == new_lines[new_end - 1].trim_end_matches('\r')
+    {
+        old_end -= 1;
+        new_end -= 1;
+    }
+    if prefix == old_end && prefix == new_end {
+        return Some(String::new());
+    }
+    let ctx_start = prefix.saturating_sub(2);
+    let ctx_end_new = (new_end + 2).min(new_lines.len());
+    let mut out = format!(
+        "@@ -{},{} +{},{} @@\n",
+        ctx_start + 1,
+        (old_end + 2).min(old_lines.len()).saturating_sub(ctx_start),
+        ctx_start + 1,
+        ctx_end_new.saturating_sub(ctx_start)
+    );
+    for i in ctx_start..prefix {
+        out.push_str(&format!("  {}: {}\n", i + 1, old_lines[i]));
+    }
+    for i in prefix..old_end {
+        out.push_str(&format!("- {}: {}\n", i + 1, old_lines[i]));
+    }
+    for i in prefix..new_end {
+        out.push_str(&format!("+ {}: {}\n", i + 1, new_lines[i].trim_end_matches('\r')));
+    }
+    for i in new_end..ctx_end_new {
+        out.push_str(&format!("  {}: {}\n", i + 1, new_lines[i].trim_end_matches('\r')));
+    }
+    Some(out)
+}
 
 const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", ".next", ".venv", "__pycache__"];
 
@@ -106,15 +175,21 @@ pub async fn turbo_read_files(args: &Value, cwd: &Path, policy: &Policy) -> Resu
     let mut used = 0usize;
 
     for item in items.iter().take(64) {
-        let (raw_path, start_line, end_line, tail_lines, sheet) = if let Some(s) = item.as_str() {
-            (s.to_string(), None, None, None, None)
+        let (raw_path, start_line, end_line, tail_lines, sheet, since_hash, want_delta) = if let Some(s) = item.as_str() {
+            (s.to_string(), None, None, None, None, None, true)
         } else if let Some(obj) = item.as_object() {
             let p = obj.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let sl = obj.get("start_line").and_then(|v| v.as_i64());
             let el = obj.get("end_line").and_then(|v| v.as_u64()).map(|n| n as usize);
             let tl = obj.get("tail_lines").and_then(|v| v.as_u64()).map(|n| n as usize);
             let sh = obj.get("sheet").and_then(|v| v.as_str()).map(|s| s.to_string());
-            (p, sl, el, tl, sh)
+            let hash_opt = obj
+                .get("since_hash")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            let delta_opt = obj.get("delta").and_then(|v| v.as_bool()).unwrap_or(true);
+            (p, sl, el, tl, sh, hash_opt, delta_opt)
         } else {
             continue;
         };
@@ -232,11 +307,49 @@ pub async fn turbo_read_files(args: &Value, cwd: &Path, policy: &Policy) -> Resu
             continue;
         }
 
-        // Standard UTF-8 read with optional line slice
+        // Standard UTF-8 read with Content-Hash Delta Read & optional line slice
         match fs::read_to_string(&resolved) {
             Ok(content) => {
+                let hash = short_sha256(content.as_bytes());
                 let lines: Vec<&str> = content.split('\n').collect();
                 let total = lines.len();
+
+                if let Some(ref prev_hash) = since_hash {
+                    if hash.starts_with(prev_hash) || prev_hash.starts_with(&hash) {
+                        text_parts.push(format!(
+                            "=== {} [UNCHANGED hash={}, {} lines] ===",
+                            resolved.display(),
+                            hash,
+                            total
+                        ));
+                        continue;
+                    }
+                    if want_delta {
+                        let cached_old = read_snapshot_cache()
+                            .lock()
+                            .ok()
+                            .and_then(|m| m.get(&(resolved.clone(), prev_hash.clone())).cloned());
+                        if let Some(old_lines) = cached_old {
+                            if let Some(diff) = compute_compact_delta(&old_lines, &lines) {
+                                cache_snapshot(&resolved, &hash, &lines);
+                                if diff.len() < (content.len() * 4 / 5).max(512) {
+                                    used += diff.len();
+                                    text_parts.push(format!(
+                                        "=== {} [DELTA {}→{}, {} lines] ===\n{}",
+                                        resolved.display(),
+                                        prev_hash,
+                                        hash,
+                                        total,
+                                        diff.trim_end_matches('\n')
+                                    ));
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                cache_snapshot(&resolved, &hash, &lines);
                 let s = start_line.unwrap_or(1).max(1) as usize;
                 let e = end_line.unwrap_or(total).min(total);
                 let mut body = String::new();
@@ -256,7 +369,15 @@ pub async fn turbo_read_files(args: &Value, cwd: &Path, policy: &Policy) -> Resu
                     }
                 }
                 used += body.len();
-                text_parts.push(format!("=== {} ({}-{}/{}) ===\n{}", resolved.display(), s, e, total, body.trim_end_matches('\n')));
+                text_parts.push(format!(
+                    "=== {} ({}-{}/{}, hash={}) ===\n{}",
+                    resolved.display(),
+                    s,
+                    e,
+                    total,
+                    hash,
+                    body.trim_end_matches('\n')
+                ));
             }
             Err(e) => text_parts.push(format!("=== {} [ERROR] ===\n{}", resolved.display(), e)),
         }
@@ -550,5 +671,56 @@ fn search_file(path: &Path, re: &Regex, hits: &mut Vec<String>, max_results: usi
         if re.is_match(line) {
             hits.push(format!("{}:{}: {}", path.display(), idx + 1, line.chars().take(240).collect::<String>()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn delta_read_returns_unchanged_and_compact_diff() {
+        let dir = std::env::temp_dir();
+        let file = dir.join(format!("pcc_delta_test_{}.txt", std::process::id()));
+        let policy = Policy::new(false, false, vec![], vec![]);
+
+        let initial = (1..=30).map(|i| format!("line {}", i)).collect::<Vec<_>>().join("\n");
+        fs::write(&file, &initial).unwrap();
+        let h1 = short_sha256(initial.as_bytes());
+
+        // 1. First read populates hash + cache
+        let v1 = turbo_read_files(&json!({ "paths": [file.to_string_lossy()] }), &dir, &policy)
+            .await
+            .unwrap();
+        let t1 = v1["content"][0]["text"].as_str().unwrap();
+        assert!(t1.contains(&format!("hash={}", h1)));
+
+        // 2. Re-read with same since_hash returns UNCHANGED
+        let v2 = turbo_read_files(
+            &json!({ "paths": [{ "path": file.to_string_lossy(), "since_hash": h1 }] }),
+            &dir,
+            &policy,
+        )
+        .await
+        .unwrap();
+        let t2 = v2["content"][0]["text"].as_str().unwrap();
+        assert!(t2.contains("[UNCHANGED"));
+
+        // 3. Mutate one line and re-read with old since_hash -> returns compact DELTA
+        let updated = initial.replace("line 15", "line 15 MODIFIED");
+        fs::write(&file, &updated).unwrap();
+        let v3 = turbo_read_files(
+            &json!({ "paths": [{ "path": file.to_string_lossy(), "since_hash": h1 }] }),
+            &dir,
+            &policy,
+        )
+        .await
+        .unwrap();
+        let t3 = v3["content"][0]["text"].as_str().unwrap();
+        assert!(t3.contains("[DELTA"));
+        assert!(t3.contains("- 15: line 15"));
+        assert!(t3.contains("+ 15: line 15 MODIFIED"));
+
+        let _ = fs::remove_file(&file);
     }
 }

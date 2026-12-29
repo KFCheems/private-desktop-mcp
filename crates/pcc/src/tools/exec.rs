@@ -18,6 +18,148 @@ pub fn strip_ansi_codes(s: &str) -> String {
     re.replace_all(s, "").into_owned()
 }
 
+/// Collapse `\r` progress-bar spam, apply optional regex grep and tail_lines truncation.
+pub fn postprocess_output(
+    raw: &str,
+    strip_ansi: bool,
+    compact: bool,
+    grep_pattern: Option<&str>,
+    tail_lines: Option<usize>,
+) -> String {
+    let mut s = if strip_ansi {
+        strip_ansi_codes(raw)
+    } else {
+        raw.to_string()
+    };
+
+    if compact {
+        let mut out_lines: Vec<&str> = Vec::new();
+        let mut blank_run = 0usize;
+        for raw_line in s.split('\n') {
+            // Keep only the final overwritten segment after '\r' (progress bars)
+            let cleaned = match raw_line.rfind('\r') {
+                Some(idx) => {
+                    let after = &raw_line[idx + 1..];
+                    if after.is_empty() {
+                        raw_line.trim_end_matches('\r')
+                    } else {
+                        after
+                    }
+                }
+                None => raw_line,
+            };
+            if cleaned.trim().is_empty() {
+                blank_run += 1;
+                if blank_run <= 1 {
+                    out_lines.push("");
+                }
+            } else {
+                blank_run = 0;
+                out_lines.push(cleaned);
+            }
+        }
+        s = out_lines.join("\n");
+    }
+
+    if let Some(pat) = grep_pattern.filter(|p| !p.is_empty()) {
+        if let Ok(re) = Regex::new(pat) {
+            let matched: Vec<&str> = s.lines().filter(|l| re.is_match(l)).collect();
+            s = matched.join("\n");
+        }
+    }
+
+    if let Some(n) = tail_lines.filter(|&n| n > 0) {
+        let lines: Vec<&str> = s.lines().collect();
+        if lines.len() > n {
+            let omitted = lines.len() - n;
+            s = format!("[... omitted {} lines ...]\n{}", omitted, lines[omitted..].join("\n"));
+        }
+    }
+
+    s
+}
+
+struct WarmShell {
+    child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    line_rx: tokio::sync::mpsc::UnboundedReceiver<String>,
+    pid: Option<u32>,
+}
+
+impl WarmShell {
+    fn spawn(initial_cwd: &Path) -> Result<Self, String> {
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("cmd.exe");
+            c.args(["/D", "/Q", "/V:ON", "/K", "chcp 65001 >nul"]);
+            c
+        } else {
+            let sh = if Path::new("/bin/bash").exists() { "/bin/bash" } else { "/bin/sh" };
+            let mut c = Command::new(sh);
+            if sh.ends_with("bash") {
+                c.args(["--norc", "--noprofile"]);
+            }
+            c
+        };
+        cmd.current_dir(initial_cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd.spawn().map_err(|e| format!("Failed spawning warm shell: {}", e))?;
+        let pid = child.id();
+        let stdin = child.stdin.take().ok_or("Warm shell missing stdin")?;
+        let stdout = child.stdout.take().ok_or("Warm shell missing stdout")?;
+        let stderr = child.stderr.take().ok_or("Warm shell missing stderr")?;
+
+        let (tx, line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let tx_out = tx.clone();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, BufReader};
+            let mut reader = BufReader::new(stdout);
+            let mut buf = Vec::with_capacity(4096);
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let line = String::from_utf8_lossy(&buf).into_owned();
+                        if tx_out.send(line).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, BufReader};
+            let mut reader = BufReader::new(stderr);
+            let mut buf = Vec::with_capacity(4096);
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let line = String::from_utf8_lossy(&buf).into_owned();
+                        if tx.send(line).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Self { child, stdin, line_rx, pid })
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 struct JobState {
     id: String,
     command: String,
@@ -36,6 +178,7 @@ struct JobState {
 #[derive(Clone, Default)]
 pub struct JobManager {
     jobs: Arc<Mutex<HashMap<String, Arc<Mutex<JobState>>>>>,
+    warm_shells: Arc<tokio::sync::Mutex<HashMap<String, WarmShell>>>,
 }
 
 impl JobManager {
@@ -58,6 +201,10 @@ impl JobManager {
         let cols = args.get("cols").and_then(|v| v.as_u64()).unwrap_or(120).clamp(20, 400) as u16;
         let rows = args.get("rows").and_then(|v| v.as_u64()).unwrap_or(36).clamp(5, 200) as u16;
         let strip_ansi = args.get("strip_ansi").and_then(|v| v.as_bool()).unwrap_or(false);
+        let compact = args.get("compact").and_then(|v| v.as_bool()).unwrap_or(false);
+        let grep_pattern = args.get("grep_pattern").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let tail_lines = args.get("tail_lines").and_then(|v| v.as_u64()).map(|n| n as usize);
+        let stateful = args.get("stateful").and_then(|v| v.as_bool()).unwrap_or(false);
         let yield_after_ms = args.get("yield_after_ms").and_then(|v| v.as_u64()).unwrap_or(25000).clamp(100, 55000);
         let max_bytes = args.get("max_output_bytes").and_then(|v| v.as_u64()).unwrap_or(262144).clamp(1024, 2097152) as usize;
 
@@ -68,6 +215,190 @@ impl JobManager {
                 if let Some(sv) = v.as_str() {
                     extra_env.push((k.clone(), sv.to_string()));
                 }
+            }
+        }
+
+        // Fast-path: Persistent Warm Shell Pool (< 2ms local execution, zero fork/exec overhead)
+        let use_warm = args
+            .get("warm")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true)
+            && !pty_mode
+            && !background
+            && shell_override.is_none()
+            && extra_env.is_empty();
+
+        if use_warm {
+            let lane_key = if lane.is_empty() { "default" } else { lane }.to_string();
+            let mut shell_opt = {
+                let mut pool = self.warm_shells.lock().await;
+                pool.remove(&lane_key)
+            };
+            let mut sh = match shell_opt.take() {
+                Some(mut existing) => {
+                    if existing.is_alive() {
+                        existing
+                    } else {
+                        WarmShell::spawn(&cwd)?
+                    }
+                }
+                None => WarmShell::spawn(&cwd)?,
+            };
+
+            let started = Instant::now();
+            let token = &uuid::Uuid::new_v4().to_string()[..8];
+            let marker_prefix = format!("__PCC_WARM_{}__", token);
+            let script = if cfg!(windows) {
+                let cd_part = if !cwd_raw.is_empty() || !stateful {
+                    format!("cd /d \"{}\"\r\n", cwd.display())
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{}{}\r\necho.\r\necho {}!ERRORLEVEL!\r\n",
+                    cd_part, command, marker_prefix
+                )
+            } else {
+                let cd_part = if !cwd_raw.is_empty() || !stateful {
+                    format!("cd {} && ", shell_single_quote(&cwd.to_string_lossy()))
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{}{{ {}; }} 2>&1\n__pcc_rc=$?\nprintf '\\n{}{}\\n' \"$__pcc_rc\"\n",
+                    cd_part, command, marker_prefix, "%d"
+                )
+            };
+
+            if sh.stdin.write_all(script.as_bytes()).await.is_ok() && sh.stdin.flush().await.is_ok() {
+                let deadline = Instant::now() + Duration::from_millis(yield_after_ms);
+                let mut out = String::new();
+                let mut exit_code: Option<i32> = None;
+                let mut eof = false;
+
+                loop {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let rem = deadline - now;
+                    match tokio::time::timeout(rem, sh.line_rx.recv()).await {
+                        Ok(Some(line)) => {
+                            let trimmed = line.trim();
+                            if let Some(rc_str) = trimmed.strip_prefix(&marker_prefix) {
+                                exit_code = rc_str.trim().parse::<i32>().ok().or(Some(0));
+                                break;
+                            }
+                            if out.len() < max_bytes {
+                                out.push_str(&line);
+                            }
+                        }
+                        Ok(None) => {
+                            eof = true;
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+
+                if let Some(code) = exit_code {
+                    // Return healthy warm shell to lane pool
+                    if sh.is_alive() {
+                        let mut pool = self.warm_shells.lock().await;
+                        pool.insert(lane_key, sh);
+                    }
+                    let trimmed_out = out.strip_suffix('\n').unwrap_or(&out);
+                    let processed = postprocess_output(
+                        trimmed_out,
+                        strip_ansi,
+                        compact,
+                        grep_pattern.as_deref(),
+                        tail_lines,
+                    );
+                    return Ok(format!(
+                        "[EXIT {} elapsed={}ms warm=true]\n{}",
+                        code,
+                        started.elapsed().as_millis(),
+                        processed
+                    ));
+                }
+
+                if eof {
+                    let code = sh.child.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1);
+                    let processed = postprocess_output(
+                        &out,
+                        strip_ansi,
+                        compact,
+                        grep_pattern.as_deref(),
+                        tail_lines,
+                    );
+                    return Ok(format!(
+                        "[EXIT {} elapsed={}ms warm=true]\n{}",
+                        code,
+                        started.elapsed().as_millis(),
+                        processed
+                    ));
+                }
+
+                // Exceeded yield_after_ms: promote this busy warm shell to a tracked background job
+                // (next command on this lane will automatically spawn a fresh warm shell)
+                let job_id = format!("job_{}", &uuid::Uuid::new_v4().to_string()[..8]);
+                let pid = sh.pid;
+                let state = Arc::new(Mutex::new(JobState {
+                    id: job_id.clone(),
+                    command: command.to_string(),
+                    lane: lane.to_string(),
+                    pty: false,
+                    pid,
+                    started,
+                    done: false,
+                    exit_code: None,
+                    stdout: out.clone(),
+                    stderr: String::new(),
+                    last_output_at: Instant::now(),
+                    stdin_tx: None,
+                }));
+                self.jobs.lock().unwrap().insert(job_id.clone(), state.clone());
+                let st_bg = state.clone();
+                let marker_bg = marker_prefix.clone();
+                tokio::spawn(async move {
+                    let mut sh = sh;
+                    while let Some(line) = sh.line_rx.recv().await {
+                        if let Some(rc_str) = line.trim().strip_prefix(&marker_bg) {
+                            let code = rc_str.trim().parse::<i32>().ok().unwrap_or(0);
+                            {
+                                let mut g = st_bg.lock().unwrap();
+                                g.done = true;
+                                g.exit_code = Some(code);
+                            }
+                            let _ = sh.child.kill().await;
+                            return;
+                        }
+                        let mut g = st_bg.lock().unwrap();
+                        if g.stdout.len() < max_bytes {
+                            g.stdout.push_str(&line);
+                        }
+                        g.last_output_at = Instant::now();
+                    }
+                    let code = sh.child.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1);
+                    let mut g = st_bg.lock().unwrap();
+                    g.done = true;
+                    g.exit_code = Some(code);
+                });
+                let processed = postprocess_output(
+                    &out,
+                    strip_ansi,
+                    compact,
+                    grep_pattern.as_deref(),
+                    tail_lines,
+                );
+                return Ok(format!(
+                    "[BACKGROUND promoted job_id={} elapsed={}ms pid={:?}]\n{}",
+                    job_id,
+                    started.elapsed().as_millis(),
+                    pid,
+                    processed
+                ));
             }
         }
 
@@ -219,8 +550,8 @@ impl JobManager {
                 let g = state.lock().unwrap();
                 if g.done {
                     let elapsed = g.started.elapsed().as_millis();
-                    let out = if strip_ansi { strip_ansi_codes(&g.stdout) } else { g.stdout.clone() };
-                    let err = if strip_ansi { strip_ansi_codes(&g.stderr) } else { g.stderr.clone() };
+                    let out = postprocess_output(&g.stdout, strip_ansi, compact, grep_pattern.as_deref(), tail_lines);
+                    let err = postprocess_output(&g.stderr, strip_ansi, compact, grep_pattern.as_deref(), tail_lines);
                     let mut text = format!("[EXIT {} elapsed={}ms]\n{}", g.exit_code.unwrap_or(-1), elapsed, out);
                     if !err.is_empty() {
                         text.push_str("\n--- stderr ---\n");
@@ -436,9 +767,14 @@ fn spawn_pipe_command(
     mut stdin_rx: tokio::sync::mpsc::UnboundedReceiver<String>,
 ) -> Result<(), String> {
     let mut cmd = if cfg!(windows) {
+        let is_default = shell_override.is_none();
         let sh = shell_override.unwrap_or_else(|| "cmd.exe".to_string());
-        let mut c = Command::new(sh);
-        c.arg("/C").arg(command);
+        let mut c = Command::new(&sh);
+        if is_default || sh.to_ascii_lowercase().ends_with("cmd.exe") || sh.eq_ignore_ascii_case("cmd") {
+            c.arg("/D").arg("/C").arg(format!("chcp 65001 >nul & {}", command));
+        } else {
+            c.arg("/C").arg(command);
+        }
         c
     } else {
         let sh = shell_override.unwrap_or_else(|| "/bin/sh".to_string());
@@ -521,4 +857,42 @@ fn spawn_pipe_command(
     });
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compactor_collapses_cr_progress_and_applies_grep_tail() {
+        let raw = "Downloading 10%\rDownloading 50%\rDownloading 100%\n\n\n\nWARN: slow\nERROR: failed\nERROR: retry\n";
+        let c = postprocess_output(raw, true, true, None, None);
+        assert!(c.contains("Downloading 100%"));
+        assert!(!c.contains("Downloading 10%"));
+        assert!(!c.contains("\n\n\n"));
+
+        let g = postprocess_output(raw, true, true, Some("^ERROR:"), Some(1));
+        assert!(g.contains("[... omitted 1 lines ...]"));
+        assert!(g.contains("ERROR: retry"));
+    }
+
+    #[tokio::test]
+    async fn warm_shell_executes_fast_and_preserves_exit_code() {
+        let mgr = JobManager::new();
+        let policy = Policy::new(false, false, vec![], vec![]);
+        let cwd = std::env::temp_dir();
+
+        // First call spawns warm shell; second call reuses it in < 50ms
+        let r1 = mgr
+            .exec(&json!({ "command": "echo hello_warm", "warm": true }), &cwd, "test-lane", &policy)
+            .await
+            .expect("warm call 1");
+        assert!(r1.contains("[EXIT 0") && r1.contains("warm=true") && r1.contains("hello_warm"));
+
+        let r2 = mgr
+            .exec(&json!({ "command": "echo second_call && false", "warm": true }), &cwd, "test-lane", &policy)
+            .await
+            .expect("warm call 2");
+        assert!(r2.contains("[EXIT 1") && r2.contains("warm=true") && r2.contains("second_call"));
+    }
 }

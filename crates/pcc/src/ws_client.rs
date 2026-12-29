@@ -36,9 +36,10 @@ pub async fn pair_device(relay_url: &str, device_name: &str) -> Result<DeviceCre
         .build()
         .map_err(|e| e.to_string())?;
     let start_url = format!("{}/relay/pair/start", relay_url.trim_end_matches('/'));
+    let mid = crate::config::machine_id();
     let resp = client
         .post(&start_url)
-        .json(&json!({ "name": device_name }))
+        .json(&json!({ "name": device_name, "machineId": mid }))
         .send()
         .await
         .map_err(|e| format!("Pairing request failed: {}", e))?;
@@ -127,6 +128,7 @@ pub async fn run_relay_loop(
             .header("X-Device-Arch", arch_name())
             .header("X-Device-Node", format!("rust-{}", PKG_VERSION))
             .header("X-Device-Version", PKG_VERSION)
+            .header("X-Device-Machine-ID", crate::config::machine_id())
             .header("X-Device-Mode", if cfg.readonly { "READONLY" } else { "FULL" })
             .body(())
             .map_err(|e| e.to_string())?;

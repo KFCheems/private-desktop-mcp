@@ -5,6 +5,24 @@ use std::time::Duration;
 
 const REPO: &str = "KFCheems/private-desktop-mcp";
 
+pub fn cleanup_old_binaries() {
+    let Ok(current_exe) = std::env::current_exe() else { return; };
+    let Some(parent) = current_exe.parent() else { return; };
+    let Ok(rd) = fs::read_dir(parent) else { return; };
+    let current_name = current_exe.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == current_name {
+            continue;
+        }
+        let is_stale_old = (name.starts_with("pcc") && name.ends_with(".old"))
+            || (name.starts_with(".pcc-upgrade-") && name.ends_with(".tmp"));
+        if is_stale_old {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 pub fn expected_asset_name() -> Result<String, String> {
     let os = platform_name();
     let arch = arch_name();
@@ -105,12 +123,19 @@ pub async fn run_upgrade(target_tag: Option<&str>) -> Result<(), String> {
 
     #[cfg(windows)]
     {
-        let backup = current_exe.with_extension("exe.old");
+        let stem = current_exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("pcc.exe");
+        let backup = parent.join(format!("{}.{}.old", stem, std::process::id()));
         let _ = fs::remove_file(&backup);
         fs::rename(&current_exe, &backup)
             .map_err(|e| format!("Failed moving running exe: {}", e))?;
-        fs::rename(&tmp_path, &current_exe)
-            .map_err(|e| format!("Failed installing new exe: {}", e))?;
+        if let Err(e) = fs::rename(&tmp_path, &current_exe) {
+            let _ = fs::rename(&backup, &current_exe);
+            return Err(format!("Failed installing new exe: {}", e));
+        }
+        cleanup_old_binaries();
     }
 
     eprintln!("✅ Upgraded pcc → {} at {}", tag, current_exe.display());

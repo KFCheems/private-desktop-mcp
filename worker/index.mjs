@@ -320,6 +320,7 @@ export class DeviceHub {
 
   async pairStart(req) {
     const d = await readBody(req), name = sanitizeLabel(d.name, "Desktop", 40);
+    const machineId = sanitizeShort(d.machineId || "", 40).replace(/[^a-zA-Z0-9._-]/g, "");
     const key = "rate:" + (req.headers.get("cf-connecting-ip") || "unknown");
     let limit = (await this.ctx.storage.get(key)) || { n: 0, until: 0 };
     if (Date.now() > limit.until) limit = { n: 0, until: Date.now() + 300000 };
@@ -329,7 +330,7 @@ export class DeviceHub {
     for (const [k, item] of pending) if (item.expires < Date.now()) { await this.ctx.storage.delete(k); pending.delete(k); }
     if (pending.size > 20) return json({ error: "Too many pending devices" }, 429);
     const id = crypto.randomUUID(), proof = hex(32), code = hex(5).toUpperCase();
-    await this.ctx.storage.put("pending:" + id, { id, proof, code, name, expires: Date.now() + 3600000, approved: false }, { expirationTtl: 4200 });
+    await this.ctx.storage.put("pending:" + id, { id, proof, code, name, machineId, expires: Date.now() + 3600000, approved: false }, { expirationTtl: 4200 });
     return json({ pairId: id, proof, code, approvalUrl: `${this.approvalBaseUrl(req)}/admin/devices`, expiresIn: 3600 });
   }
 
@@ -365,7 +366,8 @@ export class DeviceHub {
       connectedAt: new Date().toISOString()
     };
     const nodeVersion = sanitizeShort(req.headers.get("x-device-node") || device.nodeVersion || "", 24);
-    await this.ctx.storage.put("device:" + device.id, { ...device, platform: meta.platform, arch: meta.arch, nodeVersion, cliVersion: meta.cliVersion, clientMode: meta.clientMode, lastSeen: meta.connectedAt });
+    const machineId = sanitizeShort(req.headers.get("x-device-machine-id") || device.machineId || "", 40).replace(/[^a-zA-Z0-9._-]/g, "");
+    await this.ctx.storage.put("device:" + device.id, { ...device, ...(machineId ? { machineId } : {}), platform: meta.platform, arch: meta.arch, nodeVersion, cliVersion: meta.cliVersion, clientMode: meta.clientMode, lastSeen: meta.connectedAt });
     // Only replace an existing socket for the SAME (deviceId, sessionId); distinct sessions on the same machine coexist!
     for (const w of this.ctx.getWebSockets()) {
       const a = w.deserializeAttachment?.();
@@ -410,8 +412,21 @@ export class DeviceHub {
     if (pathname === "/admin/approve") {
       const key = "pending:" + id, p = await this.ctx.storage.get(key);
       if (!p || p.expires < Date.now() || p.approved) return new Response("Expired", { status: 400 });
+      // Idempotent machine-id / orphan dedup: remove stale offline records for the same physical machine
+      const onlineIds = new Set([...this.ctx.getWebSockets()].filter((w) => w.readyState === WebSocket.OPEN).map((w) => w.deserializeAttachment?.()?.deviceId).filter(Boolean));
+      const existingDevices = await this.ctx.storage.list({ prefix: "device:" });
+      for (const [dk, dv] of existingDevices) {
+        if (!dv || onlineIds.has(dv.id)) continue;
+        const sameMachine = Boolean(p.machineId && dv.machineId && dv.machineId === p.machineId);
+        const orphanSameName = dv.name === p.name && (!dv.platform || dv.platform === "unknown");
+        if (sameMachine || orphanSameName) {
+          await Promise.all([this.ctx.storage.delete(dk), this.ctx.storage.delete("manifest:" + dv.id)]);
+          this.toolManifests.delete(dv.id);
+          this.deviceContexts.delete(dv.id);
+        }
+      }
       const deviceId = crypto.randomUUID(), token = hex(32);
-      await this.ctx.storage.put("device:" + deviceId, { id: deviceId, name: p.name, hash: await sha256Hex(token), approvedAt: new Date().toISOString(), readOnly: false });
+      await this.ctx.storage.put("device:" + deviceId, { id: deviceId, name: p.name, ...(p.machineId ? { machineId: p.machineId } : {}), hash: await sha256Hex(token), approvedAt: new Date().toISOString(), readOnly: false });
       await this.ctx.storage.put(key, { ...p, approved: true, deviceId, token, expires: Date.now() + 600000 }, { expirationTtl: 600 });
       return redirect();
     }

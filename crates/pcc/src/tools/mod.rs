@@ -79,11 +79,11 @@ impl ToolEngine {
                     "sizes": { "type": "boolean" }
                 }
             }), &ro),
-            tool_def("turbo_read_files", "Zero-hop parallel multi-file & HTTP(S) URL reader with line slicing, O(1) negative-offset tail reading, inline images, and native zero-dep Office/PDF extraction.", json!({
+            tool_def("turbo_read_files", "Zero-hop parallel multi-file & HTTP(S) URL reader with Content-Hash Delta Read (since_hash -> UNCHANGED or unified diff), line slicing, O(1) negative-offset tail reading, inline images, and native zero-dep Office/PDF extraction.", json!({
                 "type": "object",
                 "required": ["paths"],
                 "properties": {
-                    "paths": { "type": "array", "description": "Local file paths, slice objects, or http(s):// URLs" },
+                    "paths": { "type": "array", "description": "Local file paths, slice/delta objects ({path, start_line, end_line, tail_lines, since_hash, delta, sheet}), or http(s):// URLs" },
                     "line_numbers": { "type": "boolean" },
                     "max_total_bytes": { "type": "integer" }
                 }
@@ -172,12 +172,17 @@ impl ToolEngine {
                     "max_results": { "type": "integer" }
                 }
             }), &ro),
-            tool_def("turbo_exec", "Direct shell or real interactive POSIX PTY / Windows ConPTY execution with smart auto-async promotion.", json!({
+            tool_def("turbo_exec", "Persistent warm-shell (< 2ms) or real interactive POSIX PTY / Windows ConPTY execution with UTF-8 Windows mode, smart output compactor, and auto-async promotion.", json!({
                 "type": "object",
                 "required": ["command"],
                 "properties": {
                     "command": { "type": "string" },
                     "cwd": { "type": "string" },
+                    "warm": { "type": "boolean", "description": "Use persistent warm shell pool for < 2ms execution (default true for non-PTY/non-background commands)" },
+                    "stateful": { "type": "boolean", "description": "Preserve working directory & shell variables across warm calls on this lane (default false)" },
+                    "compact": { "type": "boolean", "description": "Collapse progress-bar carriage returns and repeated blank lines" },
+                    "grep_pattern": { "type": "string", "description": "Optional regex filter applied to command output lines" },
+                    "tail_lines": { "type": "integer", "description": "Optional keep only last N lines of output" },
                     "pty": { "type": "boolean" },
                     "cols": { "type": "integer" },
                     "rows": { "type": "integer" },
