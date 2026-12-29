@@ -90,7 +90,7 @@ impl WarmShell {
     fn spawn(initial_cwd: &Path) -> Result<Self, String> {
         let mut cmd = if cfg!(windows) {
             let mut c = Command::new("cmd.exe");
-            c.args(["/D", "/Q", "/V:ON", "/K", "@echo off & chcp 65001 >nul 2>&1 & prompt"]);
+            c.args(["/D", "/Q", "/V:ON"]);
             c
         } else {
             let sh = if Path::new("/bin/bash").exists() { "/bin/bash" } else { "/bin/sh" };
@@ -255,7 +255,7 @@ impl JobManager {
                     String::new()
                 };
                 format!(
-                    "{}{}\r\necho.\r\necho {}!ERRORLEVEL!\r\n",
+                    "@echo off\r\nchcp 65001 >nul 2>&1\r\n{}{}\r\nset __pcc_rc=!ERRORLEVEL!\r\necho.\r\necho {}!__pcc_rc!\r\n",
                     cd_part, command, marker_prefix
                 )
             } else {
@@ -286,9 +286,11 @@ impl JobManager {
                         Ok(Some(line)) => {
                             let trimmed = line.trim();
                             if let Some(pos) = trimmed.find(&marker_prefix) {
-                                let rc_str = &trimmed[pos + marker_prefix.len()..];
-                                exit_code = rc_str.trim().parse::<i32>().ok().or(Some(0));
-                                break;
+                                let rc_str = trimmed[pos + marker_prefix.len()..].trim();
+                                if let Ok(code) = rc_str.parse::<i32>() {
+                                    exit_code = Some(code);
+                                    break;
+                                }
                             }
                             if out.len() < max_bytes {
                                 out.push_str(&line);
@@ -367,15 +369,16 @@ impl JobManager {
                     while let Some(line) = sh.line_rx.recv().await {
                         let trimmed = line.trim();
                         if let Some(pos) = trimmed.find(&marker_bg) {
-                            let rc_str = &trimmed[pos + marker_bg.len()..];
-                            let code = rc_str.trim().parse::<i32>().ok().unwrap_or(0);
-                            {
-                                let mut g = st_bg.lock().unwrap();
-                                g.done = true;
-                                g.exit_code = Some(code);
+                            let rc_str = trimmed[pos + marker_bg.len()..].trim();
+                            if let Ok(code) = rc_str.parse::<i32>() {
+                                {
+                                    let mut g = st_bg.lock().unwrap();
+                                    g.done = true;
+                                    g.exit_code = Some(code);
+                                }
+                                let _ = sh.child.kill().await;
+                                return;
                             }
-                            let _ = sh.child.kill().await;
-                            return;
                         }
                         let mut g = st_bg.lock().unwrap();
                         if g.stdout.len() < max_bytes {
@@ -890,7 +893,11 @@ mod tests {
             .exec(&json!({ "command": "echo hello_warm", "warm": true }), &cwd, "test-lane", &policy)
             .await
             .expect("warm call 1");
-        assert!(r1.contains("[EXIT 0") && r1.contains("warm=true") && r1.contains("hello_warm"));
+        assert!(
+            r1.contains("[EXIT 0") && r1.contains("warm=true") && r1.contains("hello_warm"),
+            "unexpected r1: {}",
+            r1
+        );
 
         let fail_cmd = if cfg!(windows) {
             "echo second_call && cmd /c exit 1"
@@ -901,6 +908,10 @@ mod tests {
             .exec(&json!({ "command": fail_cmd, "warm": true }), &cwd, "test-lane", &policy)
             .await
             .expect("warm call 2");
-        assert!(r2.contains("[EXIT 1") && r2.contains("warm=true") && r2.contains("second_call"));
+        assert!(
+            r2.contains("[EXIT 1") && r2.contains("warm=true") && r2.contains("second_call"),
+            "unexpected r2: {}",
+            r2
+        );
     }
 }
