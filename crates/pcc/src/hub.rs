@@ -75,6 +75,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<HubState>) -> Result<(), 
     // WebSocket upgrade on /relay/ws
     if clean_path == "/relay/ws" && head_str.to_ascii_lowercase().contains("upgrade: websocket") {
         let mut device_id = format!("node-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+        let mut device_name = String::new();
         let mut platform = "unknown".to_string();
         let mut arch = String::new();
         let mut version = String::new();
@@ -84,6 +85,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<HubState>) -> Result<(), 
                 let vl = v.trim().to_string();
                 match kl.as_str() {
                     "x-device-id" if !vl.is_empty() => device_id = vl,
+                    "x-device-name" if !vl.is_empty() => device_name = vl,
                     "x-device-platform" => platform = vl,
                     "x-device-arch" => arch = vl,
                     "x-device-version" => version = vl,
@@ -91,10 +93,13 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<HubState>) -> Result<(), 
                 }
             }
         }
+        if device_name.is_empty() {
+            device_name = device_id.clone();
+        }
         let ws = tokio_tungstenite::accept_async(stream)
             .await
             .map_err(|e| format!("WS accept error: {}", e))?;
-        return handle_node_ws(ws, state, device_id, platform, arch, version).await;
+        return handle_node_ws(ws, state, device_id, device_name, platform, arch, version).await;
     }
 
     // Standard HTTP/1.1 request parsing
@@ -162,6 +167,10 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<HubState>) -> Result<(), 
         let rpc: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({}));
         let rpc_id = rpc.get("id").cloned().unwrap_or(Value::Null);
         let rpc_method = rpc.get("method").and_then(|v| v.as_str()).unwrap_or("");
+
+        if rpc_method.starts_with("notifications/") && rpc_id.is_null() {
+            return write_http(&mut stream, 202, "application/json", "").await;
+        }
 
         if rpc_method == "tools/call"
             && rpc.get("params").and_then(|p| p.get("name")).and_then(|n| n.as_str()) == Some("relay_list_devices")
@@ -259,6 +268,7 @@ async fn handle_node_ws(
     ws: tokio_tungstenite::WebSocketStream<TcpStream>,
     state: Arc<HubState>,
     device_id: String,
+    device_name: String,
     platform: String,
     arch: String,
     version: String,
@@ -269,7 +279,7 @@ async fn handle_node_ws(
         device_id.clone(),
         ConnectedNode {
             device_id: device_id.clone(),
-            name: device_id.clone(),
+            name: device_name,
             platform,
             arch,
             version,
@@ -338,6 +348,8 @@ async fn handle_node_ws(
 async fn write_http(stream: &mut TcpStream, status: u16, ct: &str, body: &str) -> Result<(), String> {
     let reason = match status {
         200 => "OK",
+        202 => "Accepted",
+        204 => "No Content",
         401 => "Unauthorized",
         404 => "Not Found",
         413 => "Payload Too Large",

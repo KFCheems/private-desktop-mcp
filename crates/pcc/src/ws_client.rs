@@ -108,13 +108,17 @@ pub async fn run_relay_loop(
 
     while !stop.load(Ordering::SeqCst) {
         attempt += 1;
-        let ws_url = format!(
-            "{}/relay/ws",
-            cfg.relay_url
-                .trim_end_matches('/')
-                .replacen("https://", "wss://", 1)
-                .replacen("http://", "ws://", 1)
-        );
+        let trimmed = cfg.relay_url.trim().trim_end_matches('/');
+        let ws_base = if trimmed.starts_with("https://") {
+            trimmed.replacen("https://", "wss://", 1)
+        } else if trimmed.starts_with("http://") {
+            trimmed.replacen("http://", "ws://", 1)
+        } else if trimmed.starts_with("ws://") || trimmed.starts_with("wss://") {
+            trimmed.to_string()
+        } else {
+            format!("ws://{}", trimmed)
+        };
+        let ws_url = format!("{}/relay/ws", ws_base);
         eprintln!("🌐 Connecting to relay (attempt #{})...", attempt);
 
         let req = Request::builder()
@@ -126,6 +130,7 @@ pub async fn run_relay_loop(
             .header("Sec-WebSocket-Key", tokio_tungstenite::tungstenite::handshake::client::generate_key())
             .header("Authorization", format!("Bearer {}", creds.token))
             .header("X-Device-ID", &creds.device_id)
+            .header("X-Device-Name", &cfg.device_name)
             .header("X-Session-ID", &cfg.session_id)
             .header("X-Device-Platform", platform_name())
             .header("X-Device-Arch", arch_name())
