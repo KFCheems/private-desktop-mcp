@@ -4,6 +4,8 @@ mod doc_reader;
 mod e2ee;
 mod fuzzy_diff;
 mod hub;
+mod hub_ops;
+mod hub_script;
 mod index;
 mod p2p;
 mod policy;
