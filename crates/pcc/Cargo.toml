@@ -1,6 +1,6 @@
 [package]
 name = "pcc"
-version = "2.3.0"
+version = "3.0.0"
 edition = "2021"
 description = "Pure-Rust single-binary Private Desktop MCP Turbo agent"
 license = "MIT"
@@ -30,6 +30,7 @@ aes-gcm = "0.10"
 rand = "0.8"
 notify = "7"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+rhai = { version = "1", default-features = false, features = ["std", "sync", "only_i64"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

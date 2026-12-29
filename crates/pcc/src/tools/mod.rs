@@ -1,9 +1,12 @@
+pub mod await_tool;
 pub mod checkpoint;
 pub mod exec;
 pub mod fs;
 pub mod git;
 pub mod gui;
 pub mod media;
+pub mod mem;
+pub mod script;
 pub mod sysinfo;
 pub mod system_extra;
 
@@ -79,11 +82,13 @@ impl ToolEngine {
                     "sizes": { "type": "boolean" }
                 }
             }), &ro),
-            tool_def("turbo_read_files", "Zero-hop parallel multi-file & HTTP(S) URL reader with Content-Hash Delta Read (since_hash -> UNCHANGED or unified diff), line slicing, O(1) negative-offset tail reading, inline images, and native zero-dep Office/PDF extraction.", json!({
+            tool_def("turbo_read_files", "Zero-hop parallel multi-file & HTTP(S) URL reader with Content-Hash Delta Read (since_hash -> UNCHANGED or unified diff), AST outline mode (mode='outline'), zero-copy @mem handle storage (store_as_handle=true), line slicing, O(1) tail reading, inline images, and native zero-dep Office/PDF extraction.", json!({
                 "type": "object",
                 "required": ["paths"],
                 "properties": {
-                    "paths": { "type": "array", "description": "Local file paths, slice/delta objects ({path, start_line, end_line, tail_lines, since_hash, delta, sheet}), or http(s):// URLs" },
+                    "paths": { "type": "array", "description": "Local file paths, slice/delta/outline objects ({path, start_line, end_line, tail_lines, since_hash, delta, mode, outline, store_as_handle, sheet}), or http(s):// URLs" },
+                    "mode": { "type": "string", "enum": ["full", "outline"], "description": "'outline' returns only structural signatures + line numbers (10-20x fewer tokens)" },
+                    "store_as_handle": { "type": "boolean", "description": "Store full text in node RAM as @mem:<id> and return concise 16-line summary" },
                     "line_numbers": { "type": "boolean" },
                     "max_total_bytes": { "type": "integer" }
                 }
@@ -193,6 +198,7 @@ impl ToolEngine {
                     "strip_ansi": { "type": "boolean" },
                     "background": { "type": "boolean" },
                     "yield_after_ms": { "type": "integer" },
+                    "store_as_handle": { "type": "boolean", "description": "Store full command output in node RAM as @mem:<id> and return 16-line summary" },
                     "env": { "type": "object" }
                 }
             }), &open_wr),
@@ -319,6 +325,56 @@ impl ToolEngine {
                     "rollback_on_error": { "type": "boolean", "description": "Auto-enable checkpoint and atomically restore all files if any step fails" }
                 }
             }), &wr),
+            tool_def("turbo_script", "Run a local sandboxed Rhai micro-script on the node at 0ms RTT (supports loops, if/else, exec/exec_in, read/write/edit/exists/grep, mem_put/mem_get/mem_grep, log) to collapse 10+ cloud round-trips into ONE call.", json!({
+                "type": "object",
+                "required": ["code"],
+                "properties": {
+                    "code": { "type": "string", "description": "Rhai script source code" },
+                    "cwd": { "type": "string" },
+                    "max_ops": { "type": "integer", "description": "Safety operation cap (default 100000, max 500000)" }
+                }
+            }), &open_wr),
+            tool_def("turbo_mem", "Node-side zero-copy RAM handle pool (@mem:<id>, 32 MiB LRU) for inspecting, grepping, and slicing large logs/files/outputs without flooding LLM context.", json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "put", "summary", "slice", "grep", "delete", "clear"] },
+                    "handle": { "type": "string", "description": "Memory handle ID (e.g. '@mem:a1b2c3d4')" },
+                    "text": { "type": "string" },
+                    "label": { "type": "string" },
+                    "start_line": { "type": "integer" },
+                    "end_line": { "type": "integer" },
+                    "pattern": { "type": "string" },
+                    "max_matches": { "type": "integer" }
+                }
+            }), &wr),
+            tool_def("turbo_await", "Zero-polling local event waiter: blocks on the node until a TCP port opens, a file/regex appears, a background job matches/exits, or a shell check succeeds — waking the LLM only once.", json!({
+                "type": "object",
+                "required": ["kind"],
+                "properties": {
+                    "kind": { "type": "string", "enum": ["port", "file", "job", "exec_until"] },
+                    "host": { "type": "string" },
+                    "port": { "type": "integer" },
+                    "path": { "type": "string" },
+                    "wait_change": { "type": "boolean" },
+                    "job_id": { "type": "string" },
+                    "command": { "type": "string" },
+                    "cwd": { "type": "string" },
+                    "pattern": { "type": "string" },
+                    "tail_lines": { "type": "integer" },
+                    "timeout_ms": { "type": "integer" },
+                    "interval_ms": { "type": "integer" }
+                }
+            }), &open_wr),
+            tool_def("turbo_gui_chain", "Zero-screenshot accessibility GUI action chain (focus, wait_ui, click_text, click_id, click, type_text, hotkey, sleep, assert_ui) in ONE round-trip; auto-attaches a SoM annotated JPEG only on failure or screenshot_on_end=true.", json!({
+                "type": "object",
+                "required": ["steps"],
+                "properties": {
+                    "steps": { "type": "array", "items": { "type": "object" } },
+                    "screenshot_on_fail": { "type": "boolean" },
+                    "screenshot_on_end": { "type": "boolean" }
+                }
+            }), &wr),
         ]
     }
 
@@ -363,7 +419,16 @@ impl ToolEngine {
             "turbo_locate" => fs::turbo_locate(args, &self.index).map(|t| mcp_text_result(t, false)),
             "turbo_symbol" => fs::turbo_symbol(args, &self.index).map(|t| mcp_text_result(t, false)),
             "turbo_search" => fs::turbo_search(args, &cwd, &policy, &self.index).map(|t| mcp_text_result(policy.redact(&t), false)),
-            "turbo_exec" => self.jobs.exec(args, &cwd, lane, &policy).await.map(|t| mcp_text_result(policy.redact(&t), false)),
+            "turbo_exec" => self.jobs.exec(args, &cwd, lane, &policy).await.map(|t| {
+                let redacted = policy.redact(&t);
+                if args.get("store_as_handle").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    let label = args.get("command").and_then(|v| v.as_str()).unwrap_or("exec");
+                    let (_h, summary) = mem::put(label, redacted);
+                    mcp_text_result(summary, false)
+                } else {
+                    mcp_text_result(redacted, false)
+                }
+            }),
             "turbo_job" => self.jobs.job_action(args, lane).await.map(|t| mcp_text_result(policy.redact(&t), false)),
             "turbo_git" => git::turbo_git(args, &cwd, &policy).map(|t| mcp_text_result(policy.redact(&t), false)),
             "turbo_sysinfo" => sysinfo::turbo_sysinfo(args, &cwd, &self.index, &self.history).map(|t| mcp_text_result(policy.redact(&t), false)),
@@ -380,6 +445,10 @@ impl ToolEngine {
             "turbo_screenshot" => media::turbo_screenshot(args),
             "turbo_annotate" => media::turbo_annotate(args).map(|t| mcp_text_result(t, false)),
             "turbo_gui" => gui::turbo_gui(args).map(|t| mcp_text_result(policy.redact(&t), false)),
+            "turbo_gui_chain" => gui::turbo_gui_chain(args),
+            "turbo_script" => script::turbo_script(args, &cwd, &policy).await.map(|t| mcp_text_result(policy.redact(&t), false)),
+            "turbo_mem" => mem::turbo_mem(args).map(|t| mcp_text_result(policy.redact(&t), false)),
+            "turbo_await" => await_tool::turbo_await(args, &cwd, lane, &policy, &self.jobs).await.map(|t| mcp_text_result(policy.redact(&t), false)),
             "turbo_file_transfer" => media::turbo_file_transfer(args, &cwd, &policy).await.map(|t| mcp_text_result(t, false)),
             _ => Err(format!("Unknown tool: {}", name)),
         };

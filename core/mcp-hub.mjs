@@ -170,7 +170,8 @@ export const RELAY_META_TOOLS = [
 ];
 
 export const MINIMAL_PROFILE_TOOLS = new Set([
-  "turbo_exec", "turbo_read_files", "turbo_edit", "turbo_search", "turbo_batch", "turbo_read_batch",
+  "turbo_exec", "turbo_read_files", "turbo_edit", "turbo_search", "turbo_script", "turbo_mem", "turbo_await",
+  "turbo_batch", "turbo_read_batch",
   "relay_list_devices", "relay_batch", "relay_read_batch", "relay_playbook"
 ]);
 

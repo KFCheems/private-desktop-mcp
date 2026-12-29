@@ -5,7 +5,7 @@ import {
   normalizeAuditEntry, createWsRpcChannel, createMcpHubCore, renderAdminDashboard
 } from "../core/mcp-hub.mjs";
 
-export const WORKER_VERSION = "1.9.0";
+export const WORKER_VERSION = "2.0.0";
 export { SUPPORTED_PROTOCOL_VERSIONS, RELAY_META_TOOLS, RELAY_RESOURCES, RELAY_PROMPTS };
 
 const DEFAULT_SHARED_HOSTS = ["private-desktop-device-relay.ljx2043979076.workers.dev"];
@@ -86,7 +86,10 @@ export default {
       }
       forwardedReq = new Request(req.url, { method: req.method, headers, ...(req.signal ? { signal: req.signal } : {}), ...(bodyBytes !== undefined ? { body: bodyBytes } : {}) });
     }
-    const hub = env.HUB.getByName ? env.HUB.getByName("owner-main") : env.HUB.get(env.HUB.idFromName("owner-main"));
+    const hint = env.HUB_LOCATION_HINT || "apac";
+    const hub = env.HUB.getByName
+      ? env.HUB.getByName("owner-main", { locationHint: hint })
+      : env.HUB.get(env.HUB.idFromName("owner-main"), { locationHint: hint });
     return hub.fetch(forwardedReq);
   }
 };
@@ -298,7 +301,7 @@ export class DeviceHub {
   async fetch(req) {
     const p = new URL(req.url).pathname, m = req.method;
     try {
-      if (p === "/relay/status" && m === "GET") return json({ ok: true, version: WORKER_VERSION, protocol: HUB_PROTOCOL_VERSION, features: ["heartbeat", "meta-tools", "device-targeting", "multi-session", "multi-lane-multiplexing", "wire-gzip-compression", "ws-binary-frames", "tailscale-p2p-transfer", "tool-profile-minimal", "relay-playbook", "som-gui-click-id", "trigram-live-watcher", "rust-native-pty", "fuzzy-edit-diff", "zero-dep-office-docs", "smart-device-fallback", "cancel", "audit", "readonly-lock", "agent-native-discovery", "mcp-2026-07-28", "mcp-2025-11-25", "mcp-file-transfer", "task-webhooks", "sep-2549-cache", "etag-headers", "mcp-tasks-extension", "mcp-resources", "mcp-prompts", "self-healing-errors", "relay-batch", "relay-read-batch", "edge-tool-cache", "hibernation-safe-cache", "ws-streaming-chunks", "e2ee-blind-relay", "native-workspace-index"] });
+      if (p === "/relay/status" && m === "GET") return json({ ok: true, version: WORKER_VERSION, protocol: HUB_PROTOCOL_VERSION, features: ["heartbeat", "meta-tools", "device-targeting", "multi-session", "multi-lane-multiplexing", "wire-gzip-compression", "ws-binary-frames", "tailscale-p2p-transfer", "tool-profile-minimal", "relay-playbook", "som-gui-click-id", "trigram-live-watcher", "v3-rhai-script", "mem-handle-pool", "ast-outline-read", "event-await", "gui-chain", "apac-location-hint", "rust-native-pty", "fuzzy-edit-diff", "zero-dep-office-docs", "smart-device-fallback", "cancel", "audit", "readonly-lock", "agent-native-discovery", "mcp-2026-07-28", "mcp-2025-11-25", "mcp-file-transfer", "task-webhooks", "sep-2549-cache", "etag-headers", "mcp-tasks-extension", "mcp-resources", "mcp-prompts", "self-healing-errors", "relay-batch", "relay-read-batch", "edge-tool-cache", "hibernation-safe-cache", "ws-streaming-chunks", "e2ee-blind-relay", "native-workspace-index"] });
       if (p === "/relay/pair/start" && m === "POST") return await this.pairStart(req);
       if (p === "/relay/pair/poll" && m === "POST") return await this.pairPoll(req);
       if (p === "/relay/ws" && m === "GET") return await this.connect(req);

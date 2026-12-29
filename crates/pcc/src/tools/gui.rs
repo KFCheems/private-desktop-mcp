@@ -487,3 +487,116 @@ fn gui_macos(action: &str, args: &Value) -> Result<String, String> {
         _ => Err(format!("Unsupported turbo_gui action on macOS: {}", action)),
     }
 }
+
+/// Zero-screenshot deterministic accessibility GUI script chain (`turbo_gui_chain`).
+/// Executes focus/wait_ui/click_text/click_id/click/type_text/hotkey/sleep/assert_ui in ONE round-trip,
+/// capturing a SoM annotated JPEG screenshot ONLY on failure (or when screenshot_on_end=true).
+pub fn turbo_gui_chain(args: &Value) -> Result<Value, String> {
+    let steps = args
+        .get("steps")
+        .and_then(|v| v.as_array())
+        .ok_or("steps array is required")?;
+    let screenshot_on_fail = args.get("screenshot_on_fail").and_then(|v| v.as_bool()).unwrap_or(true);
+    let screenshot_on_end = args.get("screenshot_on_end").and_then(|v| v.as_bool()).unwrap_or(false);
+    let t0 = std::time::Instant::now();
+    let mut trace: Vec<Value> = Vec::new();
+    let mut failed_err: Option<String> = None;
+
+    for (idx, step) in steps.iter().take(40).enumerate() {
+        let act = step.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        let res: Result<String, String> = match act {
+            "sleep" => {
+                let ms = step.get("ms").and_then(|v| v.as_u64()).unwrap_or(200).clamp(10, 15_000);
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                Ok(format!("slept {}ms", ms))
+            }
+            "wait_ui" | "assert_ui" | "click_text" => {
+                let needle = step
+                    .get("text")
+                    .or_else(|| step.get("name"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("step #{}: text/name is required for {}", idx, act))?
+                    .to_ascii_lowercase();
+                let role_filter = step.get("role").and_then(|v| v.as_str()).map(|s| s.to_ascii_lowercase());
+                let timeout_ms = if act == "assert_ui" {
+                    step.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(500)
+                } else {
+                    step.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(5_000)
+                }
+                .clamp(100, 30_000);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+                let mut found: Option<SomElement> = None;
+                loop {
+                    let elems = collect_ui_elements(120);
+                    if let Some(el) = elems.into_iter().find(|e| {
+                        let name_ok = e.name.to_ascii_lowercase().contains(&needle);
+                        let role_ok = match &role_filter {
+                            Some(rf) => e.role.to_ascii_lowercase().contains(rf),
+                            None => true,
+                        };
+                        name_ok && role_ok
+                    }) {
+                        found = Some(el);
+                        break;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(180));
+                }
+                if let Some(el) = found {
+                    if act == "click_text" {
+                        turbo_gui(&json!({ "action": "click", "x": el.cx, "y": el.cy }))
+                    } else {
+                        Ok(json!({ "matched": el.name, "role": el.role, "cx": el.cx, "cy": el.cy }).to_string())
+                    }
+                } else {
+                    Err(format!("UI element '{}' not found within {}ms", needle, timeout_ms))
+                }
+            }
+            _ => turbo_gui(step),
+        };
+
+        match res {
+            Ok(msg) => trace.push(json!({ "index": idx, "action": act, "ok": true, "output": msg })),
+            Err(e) => {
+                trace.push(json!({ "index": idx, "action": act, "ok": false, "error": e }));
+                failed_err = Some(format!("Step #{} ({}) failed: {}", idx, act, e));
+                break;
+            }
+        }
+    }
+
+    let ok = failed_err.is_none();
+    let summary = json!({
+        "ok": ok,
+        "completedSteps": trace.len(),
+        "totalSteps": steps.len(),
+        "elapsedMs": t0.elapsed().as_millis() as u64,
+        "error": failed_err,
+        "trace": trace,
+    })
+    .to_string();
+
+    let mut content = vec![json!({ "type": "text", "text": summary })];
+    if (!ok && screenshot_on_fail) || (ok && screenshot_on_end) {
+        if let Ok(shot) = crate::tools::media::turbo_screenshot(&json!({
+            "annotate_ui": true,
+            "format": "jpeg",
+            "quality": 75
+        })) {
+            if let Some(arr) = shot.get("content").and_then(|v| v.as_array()) {
+                for blk in arr {
+                    if blk.get("type").and_then(|t| t.as_str()) == Some("image") {
+                        content.push(blk.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(json!({
+        "content": content,
+        "isError": !ok
+    }))
+}

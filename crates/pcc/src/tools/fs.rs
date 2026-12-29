@@ -168,6 +168,8 @@ pub async fn turbo_read_files(args: &Value, cwd: &Path, policy: &Policy) -> Resu
         .and_then(|v| v.as_array())
         .ok_or_else(|| "paths array is required".to_string())?;
     let line_numbers = args.get("line_numbers").and_then(|v| v.as_bool()).unwrap_or(true);
+    let global_mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("full");
+    let global_handle = args.get("store_as_handle").and_then(|v| v.as_bool()).unwrap_or(false);
     let max_total = args.get("max_total_bytes").and_then(|v| v.as_u64()).unwrap_or(524288).clamp(1024, 4194304) as usize;
 
     let mut blocks = Vec::<Value>::new();
@@ -175,8 +177,8 @@ pub async fn turbo_read_files(args: &Value, cwd: &Path, policy: &Policy) -> Resu
     let mut used = 0usize;
 
     for item in items.iter().take(64) {
-        let (raw_path, start_line, end_line, tail_lines, sheet, since_hash, want_delta) = if let Some(s) = item.as_str() {
-            (s.to_string(), None, None, None, None, None, true)
+        let (raw_path, start_line, end_line, tail_lines, sheet, since_hash, want_delta, want_outline, want_handle) = if let Some(s) = item.as_str() {
+            (s.to_string(), None, None, None, None, None, true, global_mode == "outline", global_handle)
         } else if let Some(obj) = item.as_object() {
             let p = obj.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let sl = obj.get("start_line").and_then(|v| v.as_i64());
@@ -189,7 +191,11 @@ pub async fn turbo_read_files(args: &Value, cwd: &Path, policy: &Policy) -> Resu
                 .map(|s| s.trim().to_ascii_lowercase())
                 .filter(|s| !s.is_empty());
             let delta_opt = obj.get("delta").and_then(|v| v.as_bool()).unwrap_or(true);
-            (p, sl, el, tl, sh, hash_opt, delta_opt)
+            let outline_opt = obj.get("outline").and_then(|v| v.as_bool()).unwrap_or(false)
+                || obj.get("mode").and_then(|v| v.as_str()) == Some("outline")
+                || global_mode == "outline";
+            let handle_opt = obj.get("store_as_handle").and_then(|v| v.as_bool()).unwrap_or(global_handle);
+            (p, sl, el, tl, sh, hash_opt, delta_opt, outline_opt, handle_opt)
         } else {
             continue;
         };
@@ -350,6 +356,24 @@ pub async fn turbo_read_files(args: &Value, cwd: &Path, policy: &Policy) -> Resu
                 }
 
                 cache_snapshot(&resolved, &hash, &lines);
+                if want_handle {
+                    let (_h, summary) = crate::tools::mem::put(&resolved.display().to_string(), content);
+                    used += summary.len();
+                    text_parts.push(summary);
+                    continue;
+                }
+                if want_outline {
+                    let outline = extract_structural_outline(&lines);
+                    used += outline.len();
+                    text_parts.push(format!(
+                        "=== {} [OUTLINE, {} total lines, hash={}] ===\n{}",
+                        resolved.display(),
+                        total,
+                        hash,
+                        outline
+                    ));
+                    continue;
+                }
                 let s = start_line.unwrap_or(1).max(1) as usize;
                 let e = end_line.unwrap_or(total).min(total);
                 let mut body = String::new();
@@ -759,5 +783,78 @@ mod tests {
         assert!(t3.contains("+ 15: line 15 MODIFIED"));
 
         let _ = fs::remove_file(&file);
+    }
+
+    #[test]
+    fn outline_mode_compresses_source_to_signatures() {
+        let lines = vec![
+            "use std::fs;",
+            "pub struct Engine {",
+            "    pub id: u64,",
+            "}",
+            "impl Engine {",
+            "    pub fn run(&self) -> bool {",
+            "        let a = 1;",
+            "        let b = 2;",
+            "        a + b == 3",
+            "    }",
+            "}",
+        ];
+        let out = extract_structural_outline(&lines);
+        assert!(out.contains("2: pub struct Engine"));
+        assert!(out.contains("6:     pub fn run"));
+        assert!(!out.contains("let a = 1"));
+    }
+}
+
+fn extract_structural_outline(lines: &[&str]) -> String {
+    let mut out = Vec::new();
+    for (idx, raw) in lines.iter().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*') {
+            continue;
+        }
+        let is_sig = trimmed.starts_with("pub fn ")
+            || trimmed.starts_with("pub async fn ")
+            || trimmed.starts_with("async fn ")
+            || trimmed.starts_with("fn ")
+            || trimmed.starts_with("pub struct ")
+            || trimmed.starts_with("struct ")
+            || trimmed.starts_with("pub enum ")
+            || trimmed.starts_with("enum ")
+            || trimmed.starts_with("pub trait ")
+            || trimmed.starts_with("trait ")
+            || trimmed.starts_with("impl ")
+            || trimmed.starts_with("impl<")
+            || trimmed.starts_with("pub mod ")
+            || trimmed.starts_with("mod ")
+            || trimmed.starts_with("export function ")
+            || trimmed.starts_with("export async function ")
+            || trimmed.starts_with("export class ")
+            || trimmed.starts_with("export const ")
+            || trimmed.starts_with("export default ")
+            || trimmed.starts_with("function ")
+            || trimmed.starts_with("async function ")
+            || trimmed.starts_with("class ")
+            || trimmed.starts_with("interface ")
+            || trimmed.starts_with("type ")
+            || trimmed.starts_with("def ")
+            || trimmed.starts_with("async def ")
+            || trimmed.starts_with("func ")
+            || trimmed.starts_with("# ")
+            || trimmed.starts_with("## ")
+            || trimmed.starts_with("### ");
+        if is_sig {
+            out.push(format!("{}: {}", idx + 1, raw.trim_end_matches('\r')));
+            if out.len() >= 400 {
+                out.push("... [outline truncated at 400 items]".to_string());
+                break;
+            }
+        }
+    }
+    if out.is_empty() {
+        "(no structural outline signatures matched)".to_string()
+    } else {
+        out.join("\n")
     }
 }

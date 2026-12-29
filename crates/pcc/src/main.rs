@@ -3,6 +3,7 @@ mod config;
 mod doc_reader;
 mod e2ee;
 mod fuzzy_diff;
+mod hub;
 mod index;
 mod p2p;
 mod policy;
@@ -80,9 +81,18 @@ enum Commands {
     Doctor,
     /// Self-update pcc binary from GitHub Releases (with SHA-256 verification)
     Upgrade {
-        /// Optional release tag (e.g. v2.0.0); defaults to latest
+        /// Optional release tag (e.g. v3.0.0); defaults to latest
         #[arg(long)]
         tag: Option<String>,
+    },
+    /// Run a pure-Rust local Tailnet/LAN MCP Hub (zero Cloudflare Worker overhead)
+    Hub {
+        /// Listen address (e.g. 0.0.0.0:8788 or 127.0.0.1:8788)
+        #[arg(long, default_value = "0.0.0.0:8788")]
+        bind: String,
+        /// Optional Bearer token required on /mcp
+        #[arg(long, env = "PCC_HUB_TOKEN")]
+        token: Option<String>,
     },
 }
 
@@ -131,6 +141,12 @@ async fn main() {
         Commands::Upgrade { tag } => {
             if let Err(e) = upgrade::run_upgrade(tag.as_deref()).await {
                 eprintln!("Upgrade failed: {}", e);
+                std::process::exit(1);
+            }
+        }
+        Commands::Hub { bind, token } => {
+            if let Err(e) = hub::run_local_hub(&bind, token).await {
+                eprintln!("Hub failed: {}", e);
                 std::process::exit(1);
             }
         }
