@@ -1057,6 +1057,43 @@ pub(crate) async fn handle_relay_transfer(
     }
 }
 
+fn build_fleet_upgrade_command(is_win: bool, tag_flag: &str, restart: bool) -> String {
+    if is_win {
+        let restart_ps = if restart {
+            concat!(
+                "\n$pccRestart = @'\n",
+                "Start-Sleep -Seconds 2\n",
+                "Get-Process pcc -ErrorAction SilentlyContinue | Stop-Process -Force\n",
+                "Start-Sleep -Milliseconds 400\n",
+                "if (Test-Path \"$env:USERPROFILE\\homelab-tools\\start-pcc-local.ps1\") { & \"$env:USERPROFILE\\homelab-tools\\start-pcc-local.ps1\" }\n",
+                "if (Test-Path \"$env:USERPROFILE\\homelab-tools\\start-pcc.ps1\") { & \"$env:USERPROFILE\\homelab-tools\\start-pcc.ps1\" } else { Start-Process \"$env:LOCALAPPDATA\\pcc\\pcc.exe\" -ArgumentList up -WindowStyle Hidden }\n",
+                "'@\n",
+                "$pccRestartPath = Join-Path $env:TEMP 'pcc-restart.ps1'\n",
+                "Set-Content -Path $pccRestartPath -Value $pccRestart -Encoding UTF8\n",
+                "Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',$pccRestartPath"
+            )
+        } else {
+            ""
+        };
+        format!(
+            "$pcc = if (Test-Path \"$env:LOCALAPPDATA\\pcc\\pcc.exe\") {{ \"$env:LOCALAPPDATA\\pcc\\pcc.exe\" }} else {{ (Get-Command pcc.exe -ErrorAction Stop).Source }}; & $pcc upgrade{tf}; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}; & $pcc --version{rp}",
+            tf = tag_flag,
+            rp = restart_ps
+        )
+    } else {
+        let restart_sh = if restart {
+            " && (nohup sh -c 'sleep 2; for u in pcc.service pcc-local.service pcc-hub.service; do systemctl --user is-active --quiet \"$u\" && systemctl --user restart \"$u\"; done' >/dev/null 2>&1 &)"
+        } else {
+            ""
+        };
+        format!(
+            "PCC=$(command -v pcc 2>/dev/null || echo \"$HOME/.local/bin/pcc\") && \"$PCC\" upgrade{tf} && \"$PCC\" --version{rs}",
+            tf = tag_flag,
+            rs = restart_sh
+        )
+    }
+}
+
 pub(crate) async fn handle_relay_fleet_upgrade(
     state: &Arc<HubState>,
     rpc_id: Value,
@@ -1131,40 +1168,22 @@ pub(crate) async fn handle_relay_fleet_upgrade(
         async move {
             let n0 = Instant::now();
             let is_win = dev.platform.eq_ignore_ascii_case("win32");
-            let cmd = if is_win {
-                let restart_ps = if restart {
-                    "; Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 2; Get-Process pcc* -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Milliseconds 400; if (Test-Path \"$env:USERPROFILE\\homelab-tools\\start-pcc-local.ps1\") { & \"$env:USERPROFILE\\homelab-tools\\start-pcc-local.ps1\" }; if (Test-Path \"$env:USERPROFILE\\homelab-tools\\start-pcc.ps1\") { & \"$env:USERPROFILE\\homelab-tools\\start-pcc.ps1\" } else { Start-Process \"$env:LOCALAPPDATA\\pcc\\pcc.exe\" -ArgumentList up -WindowStyle Hidden }'"
-                } else {
-                    ""
-                };
-                format!(
-                    "powershell -NoProfile -Command \"$pcc = if (Test-Path '$env:LOCALAPPDATA\\pcc\\pcc.exe') {{ '$env:LOCALAPPDATA\\pcc\\pcc.exe' }} else {{ (Get-Command pcc.exe -ErrorAction Stop).Source }}; & $pcc upgrade{tf}; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}; & $pcc --version{rp}\"",
-                    tf = tag_flag,
-                    rp = restart_ps
-                )
-            } else {
-                let restart_sh = if restart {
-                    " && (nohup sh -c 'sleep 2; for u in pcc.service pcc-local.service pcc-hub.service; do systemctl --user is-active --quiet \"$u\" && systemctl --user restart \"$u\"; done' >/dev/null 2>&1 &)"
-                } else {
-                    ""
-                };
-                format!(
-                    "PCC=$(command -v pcc 2>/dev/null || echo \"$HOME/.local/bin/pcc\") && \"$PCC\" upgrade{tf} && \"$PCC\" --version{rs}",
-                    tf = tag_flag,
-                    rs = restart_sh
-                )
-            };
+            let cmd = build_fleet_upgrade_command(is_win, &tag_flag, restart);
+            let mut exec_args = json!({
+                "command": cmd,
+                "warm": false,
+                "yield_after_ms": 45000
+            });
+            if is_win {
+                exec_args["shell"] = json!("powershell");
+            }
 
             let res = call_tool_on_hub(
                 &state,
                 &dev.device_id,
                 sid.as_deref(),
                 "turbo_exec",
-                json!({
-                    "command": cmd,
-                    "warm": false,
-                    "yield_after_ms": 45000
-                }),
+                exec_args,
             )
             .await;
 
@@ -1277,5 +1296,23 @@ mod tests {
         assert!(parse_transfer_spec("no-colon-here").is_err());
         assert!(parse_transfer_spec(":/missing-dev").is_err());
         assert!(parse_transfer_spec("dev:").is_err());
+    }
+
+    #[test]
+    fn fleet_upgrade_windows_command_avoids_nested_quote_escaping() {
+        let with_restart = build_fleet_upgrade_command(true, " --tag v3.1.1", true);
+        assert!(!with_restart.contains("powershell -NoProfile -Command"));
+        assert!(with_restart.contains("Test-Path \"$env:LOCALAPPDATA\\pcc\\pcc.exe\""));
+        assert!(with_restart.contains("& $pcc upgrade --tag v3.1.1"));
+        assert!(with_restart.contains("pcc-restart.ps1"));
+        assert!(with_restart.contains("'-File',$pccRestartPath"));
+        assert!(!with_restart.contains("Get-Process pcc*"));
+
+        let no_restart = build_fleet_upgrade_command(true, "", false);
+        assert!(!no_restart.contains("pcc-restart.ps1"));
+
+        let unix = build_fleet_upgrade_command(false, " --tag v3.1.1", true);
+        assert!(unix.contains("systemctl --user restart"));
+        assert!(unix.contains("upgrade --tag v3.1.1"));
     }
 }
