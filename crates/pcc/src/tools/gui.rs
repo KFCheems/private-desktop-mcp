@@ -1,11 +1,222 @@
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SomElement {
+    pub id: usize,
+    pub name: String,
+    pub role: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub cx: i32,
+    pub cy: i32,
+}
+
+static SOM_CACHE: OnceLock<Mutex<Vec<SomElement>>> = OnceLock::new();
+
+pub fn set_som_elements(elems: Vec<SomElement>) {
+    let cache = SOM_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut g) = cache.lock() {
+        *g = elems;
+    }
+}
+
+pub fn get_som_element(id: usize) -> Option<SomElement> {
+    let cache = SOM_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    cache.lock().ok()?.iter().find(|e| e.id == id).cloned()
+}
+
+/// Collect interactive UI element bounding boxes for Set-of-Mark (SoM) screenshot annotation.
+pub fn collect_ui_elements(max_elements: usize) -> Vec<SomElement> {
+    let cap = max_elements.clamp(1, 100);
+    #[cfg(target_os = "windows")]
+    {
+        let ps = format!(
+            "Add-Type -AssemblyName UIAutomationClient; \
+             $root = [System.Windows.Automation.AutomationElement]::FocusedElement; \
+             if (-not $root) {{ $root = [System.Windows.Automation.AutomationElement]::RootElement }} \
+             else {{ while ($root.Current.ControlType.ProgrammaticName -ne 'ControlType.Window' -and $root.Current.ProcessId -ne 0) {{ \
+               $p = [System.Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($root); \
+               if (-not $p -or $p -eq [System.Windows.Automation.AutomationElement]::RootElement) {{ break }}; $root = $p }} }}; \
+             $all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition); \
+             $res = @(); \
+             foreach ($el in $all) {{ \
+               if ($res.Count -ge {}) {{ break }}; \
+               $r = $el.Current.BoundingRectangle; \
+               if ($r.Width -ge 8 -and $r.Height -ge 8 -and -not [double]::IsInfinity($r.X) -and -not $el.Current.IsOffscreen) {{ \
+                 $ct = $el.Current.ControlType.ProgrammaticName -replace 'ControlType\\.',''; \
+                 if ($ct -in @('Button','Edit','MenuItem','TabItem','ListItem','Hyperlink','CheckBox','ComboBox','RadioButton')) {{ \
+                   $res += @{{ name=$el.Current.Name; role=$ct; x=[int]$r.X; y=[int]$r.Y; w=[int]$r.Width; h=[int]$r.Height }} \
+                 }} \
+               }} \
+             }}; \
+             $res | ConvertTo-Json -Compress",
+            cap
+        );
+        if let Ok(out) = Command::new("powershell").args(["-NoProfile", "-Command", &ps]).output() {
+            if out.status.success() {
+                if let Ok(val) = serde_json::from_slice::<Value>(&out.stdout) {
+                    return parse_som_json(&val, cap);
+                }
+            }
+        }
+        return Vec::new();
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!(
+            "tell application \"System Events\" to tell (first process whose frontmost is true) to \
+             set elems to (UI elements of front window)\n\
+             set out to \"\"\n\
+             repeat with e in elems\n\
+               try\n\
+                 set p to position of e\n\
+                 set s to size of e\n\
+                 set n to name of e\n\
+                 set r to role of e\n\
+                 set out to out & n & \"|\" & r & \"|\" & (item 1 of p) & \"|\" & (item 2 of p) & \"|\" & (item 1 of s) & \"|\" & (item 2 of s) & linefeed\n\
+               end try\n\
+             end repeat\n\
+             return out"
+        );
+        let mut elems = Vec::new();
+        if let Ok(out) = Command::new("osascript").args(["-e", &script]).output() {
+            if out.status.success() {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    if elems.len() >= cap { break; }
+                    let parts: Vec<&str> = line.split('|').collect();
+                    if parts.len() == 6 {
+                        if let (Ok(x), Ok(y), Ok(w), Ok(h)) = (
+                            parts[2].trim().parse::<i32>(),
+                            parts[3].trim().parse::<i32>(),
+                            parts[4].trim().parse::<i32>(),
+                            parts[5].trim().parse::<i32>(),
+                        ) {
+                            if w >= 8 && h >= 8 {
+                                let id = elems.len() + 1;
+                                elems.push(SomElement {
+                                    id,
+                                    name: parts[0].trim().to_string(),
+                                    role: parts[1].trim().to_string(),
+                                    x, y, w, h,
+                                    cx: x + w / 2,
+                                    cy: y + h / 2,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return elems;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut elems = Vec::new();
+        // Try wmctrl -lG for visible window boxes
+        if let Ok(out) = Command::new("wmctrl").args(["-lG"]).output() {
+            if out.status.success() {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    if elems.len() >= cap { break; }
+                    let cols: Vec<&str> = line.split_whitespace().collect();
+                    if cols.len() >= 8 {
+                        if let (Ok(x), Ok(y), Ok(w), Ok(h)) = (
+                            cols[2].parse::<i32>(),
+                            cols[3].parse::<i32>(),
+                            cols[4].parse::<i32>(),
+                            cols[5].parse::<i32>(),
+                        ) {
+                            if w >= 20 && h >= 20 {
+                                let id = elems.len() + 1;
+                                elems.push(SomElement {
+                                    id,
+                                    name: cols[7..].join(" "),
+                                    role: "Window".to_string(),
+                                    x, y, w, h,
+                                    cx: x + w / 2,
+                                    cy: y + h / 2,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        elems
+    }
+}
+
+#[allow(dead_code)]
+fn parse_som_json(val: &Value, cap: usize) -> Vec<SomElement> {
+    let items: Vec<&Value> = match val {
+        Value::Array(arr) => arr.iter().collect(),
+        Value::Object(_) => vec![val],
+        _ => Vec::new(),
+    };
+    let mut out = Vec::new();
+    for item in items.into_iter().take(cap) {
+        let x = item.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        let y = item.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        let w = item.get("w").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        let h = item.get("h").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        if w >= 8 && h >= 8 {
+            let id = out.len() + 1;
+            out.push(SomElement {
+                id,
+                name: item.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                role: item.get("role").and_then(|v| v.as_str()).unwrap_or("Control").to_string(),
+                x, y, w, h,
+                cx: x + w / 2,
+                cy: y + h / 2,
+            });
+        }
+    }
+    out
+}
 
 pub fn turbo_gui(args: &Value) -> Result<String, String> {
     let action = args
         .get("action")
         .and_then(|v| v.as_str())
         .ok_or("action is required")?;
+
+    // Set-of-Mark ID click resolution: map click_id / double_click_id / right_click_id -> (cx, cy)
+    if matches!(action, "click_id" | "double_click_id" | "right_click_id") {
+        let id = args
+            .get("id")
+            .and_then(|v| v.as_u64())
+            .ok_or("id is required for click_id")? as usize;
+        let elem = get_som_element(id)
+            .ok_or_else(|| format!("SoM element #{} not found (run turbo_screenshot with annotate_ui: true first)", id))?;
+        let mapped_action = match action {
+            "double_click_id" => "double_click",
+            "right_click_id" => "right_click",
+            _ => "click",
+        };
+        let mut delegated = args.clone();
+        if let Some(obj) = delegated.as_object_mut() {
+            obj.insert("action".into(), json!(mapped_action));
+            obj.insert("x".into(), json!(elem.cx));
+            obj.insert("y".into(), json!(elem.cy));
+        }
+        let _ = turbo_gui(&delegated)?;
+        return Ok(json!({
+            "ok": true,
+            "action": action,
+            "id": id,
+            "name": elem.name,
+            "role": elem.role,
+            "x": elem.cx,
+            "y": elem.cy,
+        })
+        .to_string());
+    }
 
     #[cfg(target_os = "windows")]
     return gui_windows(action, args);

@@ -558,8 +558,29 @@ pub fn turbo_locate(args: &Value, index: &WorkspaceIndex) -> Result<String, Stri
 pub fn turbo_symbol(args: &Value, index: &WorkspaceIndex) -> Result<String, String> {
     let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
     let limit = args.get("max_results").and_then(|v| v.as_u64()).unwrap_or(50).clamp(1, 500) as usize;
+    let read_body = args.get("read_body").and_then(|v| v.as_bool()).unwrap_or(false);
+    let max_body_lines = args.get("max_body_lines").and_then(|v| v.as_u64()).unwrap_or(120).clamp(10, 400) as usize;
     let t0 = Instant::now();
     let hits = index.find_symbols(query, limit);
+    if read_body {
+        let mut blocks = Vec::new();
+        for s in hits.iter().take(10) {
+            if let Some((end_line, body)) = crate::index::extract_symbol_body(&s.path, s.line, max_body_lines) {
+                blocks.push(format!(
+                    "=== {}:{}..{} [{}] {} ===\n{}",
+                    s.path, s.line, end_line, s.kind, s.name, body
+                ));
+            } else {
+                blocks.push(format!("{}:{} [{}] {}", s.path, s.line, s.kind, s.name));
+            }
+        }
+        return Ok(format!(
+            "[rust-index+body] {} symbol(s) in {}ms\n{}",
+            hits.len(),
+            t0.elapsed().as_millis(),
+            blocks.join("\n\n")
+        ));
+    }
     let lines: Vec<String> = hits
         .iter()
         .map(|s| format!("{}:{} [{}] {}", s.path, s.line, s.kind, s.name))
@@ -567,7 +588,7 @@ pub fn turbo_symbol(args: &Value, index: &WorkspaceIndex) -> Result<String, Stri
     Ok(format!("[rust-index] {} symbol(s) in {}ms\n{}", hits.len(), t0.elapsed().as_millis(), lines.join("\n")))
 }
 
-pub fn turbo_search(args: &Value, cwd: &Path, policy: &Policy) -> Result<String, String> {
+pub fn turbo_search(args: &Value, cwd: &Path, policy: &Policy, index: &WorkspaceIndex) -> Result<String, String> {
     let query = args.get("query").and_then(|v| v.as_str()).ok_or("query is required")?;
     let is_regex = args.get("regex").and_then(|v| v.as_bool()).unwrap_or(false);
     let case_sensitive = args.get("case_sensitive").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -588,6 +609,22 @@ pub fn turbo_search(args: &Value, cwd: &Path, policy: &Policy) -> Result<String,
     }
 
     let t0 = Instant::now();
+    // Ultra-fast <1ms Trigram inverted index fast-path for literal queries inside indexed workspace
+    let use_trigram = args.get("use_index").and_then(|v| v.as_bool()).unwrap_or(true);
+    if use_trigram && !is_regex && roots.len() == 1 && !index.stats().truncated && index.stats().trigrams > 0 {
+        if let Some(tri_hits) = index.trigram_search(query, &roots[0], !case_sensitive, max_results) {
+            let lines: Vec<String> = tri_hits
+                .into_iter()
+                .map(|(p, ln, txt)| format!("{}:{}: {}", p, ln, txt.chars().take(240).collect::<String>()))
+                .collect();
+            return Ok(format!(
+                "[rust-trigram] {} match(es) in {}ms\n{}",
+                lines.len(),
+                t0.elapsed().as_millis(),
+                lines.join("\n")
+            ));
+        }
+    }
     // Try ripgrep first for maximum speed
     let mut cmd = Command::new("rg");
     cmd.arg("--no-heading").arg("--line-number").arg("--color=never");

@@ -5,7 +5,7 @@ import {
   normalizeAuditEntry, createWsRpcChannel, createMcpHubCore, renderAdminDashboard
 } from "../core/mcp-hub.mjs";
 
-export const WORKER_VERSION = "1.8.0";
+export const WORKER_VERSION = "1.9.0";
 export { SUPPORTED_PROTOCOL_VERSIONS, RELAY_META_TOOLS, RELAY_RESOURCES, RELAY_PROMPTS };
 
 const DEFAULT_SHARED_HOSTS = ["private-desktop-device-relay.ljx2043979076.workers.dev"];
@@ -177,6 +177,8 @@ export class DeviceHub {
       },
       recordAudit: (e) => this.recordAudit(e),
       listAudit: (n) => this.listAudit(n),
+      getPlaybooks: async () => (await this.ctx.storage.get("playbooks")) || {},
+      savePlaybooks: async (map) => this.ctx.storage.put("playbooks", map),
       buildStatusResource: ({ devices, actor, verified }) => ({
         ok: true, workerVersion: WORKER_VERSION, protocol: HUB_PROTOCOL_VERSION, accessJwtVerified: verified, actor,
         onlineCount: devices.filter((d) => d.online).length, pairedCount: devices.length, selectedDeviceId: devices.find((d) => d.selected)?.id || null
@@ -296,7 +298,7 @@ export class DeviceHub {
   async fetch(req) {
     const p = new URL(req.url).pathname, m = req.method;
     try {
-      if (p === "/relay/status" && m === "GET") return json({ ok: true, version: WORKER_VERSION, protocol: HUB_PROTOCOL_VERSION, features: ["heartbeat", "meta-tools", "device-targeting", "multi-session", "multi-lane-multiplexing", "wire-gzip-compression", "rust-native-pty", "fuzzy-edit-diff", "zero-dep-office-docs", "smart-device-fallback", "cancel", "audit", "readonly-lock", "agent-native-discovery", "mcp-2026-07-28", "mcp-2025-11-25", "mcp-file-transfer", "task-webhooks", "sep-2549-cache", "etag-headers", "mcp-tasks-extension", "mcp-resources", "mcp-prompts", "self-healing-errors", "relay-batch", "relay-read-batch", "edge-tool-cache", "hibernation-safe-cache", "ws-streaming-chunks", "e2ee-blind-relay", "native-workspace-index"] });
+      if (p === "/relay/status" && m === "GET") return json({ ok: true, version: WORKER_VERSION, protocol: HUB_PROTOCOL_VERSION, features: ["heartbeat", "meta-tools", "device-targeting", "multi-session", "multi-lane-multiplexing", "wire-gzip-compression", "ws-binary-frames", "tailscale-p2p-transfer", "tool-profile-minimal", "relay-playbook", "som-gui-click-id", "trigram-live-watcher", "rust-native-pty", "fuzzy-edit-diff", "zero-dep-office-docs", "smart-device-fallback", "cancel", "audit", "readonly-lock", "agent-native-discovery", "mcp-2026-07-28", "mcp-2025-11-25", "mcp-file-transfer", "task-webhooks", "sep-2549-cache", "etag-headers", "mcp-tasks-extension", "mcp-resources", "mcp-prompts", "self-healing-errors", "relay-batch", "relay-read-batch", "edge-tool-cache", "hibernation-safe-cache", "ws-streaming-chunks", "e2ee-blind-relay", "native-workspace-index"] });
       if (p === "/relay/pair/start" && m === "POST") return await this.pairStart(req);
       if (p === "/relay/pair/poll" && m === "POST") return await this.pairPoll(req);
       if (p === "/relay/ws" && m === "GET") return await this.connect(req);
@@ -465,6 +467,8 @@ export class DeviceHub {
   async proxy(req, forcedId = null) {
     const body = req.method === "DELETE" ? "" : await readLimitedText(req, MAX_MCP_BYTES);
     const headers = Object.fromEntries([...req.headers.entries()].map(([k, v]) => [k.toLowerCase(), v]));
+    const urlProfile = new URL(req.url).searchParams.get("profile");
+    if (urlProfile && !headers["x-pcc-tool-profile"]) headers["x-pcc-tool-profile"] = urlProfile.toLowerCase();
     const out = await this.core.handleMcp({
       method: req.method, headers, body, actor: req.headers.get("x-pcc-actor") || "owner",
       verified: req.headers.get("x-pcc-verified") === "1", forcedId, signal: req.signal || null

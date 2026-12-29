@@ -153,14 +153,16 @@ impl ToolEngine {
                     "max_results": { "type": "integer" }
                 }
             }), &ro),
-            tool_def("turbo_symbol", "Sub-millisecond code symbol definition lookup from live Rust index.", json!({
+            tool_def("turbo_symbol", "Sub-millisecond code symbol definition lookup & direct source body reader (read_body: true) from live OS-watched Rust index.", json!({
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
-                    "max_results": { "type": "integer" }
+                    "max_results": { "type": "integer" },
+                    "read_body": { "type": "boolean", "description": "Extract full function/struct/class source body directly" },
+                    "max_body_lines": { "type": "integer" }
                 }
             }), &ro),
-            tool_def("turbo_search", "Ripgrep-accelerated (with native Rust fallback) text/regex search.", json!({
+            tool_def("turbo_search", "Sub-millisecond Trigram inverted-index + ripgrep-accelerated text/regex search.", json!({
                 "type": "object",
                 "required": ["query"],
                 "properties": {
@@ -169,6 +171,7 @@ impl ToolEngine {
                     "paths": { "type": "array", "items": { "type": "string" } },
                     "regex": { "type": "boolean" },
                     "case_sensitive": { "type": "boolean" },
+                    "use_index": { "type": "boolean", "description": "Use <1ms in-memory Trigram inverted index fast-path for literal workspace queries (default true)" },
                     "max_results": { "type": "integer" }
                 }
             }), &ro),
@@ -248,19 +251,28 @@ impl ToolEngine {
                     "add_allow_dir": { "type": "string" }
                 }
             }), &wr),
-            tool_def("turbo_screenshot", "Capture a desktop screenshot and return it as an inline PNG image block.", json!({
+            tool_def("turbo_screenshot", "Capture a desktop screenshot with optional Set-of-Mark (SoM) numbered UI overlay (annotate_ui: true), dirty-region diff cropping (diff_previous: true), and JPEG/WebP compression.", json!({
                 "type": "object",
-                "properties": { "max_bytes": { "type": "integer" } }
+                "properties": {
+                    "max_bytes": { "type": "integer" },
+                    "annotate_ui": { "type": "boolean", "description": "Draw numbered Set-of-Mark bounding boxes on interactive UI elements for click_id" },
+                    "diff_previous": { "type": "boolean", "description": "Return only the cropped dirty region changed since the previous screenshot (or SCREEN_UNCHANGED)" },
+                    "format": { "type": "string", "enum": ["png", "jpeg", "webp"] },
+                    "quality": { "type": "integer" },
+                    "compress": { "type": "boolean" },
+                    "max_elements": { "type": "integer" }
+                }
             }), &ro),
             tool_def("turbo_annotate", "Render zero-focus click-through HUD annotations on the desktop.", json!({
                 "type": "object",
                 "properties": { "items": { "type": "array" }, "duration_ms": { "type": "integer" } }
             }), &ro),
-            tool_def("turbo_gui", "Cross-platform desktop GUI control & Accessibility UI tree inspector (windows, focus, ui_tree, click, double_click, right_click, move, drag, scroll, type_text, hotkey).", json!({
+            tool_def("turbo_gui", "Cross-platform desktop GUI control, Accessibility UI tree inspector, and Set-of-Mark click_id targeting.", json!({
                 "type": "object",
                 "required": ["action"],
                 "properties": {
-                    "action": { "type": "string", "enum": ["windows", "focus", "ui_tree", "click", "double_click", "right_click", "move", "drag", "scroll", "type_text", "hotkey"] },
+                    "action": { "type": "string", "enum": ["windows", "focus", "ui_tree", "click", "double_click", "right_click", "click_id", "double_click_id", "right_click_id", "move", "drag", "scroll", "type_text", "hotkey"] },
+                    "id": { "type": "integer", "description": "SoM numbered element ID from turbo_screenshot(annotate_ui: true)" },
                     "title": { "type": "string" },
                     "x": { "type": "integer" },
                     "y": { "type": "integer" },
@@ -272,17 +284,22 @@ impl ToolEngine {
                     "max_nodes": { "type": "integer" }
                 }
             }), &wr),
-            tool_def("turbo_file_transfer", "Streaming SHA-256 verified file transfer (stat, chunked download, or upload).", json!({
+            tool_def("turbo_file_transfer", "Streaming SHA-256 verified file transfer (stat, chunked download/upload, or Tailscale P2P direct AES-256-GCM p2p_listen/p2p_send).", json!({
                 "type": "object",
                 "required": ["action", "path"],
                 "properties": {
-                    "action": { "type": "string", "enum": ["stat", "download", "upload"] },
+                    "action": { "type": "string", "enum": ["stat", "download", "upload", "p2p_listen", "p2p_send"] },
                     "path": { "type": "string" },
                     "offset": { "type": "integer" },
                     "length": { "type": "integer" },
                     "data_base64": { "type": "string" },
                     "sha256": { "type": "string" },
-                    "append": { "type": "boolean" }
+                    "append": { "type": "boolean" },
+                    "peer_addr": { "type": "string" },
+                    "key_hex": { "type": "string" },
+                    "token": { "type": "string" },
+                    "timeout_secs": { "type": "integer" },
+                    "advertise_ip": { "type": "string" }
                 }
             }), &open_wr),
             tool_def("turbo_read_batch", "Execute up to 32 strictly READ-ONLY local tool calls concurrently in ONE MCP round-trip.", json!({
@@ -345,7 +362,7 @@ impl ToolEngine {
             "turbo_checkpoint" => self.run_checkpoint(args, &cwd, &policy).map(|v| mcp_text_result(v.to_string(), false)),
             "turbo_locate" => fs::turbo_locate(args, &self.index).map(|t| mcp_text_result(t, false)),
             "turbo_symbol" => fs::turbo_symbol(args, &self.index).map(|t| mcp_text_result(t, false)),
-            "turbo_search" => fs::turbo_search(args, &cwd, &policy).map(|t| mcp_text_result(policy.redact(&t), false)),
+            "turbo_search" => fs::turbo_search(args, &cwd, &policy, &self.index).map(|t| mcp_text_result(policy.redact(&t), false)),
             "turbo_exec" => self.jobs.exec(args, &cwd, lane, &policy).await.map(|t| mcp_text_result(policy.redact(&t), false)),
             "turbo_job" => self.jobs.job_action(args, lane).await.map(|t| mcp_text_result(policy.redact(&t), false)),
             "turbo_git" => git::turbo_git(args, &cwd, &policy).map(|t| mcp_text_result(policy.redact(&t), false)),
@@ -363,7 +380,7 @@ impl ToolEngine {
             "turbo_screenshot" => media::turbo_screenshot(args),
             "turbo_annotate" => media::turbo_annotate(args).map(|t| mcp_text_result(t, false)),
             "turbo_gui" => gui::turbo_gui(args).map(|t| mcp_text_result(policy.redact(&t), false)),
-            "turbo_file_transfer" => media::turbo_file_transfer(args, &cwd, &policy).map(|t| mcp_text_result(t, false)),
+            "turbo_file_transfer" => media::turbo_file_transfer(args, &cwd, &policy).await.map(|t| mcp_text_result(t, false)),
             _ => Err(format!("Unknown tool: {}", name)),
         };
 

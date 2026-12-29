@@ -144,7 +144,12 @@ impl LocalBridge {
             res
         };
 
-        final_res.compress_wire_if_accepted(headers)
+        // Skip legacy Base64+Gzip when the caller negotiated native WebSocket Binary Frames (PCCB)
+        if header_val(headers, "x-pcc-accept-binary") == "1" {
+            final_res
+        } else {
+            final_res.compress_wire_if_accepted(headers)
+        }
     }
 }
 

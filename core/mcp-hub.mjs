@@ -134,20 +134,45 @@ export const RELAY_META_TOOLS = [
     stop_on_error: { type: "boolean", description: "When sequential=true, abort remaining calls on first failure (default true)." },
     continue_on_error: { type: "boolean", description: "Alias for stop_on_error=false." }
   }, ["calls"], { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }),
-  metaTool("relay_transfer", "Zero-Token cross-device streaming binary/text file transfer between any two online desktop nodes with per-chunk and end-to-end SHA-256 verification (file bytes never enter LLM context).", {
+  metaTool("relay_transfer", "Zero-Token cross-device streaming binary/text file transfer between any two online desktop nodes (Tailscale P2P direct AES-256-GCM first, automatic Worker chunked-relay fallback) with end-to-end SHA-256 verification.", {
     source_device: { type: "string", description: "Source device ID, name, or session (e.g. 'kfcheemsFedora')" },
     source_path: { type: "string", description: "Source file path on source_device" },
     dest_device: { type: "string", description: "Destination device ID, name, or session (e.g. 'DESKTOP-TT4QAPO')" },
     dest_path: { type: "string", description: "Destination file path on dest_device" },
-    chunk_size: { type: "integer", minimum: 16384, maximum: 2097152, description: "Chunk size in bytes (default 524288 = 512 KiB)" },
+    p2p: { type: "boolean", description: "Try Tailscale P2P direct streaming first before Worker relay fallback (default true)" },
+    chunk_size: { type: "integer", minimum: 16384, maximum: 2097152, description: "Fallback relay chunk size in bytes (default 524288 = 512 KiB)" },
     verify: { type: "boolean", description: "Verify final destination SHA-256 against source SHA-256 (default true)" }
   }, ["source_device", "source_path", "dest_device", "dest_path"], { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true }),
   metaTool("relay_fleet_upgrade", "One-click parallel rolling upgrade of Pure-Rust pcc across all (or selected) online desktop nodes with SHA-256 verification and optional detached service restart.", {
     devices: { type: "array", items: { type: "string" }, description: "Optional list of target device IDs or names; defaults to ALL currently online devices." },
-    tag: { type: "string", description: "Optional GitHub release tag (e.g. 'v2.2.0'); defaults to latest release." },
+    tag: { type: "string", description: "Optional GitHub release tag (e.g. 'v2.3.0'); defaults to latest release." },
     restart: { type: "boolean", description: "Automatically schedule a clean detached pcc restart on each upgraded node (default true)." }
-  }, [], { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true })
+  }, [], { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true }),
+  metaTool("relay_playbook", "Server-side multi-device Playbook macros: list, save, delete, or run reusable workflows (built-in: fleet_health, git_ship, cross_sync_file; plus custom playbooks) in ONE tool call.", {
+    action: { type: "string", enum: ["list", "run", "save", "delete"], description: "Playbook action" },
+    name: { type: "string", description: "Playbook name (e.g. 'fleet_health', 'git_ship', 'cross_sync_file', or custom name)" },
+    params: { type: "object", description: "Parameters for built-in playbooks or {{key}} template substitution in custom playbooks" },
+    description: { type: "string", description: "Human-readable description when action='save'" },
+    steps: {
+      type: "array",
+      description: "Ordered tool call steps when action='save'",
+      items: {
+        type: "object",
+        properties: {
+          device: { type: "string" },
+          tool: { type: "string" },
+          arguments: { type: "object" }
+        },
+        required: ["tool"]
+      }
+    }
+  }, ["action"], { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true })
 ];
+
+export const MINIMAL_PROFILE_TOOLS = new Set([
+  "turbo_exec", "turbo_read_files", "turbo_edit", "turbo_search", "turbo_batch", "turbo_read_batch",
+  "relay_list_devices", "relay_batch", "relay_read_batch", "relay_playbook"
+]);
 
 export const RELAY_RESOURCES = [
   { uri: "relay://devices", name: "Paired & Discovered Desktop Devices", description: "Live inventory of desktop devices, online state, transport, OS/arch, read-only locks, and selection.", mimeType: "application/json" },
@@ -287,7 +312,8 @@ export function transformRpcJsonOrSse(bodyText, contentType, transformObj) {
   catch { return bodyText; }
 }
 
-export function injectMetaToolsIntoBody(bodyText, contentType = "") {
+export function injectMetaToolsIntoBody(bodyText, contentType = "", profile = "full") {
+  const isMinimal = String(profile || "full").toLowerCase() === "minimal";
   return transformRpcJsonOrSse(bodyText, contentType, (obj) => {
     if (!Array.isArray(obj?.result?.tools)) return null;
     const augmented = obj.result.tools.map((tool) => {
@@ -297,7 +323,9 @@ export function injectMetaToolsIntoBody(bodyText, contentType = "") {
       return Object.hasOwn(props, "_device") ? tool : { ...tool, inputSchema: { ...schema, type: schema.type || "object", properties: { ...props, _device: DEVICE_PARAM_SCHEMA } } };
     });
     const existing = new Set(augmented.map((t) => t?.name));
-    return { ...obj, result: { ...obj.result, tools: [...augmented, ...RELAY_META_TOOLS.filter((t) => !existing.has(t.name))], ...LIST_CACHE_HINTS["tools/list"] } };
+    let merged = [...augmented, ...RELAY_META_TOOLS.filter((t) => !existing.has(t.name))];
+    if (isMinimal) merged = merged.filter((t) => MINIMAL_PROFILE_TOOLS.has(t?.name));
+    return { ...obj, result: { ...obj.result, tools: merged, ...LIST_CACHE_HINTS["tools/list"] } };
   });
 }
 
@@ -484,15 +512,46 @@ export function sendChunkedWsFrame(ws, baseMeta, bodyStr, { singleKind, startKin
   return seq;
 }
 
-async function gunzipBase64ToUtf8(b64) {
-  const binStr = atob(String(b64 || ""));
-  const bytes = new Uint8Array(binStr.length);
-  for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+async function gunzipBytesToUtf8(bytes) {
   const ds = new DecompressionStream("gzip");
   const writer = ds.writable.getWriter();
   writer.write(bytes);
   writer.close();
   return await new Response(ds.readable).text();
+}
+
+async function gunzipBase64ToUtf8(b64) {
+  const binStr = atob(String(b64 || ""));
+  const bytes = new Uint8Array(binStr.length);
+  for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+  return await gunzipBytesToUtf8(bytes);
+}
+
+/**
+ * Decode a native WebSocket binary frame (`PCCB` v1 + raw/gzip payload, zero Base64).
+ */
+export async function decodeBinaryWsFrame(rawMessage) {
+  let bytes;
+  if (rawMessage instanceof Uint8Array) bytes = rawMessage;
+  else if (rawMessage instanceof ArrayBuffer) bytes = new Uint8Array(rawMessage);
+  else if (ArrayBuffer.isView(rawMessage)) bytes = new Uint8Array(rawMessage.buffer, rawMessage.byteOffset, rawMessage.byteLength);
+  else return null;
+  if (bytes.byteLength < 10) return null;
+  if (bytes[0] !== 0x50 || bytes[1] !== 0x43 || bytes[2] !== 0x43 || bytes[3] !== 0x42) return null; // "PCCB"
+  if (bytes[4] !== 1) return null; // version 1
+  const codec = bytes[5]; // 0 = raw, 1 = gzip
+  const metaLen = new DataView(bytes.buffer, bytes.byteOffset + 6, 4).getUint32(0, false);
+  if (10 + metaLen > bytes.byteLength) return null;
+  const metaText = new TextDecoder().decode(bytes.subarray(10, 10 + metaLen));
+  const meta = JSON.parse(metaText);
+  const payload = bytes.subarray(10 + metaLen);
+  let body;
+  if (codec === 1 && typeof DecompressionStream === "function") {
+    body = await gunzipBytesToUtf8(payload);
+  } else {
+    body = new TextDecoder().decode(payload);
+  }
+  return { meta, body };
 }
 
 async function decodeWireResponse(status, headers, body) {
@@ -524,6 +583,7 @@ export function createWsRpcChannel({ defaultTimeoutMs = 75000, onManifest = null
     }
     if (typeof DecompressionStream === "function") {
       cleanHeaders["x-pcc-accept-encoding"] = "gzip";
+      cleanHeaders["x-pcc-accept-binary"] = "1";
     }
     return new Promise((resolve) => {
       let onAbort;
@@ -582,6 +642,19 @@ export function createWsRpcChannel({ defaultTimeoutMs = 75000, onManifest = null
   }
 
   async function handleMessage(ws, rawMessage, deviceId = "") {
+    if (rawMessage instanceof ArrayBuffer || ArrayBuffer.isView(rawMessage)) {
+      try {
+        const frame = await decodeBinaryWsFrame(rawMessage);
+        if (frame?.meta?.kind === "response" && frame.meta.id) {
+          const slot = inflight.get(frame.meta.id);
+          if (slot && slot.ws === ws) {
+            const decoded = await decodeWireResponse(Number(frame.meta.status) || 500, frame.meta.headers || {}, frame.body);
+            slot.resolve(decoded);
+          }
+        }
+      } catch {}
+      return;
+    }
     const raw = String(rawMessage);
     if (raw === "ping") { try { ws.send("pong"); } catch {} return; }
     let d;
@@ -1251,6 +1324,7 @@ export function createMcpHubCore(adapter) {
       const dstPath = String(args.dest_path || "").trim();
       const chunkSize = Math.min(2097152, Math.max(16384, Number(args.chunk_size) || 524288));
       const verify = args.verify !== false;
+      const tryP2p = args.p2p !== false;
       if (!srcDev || !srcPath || !dstDev || !dstPath) {
         return okJson(jsonRpcPayload(rpc.id, { error: "source_device, source_path, dest_device, and dest_path are required" }, true));
       }
@@ -1272,6 +1346,40 @@ export function createMcpHubCore(adapter) {
         return JSON.parse(txt);
       };
       try {
+        let p2pFallbackReason = "";
+        if (tryP2p && srcDev.toLowerCase() !== dstDev.toLowerCase()) {
+          try {
+            const listen = await callNode(dstDev, { action: "p2p_listen", path: dstPath, timeout_secs: 30 });
+            if (listen?.ok && listen.host && listen.port && listen.token && listen.sessionKey) {
+              const sent = await callNode(srcDev, {
+                action: "p2p_send", path: srcPath, host: listen.host, port: Number(listen.port),
+                token: listen.token, session_key: listen.sessionKey
+              });
+              if (sent?.ok) {
+                let destSha = "";
+                let verified = false;
+                if (verify) {
+                  // Wait briefly for receiver flush then stat destination
+                  await new Promise((r) => setTimeout(r, 80));
+                  const dstStat = await callNode(dstDev, { action: "stat", path: dstPath });
+                  destSha = String(dstStat.sha256 || "");
+                  verified = Boolean(sent.sha256 && destSha && String(sent.sha256).toLowerCase() === destSha.toLowerCase());
+                  if (!verified) throw new Error(`P2P SHA-256 mismatch: source=${sent.sha256} dest=${destSha}`);
+                }
+                audit({ status: 200, ok: true });
+                return okJson(jsonRpcPayload(rpc.id, {
+                  ok: true, transport: "tailscale-p2p-direct", peer: `${listen.host}:${listen.port}`,
+                  sourceDevice: srcDev, sourcePath: srcPath, destDevice: dstDev, destPath: dstPath,
+                  bytes: Number(sent.bytes || 0), sourceSha256: String(sent.sha256 || ""),
+                  ...(verify ? { destSha256: destSha, verified } : {}),
+                  elapsedMs: Date.now() - started
+                }));
+              }
+            }
+          } catch (p2pErr) {
+            p2pFallbackReason = String(p2pErr?.message || p2pErr).slice(0, 160);
+          }
+        }
         const st = await callNode(srcDev, { action: "stat", path: srcPath });
         const totalSize = Number(st.size || 0);
         const sourceSha = String(st.sha256 || "");
@@ -1304,7 +1412,9 @@ export function createMcpHubCore(adapter) {
         }
         audit({ status: 200, ok: true });
         return okJson(jsonRpcPayload(rpc.id, {
-          ok: true, sourceDevice: srcDev, sourcePath: srcPath, destDevice: dstDev, destPath: dstPath,
+          ok: true, transport: "worker-chunked-relay",
+          ...(p2pFallbackReason ? { p2pFallbackReason } : {}),
+          sourceDevice: srcDev, sourcePath: srcPath, destDevice: dstDev, destPath: dstPath,
           bytes: totalSize, chunks, sourceSha256: sourceSha, ...(verify ? { destSha256: destSha, verified } : {}),
           elapsedMs: Date.now() - started
         }));
@@ -1384,6 +1494,109 @@ export function createMcpHubCore(adapter) {
         elapsedMs: Date.now() - started,
         results
       }, okCount === 0));
+    }
+    if (name === "relay_playbook") {
+      const action = String(args.action || "").trim().toLowerCase();
+      const pbName = String(args.name || "").trim().replace(/[^a-zA-Z0-9._-]/g, "");
+      const params = args.params && typeof args.params === "object" ? args.params : {};
+      const loadCustom = async () => (adapter.getPlaybooks ? (await adapter.getPlaybooks()) || {} : {});
+      const saveCustom = async (map) => { if (adapter.savePlaybooks) await adapter.savePlaybooks(map); };
+      const builtins = {
+        fleet_health: { builtin: true, description: "Parallel health check (RTT + sysinfo) across all online desktop nodes" },
+        git_ship: { builtin: true, description: "Stage, commit, and push a git repo on target device (params: device?, cwd, message, dry_run?)" },
+        cross_sync_file: { builtin: true, description: "P2P-first cross-device file transfer with SHA-256 verification (params: source_device, source_path, dest_device, dest_path)" }
+      };
+      if (action === "list") {
+        const custom = await loadCustom();
+        audit({ status: 200, ok: true });
+        return okJson(jsonRpcPayload(rpc.id, {
+          ok: true,
+          builtins,
+          custom: Object.fromEntries(Object.entries(custom).map(([k, v]) => [k, { description: v.description || "", steps: Array.isArray(v.steps) ? v.steps.length : 0 }]))
+        }));
+      }
+      if (action === "save") {
+        if (!pbName || !Array.isArray(args.steps) || !args.steps.length) {
+          return okJson(jsonRpcPayload(rpc.id, { ok: false, error: "name and non-empty steps[] are required for save" }, true));
+        }
+        if (builtins[pbName]) {
+          return okJson(jsonRpcPayload(rpc.id, { ok: false, error: `Cannot overwrite built-in playbook '${pbName}'` }, true));
+        }
+        const custom = await loadCustom();
+        custom[pbName] = { description: String(args.description || ""), steps: args.steps.slice(0, 20), updatedAt: new Date().toISOString() };
+        await saveCustom(custom);
+        audit({ status: 200, ok: true });
+        return okJson(jsonRpcPayload(rpc.id, { ok: true, saved: pbName, steps: custom[pbName].steps.length }));
+      }
+      if (action === "delete") {
+        if (!pbName) return okJson(jsonRpcPayload(rpc.id, { ok: false, error: "name is required for delete" }, true));
+        const custom = await loadCustom();
+        const existed = Object.hasOwn(custom, pbName);
+        delete custom[pbName];
+        if (existed) await saveCustom(custom);
+        audit({ status: 200, ok: true });
+        return okJson(jsonRpcPayload(rpc.id, { ok: true, deleted: pbName, existed }));
+      }
+      if (action === "run") {
+        if (!pbName) return okJson(jsonRpcPayload(rpc.id, { ok: false, error: "name is required for run" }, true));
+        const mcpSessionId = String(headers?.["mcp-session-id"] || "").trim();
+        const subHeaders = { "content-type": "application/json", accept: "application/json", ...(mcpSessionId ? { "mcp-session-id": mcpSessionId } : {}), ...(headers?.["mcp-protocol-version"] ? { "mcp-protocol-version": headers["mcp-protocol-version"] } : {}) };
+        if (pbName === "fleet_health") {
+          const all = (await adapter.listDevices({ refresh: true })).filter((d) => d.online);
+          const checks = await Promise.all(all.map(async (dev) => {
+            const [pingRes, sysRes] = await Promise.all([
+              adapter.pingDevice(dev),
+              handleMcp({
+                method: "POST", headers: subHeaders,
+                body: JSON.stringify({ jsonrpc: "2.0", id: `pb-${crypto.randomUUID()}`, method: "tools/call", params: { name: "turbo_sysinfo", arguments: { _device: dev.id, action: "summary" } } }),
+                actor, signal
+              })
+            ]);
+            let sysText = "";
+            try { sysText = JSON.parse(sysRes.body || "{}")?.result?.content?.[0]?.text || ""; } catch {}
+            return { name: dev.name, id: dev.id, platform: `${dev.platform}/${dev.arch || ""}`, cliVersion: dev.cliVersion || "", rttMs: pingRes?.rttMs ?? null, pingOk: Boolean(pingRes?.ok), sysinfo: sysText.slice(0, 400) };
+          }));
+          audit({ status: 200, ok: true });
+          return okJson(jsonRpcPayload(rpc.id, { ok: true, playbook: "fleet_health", onlineCount: checks.length, elapsedMs: Date.now() - started, nodes: checks }));
+        }
+        if (pbName === "cross_sync_file") {
+          const res = await handleMcp({
+            method: "POST", headers: subHeaders,
+            body: JSON.stringify({ jsonrpc: "2.0", id: rpc.id, method: "tools/call", params: { name: "relay_transfer", arguments: params } }),
+            actor, signal
+          });
+          return res;
+        }
+        if (pbName === "git_ship") {
+          const cwd = String(params.cwd || "").trim();
+          const msg = String(params.message || "chore: update").replace(/"/g, '\\"');
+          const dev = params.device ? String(params.device) : undefined;
+          const dryRun = Boolean(params.dry_run);
+          const cmd = dryRun ? "git status -s" : `git status -s && git add -A && git commit -m "${msg}" && git push`;
+          const res = await handleMcp({
+            method: "POST", headers: subHeaders,
+            body: JSON.stringify({ jsonrpc: "2.0", id: rpc.id, method: "tools/call", params: { name: "turbo_exec", arguments: { ...(dev ? { _device: dev } : {}), ...(cwd ? { cwd } : {}), command: cmd } } }),
+            actor, signal
+          });
+          return res;
+        }
+        const custom = await loadCustom();
+        const pb = custom[pbName];
+        if (!pb) return okJson(jsonRpcPayload(rpc.id, { ok: false, error: `Unknown playbook '${pbName}'` }, true));
+        const subst = (v) => {
+          if (typeof v === "string") return v.replace(/\{\{([a-zA-Z0-9_.-]+)\}\}/g, (_, k) => (Object.hasOwn(params, k) ? String(params[k]) : `{{${k}}}`));
+          if (Array.isArray(v)) return v.map(subst);
+          if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, val]) => [k, subst(val)]));
+          return v;
+        };
+        const calls = pb.steps.map((s) => ({ ...(s.device ? { device: subst(s.device) } : {}), tool: s.tool, arguments: subst(s.arguments || {}) }));
+        return await handleMcp({
+          method: "POST", headers: subHeaders,
+          body: JSON.stringify({ jsonrpc: "2.0", id: rpc.id, method: "tools/call", params: { name: "relay_batch", arguments: { calls, sequential: true, stop_on_error: true } } }),
+          actor, signal
+        });
+      }
+      return okJson(jsonRpcPayload(rpc.id, { ok: false, error: "action must be list, run, save, or delete" }, true));
     }
     return okJson(jsonRpcPayload(rpc.id, { error: "Unknown relay tool" }, true));
   }
@@ -1587,12 +1800,13 @@ export function createMcpHubCore(adapter) {
       });
     }
 
+    const toolProfile = String(headers["x-pcc-tool-profile"] || "full").trim().toLowerCase();
     if (mcpMethod === "tools/list" && headers["x-no-cache"] !== "1" && adapter.getCachedManifest) {
       const cachedTools = await adapter.getCachedManifest(targetDevice.connKey || targetDevice.id, targetDevice.id);
       if (Array.isArray(cachedTools)) {
         const filtered = targetDevice.readOnly ? cachedTools.filter((t) => READONLY_UPSTREAM_TOOLS.has(t?.name)) : cachedTools;
-        const merged = injectMetaToolsIntoBody(JSON.stringify({ jsonrpc: "2.0", id: rpc?.id ?? null, result: { tools: filtered } }), "application/json");
-        adapter.recordAudit({ actor, deviceId: targetDevice.id, deviceName: targetDevice.name, mcpMethod, mcpName: "tools/list(cached)", status: 200, durationMs: Date.now() - started, ok: true });
+        const merged = injectMetaToolsIntoBody(JSON.stringify({ jsonrpc: "2.0", id: rpc?.id ?? null, result: { tools: filtered } }), "application/json", toolProfile);
+        adapter.recordAudit({ actor, deviceId: targetDevice.id, deviceName: targetDevice.name, mcpMethod, mcpName: `tools/list(cached:${toolProfile})`, status: 200, durationMs: Date.now() - started, ok: true });
         return { status: 200, headers: { "content-type": "application/json", "cache-control": "no-store", etag: computeWeakEtag(merged), [adapter.cacheHeaderName || "x-pcc-edge-cache"]: "HIT" }, body: merged };
       }
     }
@@ -1627,7 +1841,7 @@ export function createMcpHubCore(adapter) {
     if (!isE2ee && responseBody && res.status >= 200 && res.status < 300) {
       if (mcpMethod === "tools/list") {
         if (adapter.setCachedManifest) { try { const p = JSON.parse(responseBody); if (Array.isArray(p?.result?.tools)) await adapter.setCachedManifest(targetDevice.connKey || targetDevice.id, p.result.tools.slice(0, 250)); } catch {} }
-        responseBody = injectMetaToolsIntoBody(responseBody, ct);
+        responseBody = injectMetaToolsIntoBody(responseBody, ct, toolProfile);
         outHeaders.etag = computeWeakEtag(responseBody);
       } else if (mcpMethod === "initialize" || mcpMethod === "server/discover") {
         responseBody = enrichInitializeBody(responseBody, ct, devices, hubMeta, mcpMethod === "server/discover");

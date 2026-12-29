@@ -2,7 +2,10 @@ use crate::bridge::LocalBridge;
 use crate::config::{
     arch_name, platform_name, save_creds, username, DeviceCreds, PKG_VERSION,
 };
-use crate::protocol::{encode_response_frames, IncomingFrame, MAX_REASSEMBLED_BYTES};
+use crate::protocol::{
+    encode_binary_response_frame, encode_response_frames, header_val, IncomingFrame,
+    MAX_REASSEMBLED_BYTES,
+};
 use futures_util::{SinkExt, StreamExt};
 use http::Request;
 use serde_json::json;
@@ -253,7 +256,14 @@ pub async fn run_relay_loop(
                                         let h = frame.headers.unwrap_or_default();
                                         let body = frame.body.unwrap_or_default();
                                         tokio::spawn(async move {
+                                            let accept_bin = header_val(&h, "x-pcc-accept-binary") == "1";
                                             let res = b.handle_rpc(&m, &h, &body).await;
+                                            if accept_bin {
+                                                if let Some(bin) = encode_binary_response_frame(&id, &res) {
+                                                    let _ = out_tx.send(Message::Binary(bin.into()));
+                                                    return;
+                                                }
+                                            }
                                             for encoded in encode_response_frames(&id, &res) {
                                                 let _ = out_tx.send(Message::Text(encoded.into()));
                                             }
@@ -293,7 +303,14 @@ pub async fn run_relay_loop(
                                             let out_tx = tx.clone();
                                             let body = entry.chunks.concat();
                                             tokio::spawn(async move {
+                                                let accept_bin = header_val(&entry.headers, "x-pcc-accept-binary") == "1";
                                                 let res = b.handle_rpc(&entry.method, &entry.headers, &body).await;
+                                                if accept_bin {
+                                                    if let Some(bin) = encode_binary_response_frame(&id, &res) {
+                                                        let _ = out_tx.send(Message::Binary(bin.into()));
+                                                        return;
+                                                    }
+                                                }
                                                 for encoded in encode_response_frames(&id, &res) {
                                                     let _ = out_tx.send(Message::Text(encoded.into()));
                                                 }

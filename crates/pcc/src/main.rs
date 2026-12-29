@@ -4,6 +4,7 @@ mod doc_reader;
 mod e2ee;
 mod fuzzy_diff;
 mod index;
+mod p2p;
 mod policy;
 mod protocol;
 mod pty;
@@ -168,12 +169,13 @@ async fn main() {
 
             let index = Arc::new(WorkspaceIndex::new(cwd.clone()));
             let idx_clone = index.clone();
-            let idx_stats = tokio::task::spawn_blocking(move || idx_clone.build(12000, 20000))
+            let idx_stats = tokio::task::spawn_blocking(move || idx_clone.build(50_000, 60_000))
                 .await
                 .unwrap_or_default();
+            let watching = index.start_watcher();
             eprintln!(
-                "⚡ Workspace indexed in {}ms ({} files, {} symbols)",
-                idx_stats.elapsed_ms, idx_stats.files, idx_stats.symbols
+                "⚡ Workspace indexed in {}ms ({} files, {} symbols, {} trigrams, watcher={})",
+                idx_stats.elapsed_ms, idx_stats.files, idx_stats.symbols, idx_stats.trigrams, watching
             );
 
             let e2ee_kp = if cli.e2ee {
