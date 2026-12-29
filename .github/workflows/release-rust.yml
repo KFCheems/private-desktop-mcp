@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - 'v2*'
+      - 'v3*'
+      - 'v4*'
   workflow_dispatch:
     inputs:
       tag:
