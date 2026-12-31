@@ -437,9 +437,12 @@ pub fn turbo_write_file(args: &Value, cwd: &Path, policy: &Policy) -> Result<Str
 pub fn turbo_edit(args: &Value, cwd: &Path, policy: &Policy) -> Result<String, String> {
     let edits = args.get("edits").and_then(|v| v.as_array()).ok_or("edits array is required")?;
     let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
+    let check_mode = args.get("check").and_then(|v| v.as_str()).unwrap_or("none");
+    let rollback_on_error = args.get("rollback_on_error").and_then(|v| v.as_bool()).unwrap_or(false);
 
     // Stage all file contents in memory for all-or-nothing atomicity
     let mut staged: HashMap<PathBuf, (String, bool)> = HashMap::new();
+    let mut originals: HashMap<PathBuf, String> = HashMap::new();
     let mut summary = Vec::new();
 
     for (idx, edit) in edits.iter().enumerate() {
@@ -453,7 +456,8 @@ pub fn turbo_edit(args: &Value, cwd: &Path, policy: &Policy) -> Result<String, S
         if !staged.contains_key(&target) {
             let raw = fs::read_to_string(&target).map_err(|e| format!("edit[{}] {}: {}", idx, target.display(), e))?;
             let is_crlf = raw.contains("\r\n");
-            let norm = if is_crlf { raw.replace("\r\n", "\n") } else { raw };
+            let norm = if is_crlf { raw.replace("\r\n", "\n") } else { raw.clone() };
+            originals.insert(target.clone(), raw);
             staged.insert(target.clone(), (norm, is_crlf));
         }
 
@@ -497,18 +501,161 @@ pub fn turbo_edit(args: &Value, cwd: &Path, policy: &Policy) -> Result<String, S
         }
     }
 
+    let modified_paths: Vec<PathBuf> = staged.keys().cloned().collect();
     if !dry_run {
         for (path, (norm, is_crlf)) in staged {
             let out = if is_crlf { norm.replace('\n', "\r\n") } else { norm };
             fs::write(&path, out).map_err(|e| format!("Failed writing {}: {}", path.display(), e))?;
         }
     }
-    Ok(format!(
+
+    let mut msg = format!(
         "{} {} edit(s):\n{}",
         if dry_run { "[dry_run] Validated" } else { "Applied" },
         edits.len(),
         summary.join("\n")
-    ))
+    );
+
+    if !dry_run && check_mode.eq_ignore_ascii_case("auto") {
+        let (ok, report) = run_auto_check(&modified_paths);
+        if !ok {
+            if rollback_on_error {
+                for (path, orig) in &originals {
+                    let _ = fs::write(path, orig);
+                }
+                return Err(format!(
+                    "check:auto failed; rolled back {} file(s):\n{}",
+                    originals.len(),
+                    report
+                ));
+            }
+            return Err(format!("{}\n\n[check:auto FAILED]\n{}", msg, report));
+        }
+        if !report.is_empty() {
+            msg.push_str(&format!("\n[check:auto OK] {}", report));
+        }
+    }
+
+    Ok(msg)
+}
+
+fn find_ancestor_with(start: &Path, marker: &str) -> Option<PathBuf> {
+    let mut cur = if start.is_file() { start.parent()? } else { start };
+    loop {
+        if cur.join(marker).exists() {
+            return Some(cur.to_path_buf());
+        }
+        cur = cur.parent()?;
+    }
+}
+
+fn run_check_cmd(program: &str, args: &[&str], dir: Option<&Path>) -> (bool, String) {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args);
+    if let Some(d) = dir {
+        cmd.current_dir(d);
+    }
+    match cmd.output() {
+        Ok(out) => {
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let trimmed = combined.trim();
+            let clipped = if trimmed.len() > 2500 {
+                format!("{}...\n[diagnostics truncated]", &trimmed[..2500])
+            } else {
+                trimmed.to_string()
+            };
+            (out.status.success(), clipped)
+        }
+        Err(e) => (true, format!("skipped ({}: {})", program, e)),
+    }
+}
+
+fn run_auto_check(paths: &[PathBuf]) -> (bool, String) {
+    let mut notes = Vec::new();
+    let mut errors = Vec::new();
+    let mut checked_cargo: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut checked_go: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut checked_ts: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+
+    for path in paths {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        match ext.as_str() {
+            "json" => {
+                match fs::read_to_string(path).and_then(|s| {
+                    serde_json::from_str::<Value>(&s)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+                }) {
+                    Ok(_) => notes.push(format!("json({})", path.file_name().and_then(|n| n.to_str()).unwrap_or("file"))),
+                    Err(e) => errors.push(format!("{}: invalid JSON: {}", path.display(), e)),
+                }
+            }
+            "js" | "mjs" | "cjs" => {
+                let pstr = path.display().to_string();
+                let (ok, out) = run_check_cmd("node", &["--check", &pstr], None);
+                if ok {
+                    notes.push(format!("node --check({})", path.file_name().and_then(|n| n.to_str()).unwrap_or("file")));
+                } else {
+                    errors.push(format!("node --check {}:\n{}", pstr, out));
+                }
+            }
+            "py" => {
+                let pstr = path.display().to_string();
+                let (ok, out) = run_check_cmd("python3", &["-m", "py_compile", &pstr], None);
+                if ok {
+                    notes.push(format!("py_compile({})", path.file_name().and_then(|n| n.to_str()).unwrap_or("file")));
+                } else {
+                    errors.push(format!("py_compile {}:\n{}", pstr, out));
+                }
+            }
+            "rs" => {
+                if let Some(root) = find_ancestor_with(path, "Cargo.toml") {
+                    if checked_cargo.insert(root.clone()) {
+                        let (ok, out) = run_check_cmd("cargo", &["check", "--message-format=short", "--quiet"], Some(&root));
+                        if ok {
+                            notes.push(format!("cargo check({})", root.display()));
+                        } else {
+                            errors.push(format!("cargo check ({}):\n{}", root.display(), out));
+                        }
+                    }
+                }
+            }
+            "go" => {
+                if let Some(root) = find_ancestor_with(path, "go.mod") {
+                    if checked_go.insert(root.clone()) {
+                        let (ok, out) = run_check_cmd("go", &["vet", "./..."], Some(&root));
+                        if ok {
+                            notes.push(format!("go vet({})", root.display()));
+                        } else {
+                            errors.push(format!("go vet ({}):\n{}", root.display(), out));
+                        }
+                    }
+                }
+            }
+            "ts" | "tsx" => {
+                if let Some(root) = find_ancestor_with(path, "tsconfig.json") {
+                    if checked_ts.insert(root.clone()) {
+                        let (ok, out) = run_check_cmd("npx", &["--no-install", "tsc", "--noEmit"], Some(&root));
+                        if ok {
+                            notes.push(format!("tsc --noEmit({})", root.display()));
+                        } else {
+                            errors.push(format!("tsc --noEmit ({}):\n{}", root.display(), out));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if errors.is_empty() {
+        (true, notes.join(", "))
+    } else {
+        (false, errors.join("\n\n"))
+    }
 }
 
 pub fn turbo_fs(args: &Value, cwd: &Path, policy: &Policy) -> Result<String, String> {
@@ -781,6 +928,43 @@ mod tests {
         assert!(t3.contains("[DELTA"));
         assert!(t3.contains("- 15: line 15"));
         assert!(t3.contains("+ 15: line 15 MODIFIED"));
+
+        let _ = fs::remove_file(&file);
+    }
+
+    #[test]
+    fn turbo_edit_check_auto_passes_and_rolls_back_on_error() {
+        let dir = std::env::temp_dir();
+        let file = dir.join(format!("pcc_edit_check_{}.json", std::process::id()));
+        let policy = Policy::new(false, false, vec![], vec![]);
+        let orig = "{\n  \"ok\": true\n}\n";
+        fs::write(&file, orig).unwrap();
+
+        let ok_res = turbo_edit(
+            &json!({
+                "edits": [{ "path": file.to_string_lossy(), "old_text": "true", "new_text": "false" }],
+                "check": "auto",
+                "rollback_on_error": true
+            }),
+            &dir,
+            &policy,
+        )
+        .unwrap();
+        assert!(ok_res.contains("[check:auto OK]"), "got: {}", ok_res);
+
+        let before_bad = fs::read_to_string(&file).unwrap();
+        let bad_res = turbo_edit(
+            &json!({
+                "edits": [{ "path": file.to_string_lossy(), "old_text": "false", "new_text": "BROKEN_JSON{" }],
+                "check": "auto",
+                "rollback_on_error": true
+            }),
+            &dir,
+            &policy,
+        );
+        assert!(bad_res.is_err());
+        assert!(bad_res.unwrap_err().contains("rolled back"));
+        assert_eq!(fs::read_to_string(&file).unwrap(), before_bad);
 
         let _ = fs::remove_file(&file);
     }

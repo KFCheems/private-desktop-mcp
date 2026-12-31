@@ -411,6 +411,85 @@ fn gui_windows(action: &str, args: &Value) -> Result<String, String> {
             ps_run(&format!("Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('{}')", raw))?;
             Ok(json!({ "ok": true, "action": action }).to_string())
         }
+        "bg_invoke" => {
+            let ctrl_name = args
+                .get("name")
+                .or_else(|| args.get("text"))
+                .and_then(|v| v.as_str())
+                .ok_or("name is required for bg_invoke")?
+                .replace('\'', "''");
+            let win_title = args
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .replace('\'', "''");
+            let s = format!(
+                "Add-Type -AssemblyName UIAutomationClient; \
+                 $root = [System.Windows.Automation.AutomationElement]::RootElement; \
+                 $scope = $root; \
+                 if ('{win}') {{ \
+                   $wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition); \
+                   for ($i=0; $i -lt $wins.Count; $i++) {{ if ($wins.Item($i).Current.Name -like '*{win}*') {{ $scope = $wins.Item($i); break }} }} \
+                 }}; \
+                 $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, '{name}'); \
+                 $el = $scope.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond); \
+                 if (-not $el) {{ \
+                   $all = $scope.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition); \
+                   for ($i=0; $i -lt [Math]::Min($all.Count, 400); $i++) {{ if ($all.Item($i).Current.Name -like '*{name}*') {{ $el = $all.Item($i); break }} }} \
+                 }}; \
+                 if (-not $el) {{ throw 'Control not found: {name}' }}; \
+                 $pat = $null; $used = ''; \
+                 if ($el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pat)) {{ $pat.Invoke(); $used = 'InvokePattern' }} \
+                 elseif ($el.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pat)) {{ $pat.Toggle(); $used = 'TogglePattern' }} \
+                 elseif ($el.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pat)) {{ $pat.Select(); $used = 'SelectionItemPattern' }} \
+                 else {{ throw 'Control does not support Invoke/Toggle/SelectionItem pattern' }}; \
+                 @{{ ok=$true; action='bg_invoke'; focusFree=$true; pattern=$used; control=$el.Current.Name; window=$scope.Current.Name }} | ConvertTo-Json -Compress",
+                win = win_title,
+                name = ctrl_name
+            );
+            ps_run(&s)
+        }
+        "bg_set_value" => {
+            let ctrl_name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or("name is required for bg_set_value")?
+                .replace('\'', "''");
+            let val = args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .ok_or("text is required for bg_set_value")?
+                .replace('\'', "''");
+            let win_title = args
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .replace('\'', "''");
+            let s = format!(
+                "Add-Type -AssemblyName UIAutomationClient; \
+                 $root = [System.Windows.Automation.AutomationElement]::RootElement; \
+                 $scope = $root; \
+                 if ('{win}') {{ \
+                   $wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition); \
+                   for ($i=0; $i -lt $wins.Count; $i++) {{ if ($wins.Item($i).Current.Name -like '*{win}*') {{ $scope = $wins.Item($i); break }} }} \
+                 }}; \
+                 $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, '{name}'); \
+                 $el = $scope.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond); \
+                 if (-not $el) {{ \
+                   $all = $scope.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition); \
+                   for ($i=0; $i -lt [Math]::Min($all.Count, 400); $i++) {{ if ($all.Item($i).Current.Name -like '*{name}*') {{ $el = $all.Item($i); break }} }} \
+                 }}; \
+                 if (-not $el) {{ throw 'Control not found: {name}' }}; \
+                 $pat = $null; \
+                 if (-not $el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pat)) {{ throw 'Control does not support ValuePattern' }}; \
+                 $pat.SetValue('{val}'); \
+                 @{{ ok=$true; action='bg_set_value'; focusFree=$true; pattern='ValuePattern'; control=$el.Current.Name; window=$scope.Current.Name }} | ConvertTo-Json -Compress",
+                win = win_title,
+                name = ctrl_name,
+                val = val
+            );
+            ps_run(&s)
+        }
         _ => Err(format!("Unsupported turbo_gui action: {}", action)),
     }
 }

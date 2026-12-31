@@ -103,12 +103,14 @@ impl ToolEngine {
                     "create_dirs": { "type": "boolean" }
                 }
             }), &wr_idem),
-            tool_def("turbo_edit", "Atomic multi-hunk/multi-file exact search-and-replace editor with CRLF auto-compatibility, expected_replacements guard, and fuzzy-match diagnostics.", json!({
+            tool_def("turbo_edit", "Atomic multi-hunk/multi-file exact search-and-replace editor with CRLF auto-compatibility, expected_replacements guard, fuzzy-match diagnostics, optional check='auto' syntax/compile verification, and rollback_on_error.", json!({
                 "type": "object",
                 "required": ["edits"],
                 "properties": {
                     "edits": { "type": "array" },
-                    "dry_run": { "type": "boolean" }
+                    "dry_run": { "type": "boolean" },
+                    "check": { "type": "string", "enum": ["none", "auto"], "description": "Run 0ms-RTT local syntax/compile check (json/js/py/rs/go/ts) right after editing" },
+                    "rollback_on_error": { "type": "boolean", "description": "Restore original files automatically if check='auto' fails" }
                 }
             }), &wr),
             tool_def("turbo_patch_data", "Structured JSON / TOML / ENV / INI key-path patcher (set, delete, merge) without fragile whitespace matching.", json!({
@@ -273,12 +275,13 @@ impl ToolEngine {
                 "type": "object",
                 "properties": { "items": { "type": "array" }, "duration_ms": { "type": "integer" } }
             }), &ro),
-            tool_def("turbo_gui", "Cross-platform desktop GUI control, Accessibility UI tree inspector, and Set-of-Mark click_id targeting.", json!({
+            tool_def("turbo_gui", "Cross-platform desktop GUI control, Accessibility UI tree inspector, Set-of-Mark click_id targeting, and Windows UIA focus-free bg_invoke/bg_set_value.", json!({
                 "type": "object",
                 "required": ["action"],
                 "properties": {
-                    "action": { "type": "string", "enum": ["windows", "focus", "ui_tree", "click", "double_click", "right_click", "click_id", "double_click_id", "right_click_id", "move", "drag", "scroll", "type_text", "hotkey"] },
+                    "action": { "type": "string", "enum": ["windows", "focus", "ui_tree", "click", "double_click", "right_click", "click_id", "double_click_id", "right_click_id", "bg_invoke", "bg_set_value", "move", "drag", "scroll", "type_text", "hotkey"] },
                     "id": { "type": "integer", "description": "SoM numbered element ID from turbo_screenshot(annotate_ui: true)" },
+                    "name": { "type": "string", "description": "Control name for focus-free bg_invoke / bg_set_value" },
                     "title": { "type": "string" },
                     "x": { "type": "integer" },
                     "y": { "type": "integer" },
