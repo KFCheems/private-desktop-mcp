@@ -35,6 +35,75 @@ pub fn expected_asset_name() -> Result<String, String> {
     }
 }
 
+fn direct_release_urls(tag: Option<&str>, asset_name: &str) -> (String, String, String) {
+    match tag {
+        Some(t) => (
+            t.to_string(),
+            format!("https://github.com/{}/releases/download/{}/{}", REPO, t, asset_name),
+            format!("https://github.com/{}/releases/download/{}/{}.sha256", REPO, t, asset_name),
+        ),
+        None => (
+            "latest".to_string(),
+            format!("https://github.com/{}/releases/latest/download/{}", REPO, asset_name),
+            format!("https://github.com/{}/releases/latest/download/{}.sha256", REPO, asset_name),
+        ),
+    }
+}
+
+async fn resolve_release_urls(
+    client: &reqwest::Client,
+    target_tag: Option<&str>,
+    asset_name: &str,
+) -> (String, String, Option<String>) {
+    // When an explicit tag is given, skip GitHub REST API entirely to avoid anonymous 403 rate limits.
+    if let Some(tag) = target_tag {
+        let (label, bin, sha) = direct_release_urls(Some(tag), asset_name);
+        return (label, bin, Some(sha));
+    }
+
+    let api_url = format!("https://api.github.com/repos/{}/releases/latest", REPO);
+    eprintln!("🔍 Checking GitHub Releases ({})...", api_url);
+    let mut req = client.get(&api_url);
+    if let Ok(tok) = std::env::var("GITHUB_TOKEN").or_else(|_| std::env::var("GH_TOKEN")) {
+        let t = tok.trim();
+        if !t.is_empty() {
+            req = req.bearer_auth(t);
+        }
+    }
+
+    if let Ok(resp) = req.send().await {
+        if resp.status().is_success() {
+            if let Ok(rel) = resp.json::<serde_json::Value>().await {
+                if let (Some(tag), Some(assets)) = (rel["tag_name"].as_str(), rel["assets"].as_array()) {
+                    if let Some(bin_url) = assets
+                        .iter()
+                        .find(|a| a["name"].as_str() == Some(asset_name))
+                        .and_then(|a| a["browser_download_url"].as_str())
+                    {
+                        let sha_name = format!("{}.sha256", asset_name);
+                        let sha_url = assets
+                            .iter()
+                            .find(|a| a["name"].as_str() == Some(sha_name.as_str()))
+                            .and_then(|a| a["browser_download_url"].as_str())
+                            .map(|s| s.to_string());
+                        return (tag.to_string(), bin_url.to_string(), sha_url);
+                    }
+                }
+            }
+        } else {
+            eprintln!(
+                "⚠️ GitHub API returned HTTP {}; falling back to direct release redirect URL.",
+                resp.status()
+            );
+        }
+    } else {
+        eprintln!("⚠️ GitHub API unreachable; falling back to direct release redirect URL.");
+    }
+
+    let (label, bin, sha) = direct_release_urls(None, asset_name);
+    (label, bin, Some(sha))
+}
+
 pub async fn run_upgrade(target_tag: Option<&str>) -> Result<(), String> {
     let asset_name = expected_asset_name()?;
     let client = reqwest::Client::builder()
@@ -43,68 +112,36 @@ pub async fn run_upgrade(target_tag: Option<&str>) -> Result<(), String> {
         .build()
         .map_err(|e| e.to_string())?;
 
-    let api_url = match target_tag {
-        Some(tag) => format!("https://api.github.com/repos/{}/releases/tags/{}", REPO, tag),
-        None => format!("https://api.github.com/repos/{}/releases/latest", REPO),
-    };
-
-    eprintln!("🔍 Checking GitHub Releases ({})...", api_url);
-    let rel: serde_json::Value = client
-        .get(&api_url)
-        .send()
-        .await
-        .map_err(|e| format!("Failed querying GitHub Releases: {}", e))?
-        .error_for_status()
-        .map_err(|e| format!("GitHub Releases HTTP error: {}", e))?
-        .json()
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let tag = rel["tag_name"].as_str().unwrap_or("unknown");
-    let assets = rel["assets"].as_array().ok_or("No assets found in release")?;
-
-    let bin_url = assets
-        .iter()
-        .find(|a| a["name"].as_str() == Some(asset_name.as_str()))
-        .and_then(|a| a["browser_download_url"].as_str())
-        .ok_or_else(|| format!("Asset '{}' not found in release {}", asset_name, tag))?;
-
-    let sha_name = format!("{}.sha256", asset_name);
-    let sha_url = assets
-        .iter()
-        .find(|a| a["name"].as_str() == Some(sha_name.as_str()))
-        .and_then(|a| a["browser_download_url"].as_str());
+    let (tag, bin_url, sha_url) = resolve_release_urls(&client, target_tag, &asset_name).await;
 
     eprintln!("⬇️  Downloading {} ({})...", asset_name, tag);
     let bytes = client
-        .get(bin_url)
+        .get(&bin_url)
         .send()
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("Download failed: {}", e))?
         .error_for_status()
-        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("Download HTTP error: {}", e))?
         .bytes()
         .await
         .map_err(|e| e.to_string())?;
 
     let actual_sha = format!("{:x}", Sha256::digest(&bytes));
     if let Some(surl) = sha_url {
-        let expected_raw = client
-            .get(surl)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?
-            .text()
-            .await
-            .map_err(|e| e.to_string())?;
-        let expected_sha = expected_raw.split_whitespace().next().unwrap_or("").trim();
-        if !expected_sha.is_empty() && !expected_sha.eq_ignore_ascii_case(&actual_sha) {
-            return Err(format!(
-                "SHA-256 mismatch! expected={}, actual={}",
-                expected_sha, actual_sha
-            ));
+        if let Ok(resp) = client.get(&surl).send().await {
+            if resp.status().is_success() {
+                if let Ok(expected_raw) = resp.text().await {
+                    let expected_sha = expected_raw.split_whitespace().next().unwrap_or("").trim();
+                    if !expected_sha.is_empty() && !expected_sha.eq_ignore_ascii_case(&actual_sha) {
+                        return Err(format!(
+                            "SHA-256 mismatch! expected={}, actual={}",
+                            expected_sha, actual_sha
+                        ));
+                    }
+                    eprintln!("🔒 SHA-256 verified ({})", &actual_sha[..16]);
+                }
+            }
         }
-        eprintln!("🔒 SHA-256 verified ({})", &actual_sha[..16]);
     }
 
     let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -140,4 +177,22 @@ pub async fn run_upgrade(target_tag: Option<&str>) -> Result<(), String> {
 
     eprintln!("✅ Upgraded pcc → {} at {}", tag, current_exe.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_urls_match_expected_format() {
+        let (label, bin, sha) = direct_release_urls(Some("v3.2.0"), "pcc-linux-x64");
+        assert_eq!(label, "v3.2.0");
+        assert!(bin.ends_with("/releases/download/v3.2.0/pcc-linux-x64"));
+        assert!(sha.ends_with("/releases/download/v3.2.0/pcc-linux-x64.sha256"));
+
+        let (label2, bin2, sha2) = direct_release_urls(None, "pcc-windows-x64.exe");
+        assert_eq!(label2, "latest");
+        assert!(bin2.ends_with("/releases/latest/download/pcc-windows-x64.exe"));
+        assert!(sha2.ends_with("/releases/latest/download/pcc-windows-x64.exe.sha256"));
+    }
 }

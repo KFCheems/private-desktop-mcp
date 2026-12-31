@@ -7,6 +7,7 @@ mod hub;
 mod hub_ops;
 mod hub_script;
 mod index;
+mod instance_lock;
 mod p2p;
 mod policy;
 mod protocol;
@@ -69,6 +70,10 @@ struct Cli {
     /// Enable X25519 + AES-256-GCM end-to-end encryption
     #[arg(long, global = true, env = "PCC_E2EE")]
     e2ee: bool,
+
+    /// Allow multiple `pcc up` instances against the same relay URL
+    #[arg(long, global = true)]
+    allow_multi: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -87,7 +92,7 @@ enum Commands {
         #[arg(long)]
         tag: Option<String>,
     },
-    /// Run a pure-Rust local Tailnet/LAN MCP Hub (zero Cloudflare Worker overhead)
+    /// [LEGACY/DEPRECATED] Optional local Tailnet/LAN MCP Hub (Cloudflare Worker relay is recommended)
     Hub {
         /// Listen address (e.g. 0.0.0.0:8788 or 127.0.0.1:8788)
         #[arg(long, default_value = "0.0.0.0:8788")]
@@ -124,15 +129,62 @@ async fn main() {
             let git_ok = std::process::Command::new("git").arg("--version").output().is_ok();
             let pdftotext_ok = std::process::Command::new("pdftotext").arg("-v").output().is_ok();
             let paired = load_creds().is_some();
+            let current_exe = std::env::current_exe()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "unknown".to_string());
+            let mut path_hits: Vec<String> = Vec::new();
+            let mut legacy_shims: Vec<String> = Vec::new();
+            if let Ok(path_var) = std::env::var("PATH") {
+                let sep = if cfg!(windows) { ';' } else { ':' };
+                let candidates: &[&str] = if cfg!(windows) {
+                    &["pcc.exe", "pcc.ps1", "pcc.cmd", "pcc"]
+                } else {
+                    &["pcc"]
+                };
+                for dir in path_var.split(sep).filter(|d| !d.trim().is_empty()) {
+                    for name in candidates {
+                        let p = std::path::Path::new(dir).join(name);
+                        if p.is_file() {
+                            let ps = p.display().to_string();
+                            if !path_hits.contains(&ps) {
+                                path_hits.push(ps.clone());
+                            }
+                            if let Ok(content) = std::fs::read_to_string(&p) {
+                                if content.contains("@juexibobi/private-desktop-mcp")
+                                    || (content.contains("cli.mjs") && content.contains("node"))
+                                {
+                                    if !legacy_shims.contains(&ps) {
+                                        legacy_shims.push(ps);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             println!(
-                "PCC Pure-Rust Doctor v{}\n  Paired:    {}\n  ripgrep:   {}\n  git:       {}\n  pdftotext: {}\n  POSIX PTY: {}",
+                "PCC Pure-Rust Doctor v{}\n  Binary:    {}\n  Paired:    {}\n  ripgrep:   {}\n  git:       {}\n  pdftotext: {}\n  POSIX PTY: {}\n  PATH hits: {}",
                 PKG_VERSION,
+                current_exe,
                 if paired { "OK" } else { "NOT PAIRED (run `pcc pair`)" },
                 if rg_ok { "OK" } else { "missing (native Rust fallback active)" },
                 if git_ok { "OK" } else { "missing" },
                 if pdftotext_ok { "OK" } else { "missing (pure-Rust fallback active)" },
-                if cfg!(unix) { "native libc FFI" } else { "pipe fallback" }
+                if cfg!(unix) { "native libc FFI" } else { "pipe fallback" },
+                if path_hits.is_empty() { "none".to_string() } else { path_hits.len().to_string() }
             );
+            for hit in &path_hits {
+                println!("    - {}", hit);
+            }
+            if !legacy_shims.is_empty() {
+                println!("  ⚠️ Legacy Node.js v1.x shims detected:");
+                for s in &legacy_shims {
+                    println!("    - {}", s);
+                }
+                println!("    Fix: npm uninstall -g @juexibobi/private-desktop-mcp (and update any custom pcc.ps1/pcc.cmd)");
+            } else if path_hits.len() > 1 {
+                println!("  ⚠️ Multiple `pcc` entries found in PATH; keep one canonical binary directory.");
+            }
         }
         Commands::Pair => {
             if let Err(e) = pair_device(&cli.relay, &device_name).await {
@@ -168,6 +220,18 @@ async fn main() {
                 cli.relay.clone()
             } else {
                 creds.relay.clone().unwrap_or_else(|| cli.relay.clone())
+            };
+
+            let _instance_lock = if !cli.allow_multi {
+                match instance_lock::InstanceLock::acquire(&relay_url) {
+                    Ok(lock) => Some(lock),
+                    Err(e) => {
+                        eprintln!("⚠️ {}", e);
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                None
             };
 
             let cwd = cli
