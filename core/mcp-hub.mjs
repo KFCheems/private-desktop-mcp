@@ -416,19 +416,27 @@ export function resolveDeviceFromList(devices = [], query = "") {
   const byId = devices.find((d) => d.id === q);
   if (byId) return { device: byId };
 
-  // 4. Case-insensitive device name match
+  // 4. Case-insensitive device name match (prefer unique online device over stale offline duplicates)
   const lower = q.toLowerCase();
   const byName = devices.filter((d) => String(d.name || "").toLowerCase() === lower);
   if (byName.length === 1) return { device: byName[0] };
-  if (byName.length > 1) return { error: `Ambiguous device name "${q}" matches ${byName.length} devices; specify device_id instead`, status: 409 };
+  if (byName.length > 1) {
+    const onlineByName = byName.filter((d) => d.online);
+    if (onlineByName.length === 1) return { device: onlineByName[0] };
+    return { error: `Ambiguous device name "${q}" matches ${byName.length} devices; specify device_id instead`, status: 409 };
+  }
 
-  // 5. Tailscale host/dns match
+  // 5. Tailscale host/dns match (prefer unique online device over stale offline duplicates)
   const byHost = devices.filter((d) => {
     const dns = String(d.dnsName || "").toLowerCase(), host = String(d.hostName || "").toLowerCase(), shortDns = dns ? dns.split(".")[0] : "";
     return (dns && dns === lower) || (host && host === lower) || (shortDns && shortDns === lower);
   });
   if (byHost.length === 1) return { device: byHost[0] };
-  if (byHost.length > 1) return { error: `Ambiguous device host "${q}" matches ${byHost.length} devices; specify device_id instead`, status: 409 };
+  if (byHost.length > 1) {
+    const onlineByHost = byHost.filter((d) => d.online);
+    if (onlineByHost.length === 1) return { device: onlineByHost[0] };
+    return { error: `Ambiguous device host "${q}" matches ${byHost.length} devices; specify device_id instead`, status: 409 };
+  }
 
   // 6. Standalone sessionId match across all online sessions (e.g. "a3f9c2" or "game")
   const bySess = [];

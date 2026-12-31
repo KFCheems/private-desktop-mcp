@@ -373,6 +373,22 @@ export class DeviceHub {
     const nodeVersion = sanitizeShort(req.headers.get("x-device-node") || device.nodeVersion || "", 24);
     const machineId = sanitizeShort(req.headers.get("x-device-machine-id") || device.machineId || "", 40).replace(/[^a-zA-Z0-9._-]/g, "");
     await this.ctx.storage.put("device:" + device.id, { ...device, ...(machineId ? { machineId } : {}), platform: meta.platform, arch: meta.arch, nodeVersion, cliVersion: meta.cliVersion, clientMode: meta.clientMode, lastSeen: meta.connectedAt });
+    // Self-heal stale offline duplicates sharing the same device name or machineId
+    try {
+      const onlineIds = this.open();
+      const allDevs = await this.ctx.storage.list({ prefix: "device:" });
+      const lowerName = String(device.name || "").toLowerCase();
+      for (const [dk, dv] of allDevs) {
+        if (!dv || dv.id === device.id || onlineIds.has(dv.id)) continue;
+        const sameMachine = Boolean(machineId && dv.machineId && dv.machineId === machineId);
+        const sameName = Boolean(lowerName && String(dv.name || "").toLowerCase() === lowerName);
+        if (sameMachine || sameName) {
+          await Promise.all([this.ctx.storage.delete(dk), this.ctx.storage.delete("manifest:" + dv.id)]);
+          this.toolManifests.delete(dv.id);
+          this.deviceContexts.delete(dv.id);
+        }
+      }
+    } catch {}
     // Only replace an existing socket for the SAME (deviceId, sessionId); distinct sessions on the same machine coexist!
     for (const w of this.ctx.getWebSockets()) {
       const a = w.deserializeAttachment?.();
