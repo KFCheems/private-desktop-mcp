@@ -10,13 +10,24 @@ use futures_util::{SinkExt, StreamExt};
 use http::Request;
 use serde_json::json;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio_tungstenite::{client_async_tls_with_config, connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{
+    client_async_tls_with_config, connect_async, tungstenite::Message, MaybeTlsStream,
+    WebSocketStream,
+};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(15);
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
+const LIVENESS_TIMEOUT_MS: u64 = 65_000;
+const HEALTHY_RESET_DURATION: Duration = Duration::from_secs(10);
+const CHUNK_TTL: Duration = Duration::from_secs(120);
+const MAX_PENDING_CHUNKS: usize = 64;
 
 pub struct RelayConfig {
     pub relay_url: String,
@@ -31,6 +42,7 @@ struct ChunkAssembly {
     headers: HashMap<String, String>,
     chunks: Vec<String>,
     total_bytes: usize,
+    created_at: Instant,
 }
 
 pub async fn pair_device(relay_url: &str, device_name: &str) -> Result<DeviceCreds, String> {
@@ -91,17 +103,54 @@ pub async fn pair_device(relay_url: &str, device_name: &str) -> Result<DeviceCre
     Err("Pairing timed out".into())
 }
 
+fn spawn_shutdown_watcher(stop: Arc<AtomicBool>) {
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            let mut sigterm = signal(SignalKind::terminate()).ok();
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = async {
+                    if let Some(ref mut s) = sigterm {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        stop.store(true, Ordering::SeqCst);
+    });
+}
+
+fn compute_jittered_backoff_ms(base_ms: u64, seed: u64) -> u64 {
+    let clamped = base_ms.clamp(500, 15_000);
+    // Deterministic ±25% jitter from seed without extra RNG overhead
+    let mix = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    let pct = 75 + ((mix >> 32) % 51); // 75..=125
+    ((clamped * pct) / 100).clamp(500, 15_000)
+}
+
+fn is_connection_stale(elapsed_ms: u64, last_rx_ms: u64, timeout_ms: u64) -> bool {
+    elapsed_ms.saturating_sub(last_rx_ms) > timeout_ms
+}
+
+fn prune_stale_chunks(map: &mut HashMap<String, ChunkAssembly>, now: Instant, ttl: Duration) {
+    map.retain(|_, v| now.saturating_duration_since(v.created_at) <= ttl);
+}
+
 pub async fn run_relay_loop(
     creds: DeviceCreds,
     cfg: RelayConfig,
     bridge: Arc<LocalBridge>,
 ) -> Result<(), String> {
     let stop = Arc::new(AtomicBool::new(false));
-    let stop_ctrlc = stop.clone();
-    tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
-        stop_ctrlc.store(true, Ordering::SeqCst);
-    });
+    spawn_shutdown_watcher(stop.clone());
 
     let mut backoff_ms = 1000u64;
     let mut attempt = 0u64;
@@ -142,19 +191,36 @@ pub async fn run_relay_loop(
             .map_err(|e| e.to_string())?;
 
         let started = Instant::now();
-        match connect_ws_with_proxy(req, &ws_url).await {
+        let connect_res = match tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            connect_ws_with_proxy(req, &ws_url),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => Err(format!("Connect timed out after {}s", CONNECT_TIMEOUT.as_secs())),
+        };
+
+        match connect_res {
             Ok((ws_stream, _)) => {
-                backoff_ms = 1000;
                 let connected_at = Instant::now();
+                let last_rx_ms = Arc::new(AtomicU64::new(0));
+                let writer_dead = Arc::new(AtomicBool::new(false));
                 let (mut ws_sink, mut ws_reader) = ws_stream.split();
                 let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
 
+                let writer_dead_flag = writer_dead.clone();
                 let writer_task = tokio::spawn(async move {
                     while let Some(msg) = rx.recv().await {
-                        if ws_sink.send(msg).await.is_err() {
-                            break;
+                        match tokio::time::timeout(WS_SEND_TIMEOUT, ws_sink.send(msg)).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) | Err(_) => {
+                                writer_dead_flag.store(true, Ordering::Release);
+                                break;
+                            }
                         }
                     }
+                    let _ = tokio::time::timeout(Duration::from_secs(2), ws_sink.close()).await;
                 });
 
                 // Push tool manifest immediately
@@ -196,11 +262,11 @@ pub async fn run_relay_loop(
                     println!("CONNECTED (Pure-Rust v{}). Ctrl+C to disconnect.", PKG_VERSION);
                 }
 
-                // Heartbeat task
+                // Heartbeat task (WebSocket Ping every 20s)
                 let hb_tx = tx.clone();
                 let hb_stop = stop.clone();
                 let hb_task = tokio::spawn(async move {
-                    let mut interval = tokio::time::interval(Duration::from_secs(25));
+                    let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
                     interval.tick().await;
                     while !hb_stop.load(Ordering::SeqCst) {
                         interval.tick().await;
@@ -211,14 +277,38 @@ pub async fn run_relay_loop(
                 });
 
                 let mut incoming_chunked: HashMap<String, ChunkAssembly> = HashMap::new();
+                let mut last_prune = Instant::now();
 
                 while !stop.load(Ordering::SeqCst) {
+                    if writer_dead.load(Ordering::Acquire) {
+                        eprintln!("⚠️ WebSocket writer stalled or closed; reconnecting...");
+                        break;
+                    }
+                    let elapsed_ms = connected_at.elapsed().as_millis() as u64;
+                    if is_connection_stale(
+                        elapsed_ms,
+                        last_rx_ms.load(Ordering::Acquire),
+                        LIVENESS_TIMEOUT_MS,
+                    ) {
+                        eprintln!(
+                            "⚠️ Relay liveness timeout (>{}s without frame/pong); reconnecting...",
+                            LIVENESS_TIMEOUT_MS / 1000
+                        );
+                        break;
+                    }
+                    if last_prune.elapsed() >= Duration::from_secs(30) {
+                        prune_stale_chunks(&mut incoming_chunked, Instant::now(), CHUNK_TTL);
+                        last_prune = Instant::now();
+                    }
+
                     let next = tokio::select! {
                         msg = ws_reader.next() => msg,
                         _ = tokio::time::sleep(Duration::from_millis(250)) => continue,
                     };
                     let Some(frame_res) = next else { break; };
                     let Ok(msg) = frame_res else { break; };
+
+                    last_rx_ms.store(connected_at.elapsed().as_millis() as u64, Ordering::Release);
 
                     match msg {
                         Message::Text(txt) => {
@@ -277,15 +367,22 @@ pub async fn run_relay_loop(
                                 }
                                 "request_start" => {
                                     if let Some(id) = frame.id {
-                                        incoming_chunked.insert(
-                                            id,
-                                            ChunkAssembly {
-                                                method: frame.method.unwrap_or_else(|| "POST".to_string()),
-                                                headers: frame.headers.unwrap_or_default(),
-                                                chunks: Vec::new(),
-                                                total_bytes: 0,
-                                            },
-                                        );
+                                        let now = Instant::now();
+                                        if incoming_chunked.len() >= MAX_PENDING_CHUNKS {
+                                            prune_stale_chunks(&mut incoming_chunked, now, CHUNK_TTL);
+                                        }
+                                        if incoming_chunked.len() < MAX_PENDING_CHUNKS {
+                                            incoming_chunked.insert(
+                                                id,
+                                                ChunkAssembly {
+                                                    method: frame.method.unwrap_or_else(|| "POST".to_string()),
+                                                    headers: frame.headers.unwrap_or_default(),
+                                                    chunks: Vec::new(),
+                                                    total_bytes: 0,
+                                                    created_at: now,
+                                                },
+                                            );
+                                        }
                                     }
                                 }
                                 "request_chunk" => {
@@ -329,14 +426,24 @@ pub async fn run_relay_loop(
                         Message::Ping(p) => {
                             let _ = tx.send(Message::Pong(p));
                         }
+                        Message::Pong(_) => {}
                         Message::Close(_) => break,
                         _ => {}
                     }
                 }
 
+                if connected_at.elapsed() >= HEALTHY_RESET_DURATION {
+                    backoff_ms = 1000;
+                }
+
                 hb_task.abort();
+                if stop.load(Ordering::SeqCst) {
+                    let _ = tx.send(Message::Close(None));
+                }
                 drop(tx);
-                let _ = writer_task.await;
+                if tokio::time::timeout(Duration::from_secs(2), writer_task).await.is_err() {
+                    // Writer was blocked on a half-open socket; do not stall reconnect/shutdown.
+                }
             }
             Err(e) => {
                 eprintln!("⚠️ Relay connection failed: {}", e);
@@ -346,9 +453,10 @@ pub async fn run_relay_loop(
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        eprintln!("🔄 Reconnecting in {}ms...", backoff_ms);
-        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-        backoff_ms = (backoff_ms * 2).min(15000);
+        let sleep_ms = compute_jittered_backoff_ms(backoff_ms, attempt ^ (std::process::id() as u64));
+        eprintln!("🔄 Reconnecting in {}ms...", sleep_ms);
+        tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+        backoff_ms = (backoff_ms * 2).min(15_000);
     }
 
     Ok(())
@@ -410,6 +518,7 @@ async fn connect_ws_with_proxy(
         let mut stream = TcpStream::connect(&proxy_addr)
             .await
             .map_err(|e| format!("Proxy connect {} failed: {}", proxy_addr, e))?;
+        let _ = stream.set_nodelay(true);
         let connect_req = format!(
             "CONNECT {} HTTP/1.1\r\nHost: {}\r\nProxy-Connection: Keep-Alive\r\n\r\n",
             target_addr, target_addr
@@ -438,4 +547,57 @@ async fn connect_ws_with_proxy(
     }
 
     connect_async(req).await.map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_jitter_stays_within_bounds_and_cap() {
+        for seed in 0..32 {
+            let ms = compute_jittered_backoff_ms(2000, seed);
+            assert!((1500..=2500).contains(&ms), "got {}", ms);
+            let capped = compute_jittered_backoff_ms(60_000, seed);
+            assert!((11_250..=15_000).contains(&capped), "capped got {}", capped);
+        }
+    }
+
+    #[test]
+    fn liveness_detects_silent_half_open_socket() {
+        assert!(!is_connection_stale(20_000, 15_000, LIVENESS_TIMEOUT_MS));
+        assert!(!is_connection_stale(65_000, 0, LIVENESS_TIMEOUT_MS));
+        assert!(is_connection_stale(65_001, 0, LIVENESS_TIMEOUT_MS));
+        assert!(!is_connection_stale(120_000, 100_000, LIVENESS_TIMEOUT_MS));
+        assert!(is_connection_stale(180_000, 100_000, LIVENESS_TIMEOUT_MS));
+    }
+
+    #[test]
+    fn prune_stale_chunks_evicts_only_expired_entries() {
+        let now = Instant::now();
+        let mut map = HashMap::new();
+        map.insert(
+            "old".to_string(),
+            ChunkAssembly {
+                method: "POST".into(),
+                headers: HashMap::new(),
+                chunks: vec!["x".into()],
+                total_bytes: 1,
+                created_at: now - Duration::from_secs(180),
+            },
+        );
+        map.insert(
+            "fresh".to_string(),
+            ChunkAssembly {
+                method: "POST".into(),
+                headers: HashMap::new(),
+                chunks: vec!["y".into()],
+                total_bytes: 1,
+                created_at: now - Duration::from_secs(10),
+            },
+        );
+        prune_stale_chunks(&mut map, now, CHUNK_TTL);
+        assert!(!map.contains_key("old"));
+        assert!(map.contains_key("fresh"));
+    }
 }

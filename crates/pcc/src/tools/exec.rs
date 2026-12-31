@@ -116,7 +116,8 @@ impl WarmShell {
         cmd.current_dir(&clean_cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
 
         let mut child = cmd.spawn().map_err(|e| format!("Failed spawning warm shell: {}", e))?;
         let pid = child.id();
@@ -214,6 +215,28 @@ pub struct JobManager {
 impl JobManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn insert_job(&self, job_id: String, state: Arc<Mutex<JobState>>) {
+        const MAX_COMPLETED_JOBS: usize = 64;
+        let mut map = self.jobs.lock().unwrap();
+        map.insert(job_id, state);
+        if map.len() > MAX_COMPLETED_JOBS {
+            let mut completed: Vec<(String, Instant)> = map
+                .iter()
+                .filter_map(|(k, v)| {
+                    let g = v.lock().unwrap();
+                    if g.done { Some((k.clone(), g.started)) } else { None }
+                })
+                .collect();
+            if completed.len() > MAX_COMPLETED_JOBS {
+                completed.sort_by_key(|(_, started)| *started);
+                let to_drop = completed.len() - MAX_COMPLETED_JOBS;
+                for (k, _) in completed.into_iter().take(to_drop) {
+                    map.remove(&k);
+                }
+            }
+        }
     }
 
     pub async fn exec(&self, args: &Value, default_cwd: &Path, lane: &str, policy: &Policy) -> Result<String, String> {
@@ -391,7 +414,7 @@ impl JobManager {
                     last_output_at: Instant::now(),
                     stdin_tx: None,
                 }));
-                self.jobs.lock().unwrap().insert(job_id.clone(), state.clone());
+                self.insert_job(job_id.clone(), state.clone());
                 let st_bg = state.clone();
                 let marker_bg = marker_prefix.clone();
                 tokio::spawn(async move {
@@ -456,7 +479,7 @@ impl JobManager {
             stdin_tx: Some(stdin_tx),
         }));
 
-        self.jobs.lock().unwrap().insert(job_id.clone(), state.clone());
+        self.insert_job(job_id.clone(), state.clone());
 
         #[cfg(unix)]
         if pty_mode {
