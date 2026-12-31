@@ -9,6 +9,10 @@ license = "MIT"
 name = "pcc"
 path = "src/main.rs"
 
+[features]
+default = []
+local-hub = []
+
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "process", "time", "sync", "signal", "fs"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }

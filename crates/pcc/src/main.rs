@@ -3,8 +3,11 @@ mod config;
 mod doc_reader;
 mod e2ee;
 mod fuzzy_diff;
+#[cfg(feature = "local-hub")]
 mod hub;
+#[cfg(feature = "local-hub")]
 mod hub_ops;
+#[cfg(feature = "local-hub")]
 mod hub_script;
 mod index;
 mod instance_lock;
@@ -93,6 +96,7 @@ enum Commands {
         tag: Option<String>,
     },
     /// [LEGACY/DEPRECATED] Optional local Tailnet/LAN MCP Hub (Cloudflare Worker relay is recommended)
+    #[cfg(feature = "local-hub")]
     Hub {
         /// Listen address (e.g. 0.0.0.0:8788 or 127.0.0.1:8788)
         #[arg(long, default_value = "0.0.0.0:8788")]
@@ -198,6 +202,7 @@ async fn main() {
                 std::process::exit(1);
             }
         }
+        #[cfg(feature = "local-hub")]
         Commands::Hub { bind, token } => {
             if let Err(e) = hub::run_local_hub(&bind, token).await {
                 eprintln!("Hub failed: {}", e);
